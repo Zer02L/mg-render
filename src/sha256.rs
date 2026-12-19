@@ -109,7 +109,7 @@ impl Sha256 {
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     for i in 16..64 {
@@ -161,8 +161,8 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {} for sha256", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open {} for sha256", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -204,11 +204,11 @@ mod tests {
         let expected_63 = "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34";
         let expected_64 = "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
         let expected_65 = "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0";
-        assert_eq!(sha256_bytes(&vec![b'a'; 55]), expected_55);
-        assert_eq!(sha256_bytes(&vec![b'a'; 56]), expected_56);
-        assert_eq!(sha256_bytes(&vec![b'a'; 63]), expected_63);
-        assert_eq!(sha256_bytes(&vec![b'a'; 64]), expected_64);
-        assert_eq!(sha256_bytes(&vec![b'a'; 65]), expected_65);
+        assert_eq!(sha256_bytes(&[b'a'; 55]), expected_55);
+        assert_eq!(sha256_bytes(&[b'a'; 56]), expected_56);
+        assert_eq!(sha256_bytes(&[b'a'; 63]), expected_63);
+        assert_eq!(sha256_bytes(&[b'a'; 64]), expected_64);
+        assert_eq!(sha256_bytes(&[b'a'; 65]), expected_65);
 
         let payload = vec![b'a'; 131_077];
         let single = sha256_bytes(&payload);

@@ -49,6 +49,8 @@ return {
   - `cam_orbit(target, radius, height, angle_rad)` — circular orbit position around `target`.
   - `cam_dolly(from, to, t, ease?)` — dolly interpolation (`ease_in_out` by default; pass `false` for linear).
   - `cam_handheld(base_pos, time, amp?, freq?)` — deterministic smooth handheld sway (defaults `amp = 0.05`, `freq = 1.6`).
+  - `ease_spring(t, stiffness?, damping?)` — analytical damped harmonic spring easing (defaults `stiffness = 180`, `damping = 18`).
+  - `look_at(from, to, up?)` — returns a right-handed `Basis` aligning local `+Z` toward `to - from` (and `+Y` toward `up`).
 
 ## `scene` Methods
 
@@ -56,18 +58,21 @@ return {
 - `scene:sky(low_hex, high_hex, sun_vec?, far_fog?)`
 - `scene:group(id)` — sets active semantic group for subsequent geometry.
 - `scene:shadows(bool)` — toggle ground-plane projection shadows (`y = 0.004`).
-- `scene:ground(half_size?, color?, y?)`
+- `scene:ground(half_size?, color?, y?, grid_m?)` — sets ground shadow plane `y`; optional `grid_m > 0` draws an anti-aliased procedural XZ meter grid (0 extra triangles).
 - `scene:tri(a, b, c, color)`
 - `scene:quad(a, b, c, d, color)`
 - `scene:box(pos, size, color, rot?)` **or** `scene:box(frame, local_pos, size, color, rot?, top_scale?, shear?)`
 - `scene:ball(pos, radius_or_size, color, segs?)` **or** `scene:ball(frame, local_pos, radius_or_size, color, rot?, segs?)`
+- `scene:capsule(pos, radius, height, color, rot?, segs?)` **or** `scene:capsule(frame, local_pos, radius, height, color, rot?, segs?)`
+- `scene:mannequin(pos, opts?)` **or** `scene:mannequin(frame, local_pos, opts?)` — articulated human blockout (`+Z` forward, feet at `pos.y`); `opts`: `{ height?, stride?, lean?, color?, rot?, gaze? }`.
 - `scene:cylinder(pos, radius, height, color, rot?, segs?)` **or** `scene:cylinder(frame, local_pos, radius, height, color, rot?, segs?)`
 - `scene:cone(pos, radius, height, color, rot?, segs?)` **or** `scene:cone(frame, local_pos, radius, height, color, rot?, segs?)`
 - `scene:arrow(from, to, color?, radius?, segs?)` — shaft + cone head (defaults: `color = ink(0xe63946)`, `segs = 8`).
 - `scene:tube(a, b, r1, r2, color, segs?, flat?)`
 - `scene:beam(frame, a, b, r1, r2, color, segs?, flat?)`
 
-## Render Passes (`--pass`) & Overlays
+## Render Passes (`--pass` / `--passes`) & Overlays
 
-- Passes: `guide` (default shaded + sky + shadows) | `wire` (anti-aliased barycentric wireframe) | `depth` (normalized depth map) | `matte` (semantic group ID mask) | `clean` (empty plate without actors/props/fx).
-- Overlay: `--guides` draws rule-of-thirds lines, 90% safe-frame border, and center crosshair on both GPU and `--cpu-raster` renders (for draft/framing inspection; omit on final control passes).
+- Passes: `guide` (default shaded + sky + shadows) | `wire` (anti-aliased barycentric wireframe) | `depth` (normalized depth map, optional `--depth-range near,far`) | `matte` (semantic group ID mask) | `normal` (camera-space normal map) | `clean` (empty plate without actors/props/fx).
+- Multi-pass: `--passes guide,depth,matte,wire,normal` evaluates Luau and uploads geometry **once** per frame.
+- Overlays & inspection: `--guides` (thirds, 90% safe-frame, center crosshair), `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal` stay crisp `1x`), `--still <N> --quad-view` (2×2 PNG), `--sheet-mode auto|shots|uniform` (per-shot grid for `2..=16` shots), `mg-render diff a.png b.png`.

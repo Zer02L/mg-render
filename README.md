@@ -2,20 +2,20 @@
 
 **English** | [Русский](README.ru.md)
 
-Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.1.3`).
+Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.2.0`).
 
-`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 5 control passes (`guide`, `wire`, `depth`, `matte`, `clean`) locally in a single **`7.6 MB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
+`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 6 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) locally in a single **`7.8 MB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
 
 ---
 
 ## Key Features
 
 - **Single binary, cross-platform GPU + CPU fallback:** One `wgpu` backend (`vulkan` on Linux, `metal` on macOS, `dx12` on Windows) and one shader ([preview.wgsl](src/shader/preview.wgsl)), plus a built-in pure-Rust reversed-Z software rasterizer ([cpu_raster.rs](src/cpu_raster.rs)) that activates via `--cpu-raster` or automatically when no Vulkan adapter/ICD is present.
-- **Sandboxed Luau scene scripting:** Single-file declarative + procedural scenes (`{ fps, shots }`) with native unboxed 3D `vector` math, `sandbox(true)`, `64 MiB` memory limit, `500 ms` / `500k`-step per-frame interrupt budget, and a `2,000,000` triangle cap.
-- **5 synchronized render passes:** `guide` (shaded + sky + ground shadows), `wire` (anti-aliased barycentric hidden-line wireframe), `depth`, `matte` (semantic ID mask for `GROUND`, `SET`, `PROP`, `LEAD`, `SECOND`, `CROWD`, `FX`, `BACKDROP`), and `clean` (empty plate with actors/props/FX hidden).
-- **Agent-native visual inspection (no FFmpeg needed):** `--still <frame>`, 3×3 `--contact-sheet` with HUD timecodes/lenses (auto-enabled on `--draft`), `--cuts` OUT/IN frame strips across every cut, and `--guides` (rule-of-thirds, 90% safe frame, center crosshair).
-- **Reproducible, silent MP4 pipeline:** Verified via `ffprobe` (strictly 1 video stream, 0 audio streams, `h264`, `bt709`, exact frame count), SHA-256 hashes (`scene_sha256`, `video_sha256`) in JSON manifests, overwrite protection unless `--force` is passed, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|off`) with safe fallback to `libx264`.
-- **Parallel Luau VM pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs with bounded backpressure and buffer recycling.
+- **Sandboxed Luau scene scripting:** Single-file declarative + procedural scenes (`{ fps, shots }`) with native unboxed 3D `vector` math, `sandbox(true)`, `64 MiB` memory limit, `500 ms` / `500k`-step per-frame interrupt budget, NaN/Inf vertex guards, and a `2,000,000` triangle cap.
+- **6 synchronized render passes + single-upload `--passes`:** `guide` (shaded + sky + grounded shadows + optional procedural meter grid), `wire` (anti-aliased barycentric hidden-line wireframe), `depth` (optional calibrated `--depth-range near,far`), `matte` (semantic ID mask), `normal` (camera-space normals), and `clean` (empty plate with actors/props/FX hidden). `4×` MSAA applies to `guide`/`clean`/`wire`, while `depth`/`matte`/`normal` stay crisp `1×`.
+- **Agent-native visual inspection & framing telemetry:** `--still <frame> --quad-view` (2×2 PNG), shot-aware `--contact-sheet` (`--sheet-mode auto|shots|uniform`, aspect-preserving tiles), `--cuts`, `--guides`, `mg-render diff a.png b.png`, and per-shot `framing` bounds/clipping/safe-frame telemetry in JSON.
+- **Reproducible, silent MP4 pipeline:** Fast `ffprobe` verification (strictly 1 video stream, 0 audio streams, `h264`, `bt709`, exact frame count), SHA-256 hashes (`scene_sha256`, per-pass `video_sha256`), overwrite protection unless `--force`, background `ffmpeg` stderr capture, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|qsv|amf|off`) with safe fallback to `libx264`.
+- **Parallel Luau VM & CPU raster pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs (and parallel `CpuRasterizer` workers under `--cpu-raster`) with bounded backpressure and buffer recycling.
 - **Zero-config NixOS/Linux UX:** Automatically sets `DISABLE_MANGOHUD=1` at startup on Linux, discovers `ffmpeg`/`ffprobe` in standard system and `/nix/store` paths, and ships [flake.nix](flake.nix) and [scripts/mg-render.sh](scripts/mg-render.sh).
 
 ### Measured Performance (`v0.1.3`)
@@ -156,19 +156,22 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render doctor [--json]` | Inspect GPU/Vulkan adapters, CPU fallback, WGSL validity, `ffmpeg`/`ffprobe`, and `hw_encoders`. |
 | `mg-render list [--dir films] [--json]` | Recursively list `.luau` scenes in sorted order. |
 | `mg-render new <name> [--dir films]` | Generate a starter `.luau` scene file. |
-| `mg-render validate <scene> [--json]` | CPU-only WGSL (`naga`) + Luau validation on first/last frame of every shot. |
+| `mg-render validate <scene> [--all-frames] [--json]` | CPU-only WGSL (`naga`) + Luau validation (first/mid/last or all frames) + framing telemetry. |
 | `mg-render info <scene> [--json]` | Print exact integer frame ranges, timestamps, and cut points. |
-| `mg-render render <scene> [flags]` | Render MP4 and/or PNG inspection artifacts. |
+| `mg-render diff <a.png> <b.png> [--out map.png] [--json]` | Compare two PNG frames with changed pixel counts, PSNR, and optional heatmap. |
+| `mg-render render <scene> [flags]` | Render MP4(s) and/or PNG inspection artifacts. |
 
 Key `render` flags:
 - `--draft` (`960×540`, zero-copy 256 B row alignment, fast encode, auto contact sheet)
 - `--width <u32> --height <u32>` (even dimensions `1..=4096`)
 - `--shot <N>` (1-based) or `--start <frame> --frames <count>`
-- `--pass guide|wire|depth|matte|clean`
-- `--still <frame>` (single PNG, works without `ffmpeg`)
-- `--contact-sheet`, `--cuts`, `--guides`, `--no-video`
-- `--hw off|auto|nvenc|vaapi|videotoolbox` (safe fallback to `libx264`)
-- `--jobs <N>` (parallel Luau VM producer threads)
+- `--pass guide|wire|depth|matte|clean|normal` or `--passes guide,depth,matte,wire,normal` (single upload)
+- `--still <frame>` (with optional `--quad-view` 2×2 PNG, works without `ffmpeg`)
+- `--contact-sheet`, `--sheet-mode auto|shots|uniform`, `--cuts`, `--guides`, `--no-video`
+- `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal` stay `1x`)
+- `--depth-range near,far` (calibrated linear depth in metres)
+- `--hw off|auto|nvenc|vaapi|videotoolbox|qsv|amf` (safe fallback to `libx264`)
+- `--jobs <N>` (parallel Luau VM / CPU raster workers)
 - `--software` (force fallback Vulkan adapter such as `lavapipe`) / `--cpu-raster` (pure-Rust software rasterizer)
 - `--out <path>`, `--force`, `--json`
 
@@ -184,12 +187,13 @@ Key `render` flags:
   - [examples/starter.luau](examples/starter.luau) — 2-shot, 96-frame (`4.0 s @ 24 fps`) quick check scene.
   - [examples/alpine.luau](examples/alpine.luau) — 120-frame (`5.0 s @ 24 fps`) procedural aircraft over mountain ridges.
   - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
-- **Tests:** Run `cargo test` (`11` unit tests + `8` pixel/integration tests in [tests/pixel_regression.rs](tests/pixel_regression.rs) covering geometric centroids, `guide` vs `clean`, `matte` ID colors, silent MP4 `ffprobe` verification, SHA-256 hashes, `--force`, `list`, MangoHud silencing, `h264_nvenc` + fallback, deterministic `--jobs 1` vs `--jobs 4`, `--guides` crosshair, and GPU-vs-CPU rasterizer parity).
+- **Tests:** Run `cargo test` (`16` unit tests + `15` pixel/integration tests in [tests/pixel_regression.rs](tests/pixel_regression.rs) covering geometric centroids, grounded shadows on custom `ground_y` + procedural grid, GPU-vs-CPU parity across all 6 passes, single-run 5-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and silent MP4 `ffprobe`/SHA-256 verification).
 - **Project docs:**
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & Pass 1 vs Pass 2 numbers.
   - [docs/PLAN-MVP.md](docs/PLAN-MVP.md) — completed MVP (`v0.1`).
   - [docs/PLAN-IMPROVEMENTS.md](docs/PLAN-IMPROVEMENTS.md) — completed Waves 1–3 (`v0.1.1`–`v0.1.3`).
-  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — upcoming roadmap (`.glb` + instancing in `v0.2`, WGSL `postprod` in `v0.3`, multi-pass `--passes` & `--diff` in `v0.4`, CI/`cargo-dist` in `v1.0`).
+  - [docs/PLAN-V02.md](docs/PLAN-V02.md) — completed `v0.2.0` bugfixes, multi-pass, MSAA, `normal`, telemetry, and CI.
+  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — upcoming roadmap (`.glb` + instancing, WGSL `postprod`, `cargo-dist`).
 
 ---
 

@@ -1,4 +1,4 @@
-// Unified headless motion-guide shader (5 passes: guide, wire, depth, matte, clean).
+// Unified headless motion-guide shader (6 passes: guide, wire, depth, matte, clean, normal).
 // Uses vertex pulling from a flat storage buffer of 48-byte triangles + reversed-Z depth.
 
 struct CameraUniforms {
@@ -9,7 +9,8 @@ struct CameraUniforms {
     light: vec4<f32>,      // sun_dir.xyz, shadow_enabled
     horizon: vec4<f32>,    // low_rgb (0..255), width
     zenith: vec4<f32>,     // high_rgb (0..255), height
-    settings: vec4<u32>,   // pass_id, is_shadow, tri_count, flags
+    settings: vec4<u32>,   // pass_id, is_shadow, tri_count, flags (bit0=guides, bit1=clean_filter)
+    extra: vec4<f32>,      // ground_y, grid_spacing (0=off), depth_near (0=auto), depth_far (0=auto)
 };
 
 struct Triangle {
@@ -29,6 +30,7 @@ struct VsOut {
     @location(0) @interpolate(flat) rgb: vec3<f32>,
     @location(1) @interpolate(flat) group: u32,
     @location(2) weights: vec3<f32>,
+    @location(3) @interpolate(flat) normal: vec3<f32>,
 };
 
 fn unpack_color(k: u32) -> vec3<f32> {
@@ -50,7 +52,27 @@ fn project(p: vec3<f32>) -> vec4<f32> {
 
 fn cast_shadow(p: vec3<f32>) -> vec3<f32> {
     let ly = max(u.light.y, 0.001);
-    return p - u.light.xyz * (p.y / ly) + vec3<f32>(0.0, 0.004, 0.0);
+    let h = max(p.y - u.extra.x, 0.0);
+    return vec3<f32>(
+        p.x - u.light.x * (h / ly),
+        u.extra.x + 0.004,
+        p.z - u.light.z * (h / ly),
+    );
+}
+
+fn ground_grid_factor(wp_xz: vec2<f32>, fw: vec2<f32>, spacing: f32) -> f32 {
+    let s1 = max(spacing, 0.01);
+    let denom = max(fw, vec2<f32>(1e-5));
+    let g1 = abs(fract(wp_xz / s1 - 0.5) - 0.5) * s1 / denom;
+    let l1 = 1.0 - min(min(g1.x, g1.y), 1.0);
+    let fade1 = 1.0 - smoothstep(0.15, 0.6, max(fw.x, fw.y) / s1);
+
+    let s5 = s1 * 5.0;
+    let g5 = abs(fract(wp_xz / s5 - 0.5) - 0.5) * s5 / denom;
+    let l5 = 1.0 - min(min(g5.x, g5.y), 1.0);
+    let fade5 = 1.0 - smoothstep(0.15, 0.6, max(fw.x, fw.y) / s5);
+
+    return clamp(max(l1 * fade1 * 0.22, l5 * fade5 * 0.38), 0.0, 1.0);
 }
 
 fn matte_color(g: u32) -> vec3<f32> {
@@ -115,6 +137,9 @@ fn fs_sky(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (pass_id == 1u) {
         return vec4<f32>(apply_guides(vec3<f32>(0.043, 0.064, 0.081), pos.xy), 1.0);
     }
+    if (pass_id == 4u) {
+        return vec4<f32>(apply_guides(vec3<f32>(0.5, 0.5, 1.0), pos.xy), 1.0);
+    }
     if (pass_id >= 2u) {
         return vec4<f32>(apply_guides(vec3<f32>(0.0, 0.0, 0.0), pos.xy), 1.0);
     }
@@ -144,15 +169,26 @@ fn vs_surface(
     }
     out.weights = w;
     out.group = tri.group;
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+
+    // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one geometry upload.
+    if (((u.settings.w & 2u) != 0u) && (tri.group >= 2u) && (tri.group <= 10u)) {
+        out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        out.rgb = vec3<f32>(0.0);
+        return out;
+    }
 
     if (u.settings.y != 0u) {
         out.group = 0u;
         out.rgb = vec3<f32>(74.0, 73.0, 76.0);
+        let gy = u.extra.x;
+        let min_y = min(tri.a.y, min(tri.b.y, tri.c.y));
+        let max_y = max(tri.a.y, max(tri.b.y, tri.c.y));
         let sa = cast_shadow(tri.a);
         let sb = cast_shadow(tri.b);
         let sc = cast_shadow(tri.c);
         var reject = (tri.group <= 1u) || (tri.group == 10u) || (tri.group == 11u) || (tri.group == 13u)
-            || (tri.a.y > 12.0) || (tri.a.y < 0.015);
+            || (max_y > gy + 12.0) || (max_y < gy + 0.015) || (min_y < gy - 1.0);
         reject = reject
             || (dot(sa - u.origin.xyz, u.forward.xyz) < u.forward.w)
             || (dot(sb - u.origin.xyz, u.forward.xyz) < u.forward.w)
@@ -164,13 +200,14 @@ fn vs_surface(
         }
     } else {
         out.position = project(p);
+        var n = cross(tri.b - tri.a, tri.c - tri.a);
+        n = n / max(length(n), 1e-10);
+        if (dot(n, tri.a - u.origin.xyz) > 0.0) {
+            n = -n;
+        }
+        out.normal = n;
         var col = unpack_color(tri.color);
         if (tri.color < 0x01000000u) {
-            var n = cross(tri.b - tri.a, tri.c - tri.a);
-            n = n / max(length(n), 1e-10);
-            if (dot(n, tri.a - u.origin.xyz) > 0.0) {
-                n = -n;
-            }
             let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
             col = col * shade + vec3<f32>(3.0, 5.0, 8.0);
         }
@@ -182,6 +219,16 @@ fn vs_surface(
 @fragment
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
+    // Evaluate screen-space derivatives in uniform control flow for ground grid and wireframe.
+    let size = vec2<f32>(u.horizon.w, u.zenith.w);
+    let pix = v.position.xy - 0.5 - 0.5 * size;
+    let wp = u.origin.xyz
+        + u.forward.xyz * z
+        + u.horizontal.xyz * (pix.x * z / u.horizontal.w)
+        - u.vertical.xyz * (pix.y * z / u.horizontal.w);
+    let grid_fw = max(fwidth(wp.xz), vec2<f32>(1e-5));
+    let wire_fw = max(fwidth(v.weights), vec3<f32>(1e-6));
+
     var haze = z / (z + u.vertical.w);
     haze = haze * haze * (2.0 - haze);
     if (v.group == 0u) {
@@ -191,8 +238,7 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let pass_id = u.settings.x;
     if (pass_id == 1u) {
         // Screen-space anti-aliased wireframe with hidden-line removal.
-        let fw = max(fwidth(v.weights), vec3<f32>(1e-6));
-        let w = v.weights / fw;
+        let w = v.weights / wire_fw;
         let d = min(w.x, min(w.y, w.z));
         let actor = (v.group >= 2u) && (v.group <= 9u);
         let near_fade = 1.0 - smoothstep(1.5, 6.0, z / max(u.origin.w, 0.001));
@@ -213,8 +259,13 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pass_id == 2u) {
-        let ratio = abs(z / max(u.origin.w * 1.07, 0.001));
-        let k = 1.0 / (1.0 + pow(ratio, 2.4));
+        var k: f32;
+        if (u.extra.w > u.extra.z && u.extra.w > 0.0) {
+            k = 1.0 - clamp((z - u.extra.z) / (u.extra.w - u.extra.z), 0.0, 1.0);
+        } else {
+            let ratio = abs(z / max(u.origin.w * 1.07, 0.001));
+            k = 1.0 / (1.0 + pow(ratio, 2.4));
+        }
         return vec4<f32>(apply_guides(vec3<f32>(k, k, k), v.position.xy), 1.0);
     }
 
@@ -222,6 +273,21 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(apply_guides(matte_color(v.group), v.position.xy), 1.0);
     }
 
-    let final_rgb = clamp(floor(mix(v.rgb, u.horizon.rgb, haze)) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (pass_id == 4u) {
+        let nv = vec3<f32>(
+            dot(v.normal, u.horizontal.xyz),
+            dot(v.normal, u.vertical.xyz),
+            -dot(v.normal, u.forward.xyz),
+        );
+        let ncol = clamp(nv * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(apply_guides(ncol, v.position.xy), 1.0);
+    }
+
+    var surf_rgb = v.rgb;
+    if (u.settings.y == 0u && v.group == 0u && u.extra.y > 0.0) {
+        let g = ground_grid_factor(wp.xz, grid_fw, u.extra.y);
+        surf_rgb = mix(surf_rgb, surf_rgb * 0.62, g);
+    }
+    let final_rgb = clamp(floor(mix(surf_rgb, u.horizon.rgb, haze)) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(apply_guides(final_rgb, v.position.xy), 1.0);
 }

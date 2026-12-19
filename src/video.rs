@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -17,6 +17,8 @@ pub enum HwAccel {
     Nvenc,
     Vaapi,
     Videotoolbox,
+    Qsv,
+    Amf,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -25,6 +27,8 @@ enum SelectedEncoder {
     Nvenc,
     Vaapi,
     Videotoolbox,
+    Qsv,
+    Amf,
 }
 
 impl SelectedEncoder {
@@ -34,6 +38,8 @@ impl SelectedEncoder {
             Self::Nvenc => "h264_nvenc",
             Self::Vaapi => "h264_vaapi",
             Self::Videotoolbox => "h264_videotoolbox",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
         }
     }
 }
@@ -115,7 +121,10 @@ fn find_nix_ffmpeg_bin() -> Option<PathBuf> {
 
             full_bins.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             headless_bins.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            full_bins.pop().or_else(|| headless_bins.pop()).map(|(_, p)| p)
+            full_bins
+                .pop()
+                .or_else(|| headless_bins.pop())
+                .map(|(_, p)| p)
         })
         .clone()
 }
@@ -234,14 +243,62 @@ fn configure_encoder_args(cmd: &mut Command, enc: SelectedEncoder, draft: bool) 
                 if draft { "55" } else { "75" },
             ]);
         }
+        SelectedEncoder::Qsv => {
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
+                "-an",
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                if draft { "veryfast" } else { "medium" },
+                "-global_quality",
+                if draft { "22" } else { "16" },
+            ]);
+        }
+        SelectedEncoder::Amf => {
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
+                "-an",
+                "-c:v",
+                "h264_amf",
+                "-quality",
+                if draft { "speed" } else { "quality" },
+                "-rc",
+                "cqp",
+                "-qp_i",
+                if draft { "22" } else { "14" },
+                "-qp_p",
+                if draft { "22" } else { "14" },
+            ]);
+        }
     }
 }
 
+fn find_vaapi_device() -> Option<String> {
+    if let Ok(val) = std::env::var("MG_RENDER_VAAPI_DEVICE")
+        && !val.trim().is_empty()
+        && Path::new(val.trim()).exists()
+    {
+        return Some(val.trim().to_string());
+    }
+    for idx in 128..=135 {
+        let candidate = format!("/dev/dri/renderD{idx}");
+        if Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn configure_hw_device_args(cmd: &mut Command, enc: SelectedEncoder) {
-    if enc == SelectedEncoder::Vaapi {
+    if enc == SelectedEncoder::Vaapi
+        && let Some(dev) = find_vaapi_device()
+    {
         cmd.args([
             "-init_hw_device",
-            "vaapi=va:/dev/dri/renderD128",
+            &format!("vaapi=va:{dev}"),
             "-filter_hw_device",
             "va",
         ]);
@@ -249,8 +306,8 @@ fn configure_hw_device_args(cmd: &mut Command, enc: SelectedEncoder) {
 }
 
 fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<()> {
-    if enc == SelectedEncoder::Vaapi && !Path::new("/dev/dri/renderD128").exists() {
-        bail!("/dev/dri/renderD128 not found");
+    if enc == SelectedEncoder::Vaapi && find_vaapi_device().is_none() {
+        bail!("no /dev/dri/renderD128..135 node found (set MG_RENDER_VAAPI_DEVICE)");
     }
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin"]);
@@ -295,15 +352,25 @@ fn resolve_encoder(ffmpeg: &Path, hw: HwAccel, draft: bool) -> SelectedEncoder {
         HwAccel::Auto => {
             let candidates: &[SelectedEncoder] = if cfg!(target_os = "macos") {
                 &[SelectedEncoder::Videotoolbox]
+            } else if cfg!(target_os = "windows") {
+                &[
+                    SelectedEncoder::Nvenc,
+                    SelectedEncoder::Qsv,
+                    SelectedEncoder::Amf,
+                ]
             } else {
-                &[SelectedEncoder::Nvenc, SelectedEncoder::Vaapi]
+                &[
+                    SelectedEncoder::Nvenc,
+                    SelectedEncoder::Vaapi,
+                    SelectedEncoder::Qsv,
+                ]
             };
             let mut tried = Vec::new();
             for &enc in candidates {
                 if !has_encoder_token(&encoders_stdout, enc.as_str()) {
                     continue;
                 }
-                if enc == SelectedEncoder::Vaapi && !Path::new("/dev/dri/renderD128").exists() {
+                if enc == SelectedEncoder::Vaapi && find_vaapi_device().is_none() {
                     continue;
                 }
                 match probe_hw_encoder(ffmpeg, enc, draft) {
@@ -319,11 +386,13 @@ fn resolve_encoder(ffmpeg: &Path, hw: HwAccel, draft: bool) -> SelectedEncoder {
             }
             SelectedEncoder::Libx264
         }
-        HwAccel::Nvenc | HwAccel::Vaapi | HwAccel::Videotoolbox => {
+        HwAccel::Nvenc | HwAccel::Vaapi | HwAccel::Videotoolbox | HwAccel::Qsv | HwAccel::Amf => {
             let target = match hw {
                 HwAccel::Nvenc => SelectedEncoder::Nvenc,
                 HwAccel::Vaapi => SelectedEncoder::Vaapi,
                 HwAccel::Videotoolbox => SelectedEncoder::Videotoolbox,
+                HwAccel::Qsv => SelectedEncoder::Qsv,
+                HwAccel::Amf => SelectedEncoder::Amf,
                 _ => unreachable!(),
             };
             if !has_encoder_token(&encoders_stdout, target.as_str()) {
@@ -399,6 +468,7 @@ pub struct VideoWriter {
     tx: Option<Sender<Vec<u8>>>,
     recycle_rx: Receiver<Vec<u8>>,
     worker: Option<JoinHandle<Result<()>>>,
+    stderr_worker: Option<JoinHandle<String>>,
     child: Option<Child>,
     tmp_path: PathBuf,
     final_path: PathBuf,
@@ -423,9 +493,32 @@ impl Drop for VideoWriter {
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
+            if let Some(sw) = self.stderr_worker.take() {
+                let _ = sw.join();
+            }
             let _ = std::fs::remove_file(&self.tmp_path);
         }
     }
+}
+
+fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        const CAP: usize = 64 * 1024;
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < CAP {
+                        let take = n.min(CAP - captured.len());
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    })
 }
 
 impl VideoWriter {
@@ -492,7 +585,7 @@ impl VideoWriter {
             "-movflags",
             "+faststart",
         ]);
-        if (frame_count * 1000) % (fps as usize) != 0 {
+        if !(frame_count * 1000).is_multiple_of(fps as usize) {
             cmd.args(["-movie_timescale", &(fps * 1000).to_string()]);
         }
         cmd.arg(&tmp_path);
@@ -505,6 +598,7 @@ impl VideoWriter {
             .stdin
             .take()
             .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?;
+        let stderr_worker = child.stderr.take().map(spawn_stderr_reader);
 
         let frame_bytes = (width as usize) * (height as usize) * 4;
         let (tx, rx) = bounded::<Vec<u8>>(4);
@@ -528,6 +622,7 @@ impl VideoWriter {
             tx: Some(tx),
             recycle_rx,
             worker: Some(worker),
+            stderr_worker,
             child: Some(child),
             tmp_path,
             final_path: final_path.to_path_buf(),
@@ -552,13 +647,44 @@ impl VideoWriter {
             .unwrap_or_else(|_| Vec::with_capacity(self.frame_bytes))
     }
 
-    pub fn send_frame(&self, buf: Vec<u8>) -> Result<()> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| anyhow!("video writer already closed"))?;
-        tx.send(buf)
-            .map_err(|_| anyhow!("ffmpeg writer thread exited unexpectedly"))
+    pub fn send_frame(&mut self, buf: Vec<u8>) -> Result<()> {
+        let send_err = match self.tx.as_ref() {
+            Some(tx) => tx.send(buf).err(),
+            None => bail!("video writer already closed"),
+        };
+        if send_err.is_some() {
+            drop(self.tx.take());
+            let worker_msg = self
+                .worker
+                .take()
+                .and_then(|w| w.join().ok())
+                .and_then(Result::err)
+                .map(|e| format!("{e:#}"));
+            let status_msg = self
+                .child
+                .take()
+                .and_then(|mut c| c.wait().ok())
+                .map(|s| s.to_string());
+            let stderr_msg = self
+                .stderr_worker
+                .take()
+                .and_then(|sw| sw.join().ok())
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(&self.tmp_path);
+            self.finished = true;
+            let detail = if !stderr_msg.trim().is_empty() {
+                stderr_msg.trim().to_string()
+            } else {
+                worker_msg.unwrap_or_else(|| "pipe closed".to_string())
+            };
+            bail!(
+                "ffmpeg ({}) failed mid-render ({}): {}",
+                self.encoder,
+                status_msg.unwrap_or_else(|| "unknown status".to_string()),
+                detail
+            );
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<VideoProbeMeta> {
@@ -571,19 +697,23 @@ impl VideoWriter {
             .join()
             .map_err(|_| anyhow!("ffmpeg writer thread panicked"))?;
 
-        let output = self
+        let status = self
             .child
             .take()
             .expect("child present")
-            .wait_with_output()
+            .wait()
             .context("failed waiting for ffmpeg exit")?;
-        if !output.status.success() {
+        let stderr = self
+            .stderr_worker
+            .take()
+            .and_then(|sw| sw.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
             let _ = std::fs::remove_file(&self.tmp_path);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
                 "ffmpeg ({}) exited with {}: {}",
                 self.encoder,
-                output.status,
+                status,
                 stderr.trim()
             );
         }
@@ -626,10 +756,36 @@ struct FfprobeStream {
     width: u32,
     height: u32,
     r_frame_rate: String,
-    nb_read_frames: String,
+    #[serde(default)]
+    nb_frames: Option<String>,
+    #[serde(default)]
+    nb_read_frames: Option<String>,
     duration: String,
     #[serde(default)]
     color_space: String,
+}
+
+fn run_ffprobe_streams(ffprobe: &Path, path: &Path, count_frames: bool) -> Result<FfprobeOut> {
+    let mut cmd = Command::new(ffprobe);
+    cmd.args(["-v", "error"]);
+    if count_frames {
+        cmd.arg("-count_frames");
+    }
+    let entries = if count_frames {
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,duration,color_space"
+    } else {
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration,color_space"
+    };
+    cmd.args(["-of", "json", "-show_entries", entries])
+        .arg(path);
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run ffprobe on {}", path.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("ffprobe failed: {}", stderr.trim());
+    }
+    serde_json::from_slice(&out.stdout).context("failed to parse ffprobe JSON output")
 }
 
 fn verify_mp4(
@@ -640,37 +796,41 @@ fn verify_mp4(
     fps: u32,
     frame_count: usize,
 ) -> Result<VideoProbeMeta> {
-    let out = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-count_frames",
-            "-of",
-            "json",
-            "-show_entries",
-            "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,duration,color_space",
-        ])
-        .arg(path)
-        .output()
-        .with_context(|| format!("failed to run ffprobe on {}", path.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("ffprobe failed: {}", stderr.trim());
-    }
-    let parsed: FfprobeOut =
-        serde_json::from_slice(&out.stdout).context("failed to parse ffprobe JSON output")?;
+    // Fast header-based verification first; fall back to full `-count_frames` only if `nb_frames` is absent.
+    let mut parsed = run_ffprobe_streams(ffprobe, path, false)?;
     if parsed.streams.len() != 1 || parsed.streams[0].codec_type != "video" {
         bail!(
             "expected exactly 1 silent video stream (0 audio) in MP4, found {} stream(s)",
             parsed.streams.len()
         );
     }
+    let header_frames = parsed.streams[0]
+        .nb_frames
+        .as_deref()
+        .and_then(|v| v.parse::<u64>().ok());
+    let nb_read_frames = match header_frames {
+        Some(n) => n,
+        None => {
+            parsed = run_ffprobe_streams(ffprobe, path, true)?;
+            if parsed.streams.len() != 1 || parsed.streams[0].codec_type != "video" {
+                bail!(
+                    "expected exactly 1 silent video stream (0 audio) in MP4, found {} stream(s)",
+                    parsed.streams.len()
+                );
+            }
+            parsed.streams[0]
+                .nb_read_frames
+                .as_deref()
+                .ok_or_else(|| anyhow!("missing nb_read_frames from ffprobe"))?
+                .parse()
+                .context("invalid nb_read_frames from ffprobe")?
+        }
+    };
     let s = &parsed.streams[0];
-    let nb_read_frames: u64 = s
-        .nb_read_frames
+    let duration: f64 = s
+        .duration
         .parse()
-        .context("invalid nb_read_frames from ffprobe")?;
-    let duration: f64 = s.duration.parse().context("invalid duration from ffprobe")?;
+        .context("invalid duration from ffprobe")?;
     let expected_rate = format!("{fps}/1");
     let expected_dur = frame_count as f64 / fps as f64;
 

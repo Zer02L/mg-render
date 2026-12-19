@@ -29,15 +29,22 @@ pub struct GpuProbe {
 
 /// Validate the built-in WGSL shader on CPU via `naga` (no GPU required).
 pub fn validate_builtin_wgsl() -> Result<()> {
-    let module = naga::front::wgsl::parse_str(PREVIEW_WGSL)
-        .map_err(|e| anyhow!("preview.wgsl parse error: {}", e.emit_to_string(PREVIEW_WGSL)))?;
+    let module = naga::front::wgsl::parse_str(PREVIEW_WGSL).map_err(|e| {
+        anyhow!(
+            "preview.wgsl parse error: {}",
+            e.emit_to_string(PREVIEW_WGSL)
+        )
+    })?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::default(),
     );
-    validator
-        .validate(&module)
-        .map_err(|e| anyhow!("preview.wgsl validation error: {}", e.emit_to_string(PREVIEW_WGSL)))?;
+    validator.validate(&module).map_err(|e| {
+        anyhow!(
+            "preview.wgsl validation error: {}",
+            e.emit_to_string(PREVIEW_WGSL)
+        )
+    })?;
     Ok(())
 }
 
@@ -99,9 +106,7 @@ fn find_nix_vulkan_loader_lib() -> Option<String> {
 pub fn vulkan_missing_hint() -> String {
     let has_system_loader = std::path::Path::new("/lib/libvulkan.so.1").exists()
         || std::path::Path::new("/usr/lib/libvulkan.so.1").exists();
-    if !has_system_loader
-        && let Some(vk_lib) = find_nix_vulkan_loader_lib()
-    {
+    if !has_system_loader && let Some(vk_lib) = find_nix_vulkan_loader_lib() {
         return format!(
             "No Vulkan adapter found. On NixOS, run with `export LD_LIBRARY_PATH=\"{vk_lib}:/run/opengl-driver/lib:$LD_LIBRARY_PATH\"`, \
              or pass `--cpu-raster` (built-in pure-Rust fallback)."
@@ -168,13 +173,23 @@ pub fn probe_gpu() -> GpuProbe {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+pub struct FrameTag {
+    pub frame_idx: usize,
+    pub pass_idx: usize,
+    pub shot_num: usize,
+    pub lens_mm: f32,
+}
+
+type PendingReadback = (
+    FrameTag,
+    Option<wgpu::SubmissionIndex>,
+    crossbeam_channel::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+);
+
 struct ReadbackSlot {
     staging: wgpu::Buffer,
-    pending: Option<(
-        usize,
-        Option<wgpu::SubmissionIndex>,
-        crossbeam_channel::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
-    )>,
+    pending: Option<PendingReadback>,
 }
 
 pub struct HeadlessRenderer {
@@ -184,28 +199,121 @@ pub struct HeadlessRenderer {
     height: u32,
     unpadded_bpr: u32,
     padded_bpr: u32,
+    msaa_count: u32,
     adapter_info: AdapterReport,
 
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    msaa_color_view: Option<wgpu::TextureView>,
+    msaa_depth_view: Option<wgpu::TextureView>,
 
     sky_pipeline: wgpu::RenderPipeline,
     surface_pipeline: wgpu::RenderPipeline,
+    sky_pipeline_msaa: Option<wgpu::RenderPipeline>,
+    surface_pipeline_msaa: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
-    uniform_main: wgpu::Buffer,
-    uniform_shadow: wgpu::Buffer,
+    uniform_main: [wgpu::Buffer; RING_SIZE],
+    uniform_shadow: [wgpu::Buffer; RING_SIZE],
     tri_buffer: wgpu::Buffer,
     tri_capacity: u64,
-    bg_main: wgpu::BindGroup,
-    bg_shadow: wgpu::BindGroup,
+    bg_main: [wgpu::BindGroup; RING_SIZE],
+    bg_shadow: [wgpu::BindGroup; RING_SIZE],
 
     slots: [ReadbackSlot; RING_SIZE],
     next_slot: usize,
 }
 
+fn create_pipelines(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    sample_count: u32,
+    tag: &str,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let multisample = wgpu::MultisampleState {
+        count: sample_count,
+        ..Default::default()
+    };
+    let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("sky-pipeline-{tag}")),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_sky"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_sky"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let surface_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("surface-pipeline-{tag}")),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_surface"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_surface"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        multiview_mask: None,
+        cache: None,
+    });
+
+    (sky_pipeline, surface_pipeline)
+}
+
 impl HeadlessRenderer {
-    pub fn new(width: u32, height: u32, force_software: bool) -> Result<Self> {
+    pub fn new(width: u32, height: u32, force_software: bool, requested_msaa: u32) -> Result<Self> {
         let instance = create_instance();
         let (adapter, is_fallback) = if force_software {
             let a = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -231,12 +339,14 @@ impl HeadlessRenderer {
                     eprintln!(
                         "warning: no hardware GPU adapter found ({primary_err}); trying software fallback adapter"
                     );
-                    let a = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        force_fallback_adapter: true,
-                        compatible_surface: None,
-                        apply_limit_buckets: false,
-                    }))
+                    let a = pollster::block_on(instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            force_fallback_adapter: true,
+                            compatible_surface: None,
+                            apply_limit_buckets: false,
+                        },
+                    ))
                     .map_err(|e| {
                         anyhow!(
                             "failed to find any GPU or fallback adapter ({e}). {}",
@@ -275,7 +385,7 @@ impl HeadlessRenderer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<CameraUniforms>() as u64,
+                            std::mem::size_of::<CameraUniforms>() as u64
                         ),
                     },
                     count: None,
@@ -302,77 +412,77 @@ impl HeadlessRenderer {
         let color_format = wgpu::TextureFormat::Rgba8Unorm;
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_sky"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sky"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let color_feats = adapter.get_texture_format_features(color_format).flags;
+        let depth_feats = adapter.get_texture_format_features(depth_format).flags;
+        let supports_msaa4 = color_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            && color_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+            && depth_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let msaa_count = if requested_msaa >= 4 && supports_msaa4 {
+            4
+        } else {
+            1
+        };
 
-        let surface_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("surface-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_surface"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_surface"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+        let (sky_pipeline, surface_pipeline) = create_pipelines(
+            &device,
+            &pipeline_layout,
+            &shader,
+            color_format,
+            depth_format,
+            1,
+            "1x",
+        );
+
+        let (sky_pipeline_msaa, surface_pipeline_msaa, msaa_color_view, msaa_depth_view) =
+            if msaa_count == 4 {
+                let (sm, sfm) = create_pipelines(
+                    &device,
+                    &pipeline_layout,
+                    &shader,
+                    color_format,
+                    depth_format,
+                    4,
+                    "4x",
+                );
+                let mc = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("msaa-color-target"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 4,
+                    dimension: wgpu::TextureDimension::D2,
                     format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let md = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("msaa-depth-target"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 4,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: depth_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                (
+                    Some(sm),
+                    Some(sfm),
+                    Some(mc.create_view(&wgpu::TextureViewDescriptor::default())),
+                    Some(md.create_view(&wgpu::TextureViewDescriptor::default())),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
         let color_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("color-target"),
@@ -409,17 +519,21 @@ impl HeadlessRenderer {
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let uniform_size = std::mem::size_of::<CameraUniforms>() as u64;
-        let uniform_main = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniform-main"),
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let uniform_main = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("uniform-main-{i}")),
+                size: uniform_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
-        let uniform_shadow = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniform-shadow"),
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let uniform_shadow = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("uniform-shadow-{i}")),
+                size: uniform_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
 
         let tri_capacity = INITIAL_TRI_BYTES;
@@ -430,9 +544,24 @@ impl HeadlessRenderer {
             mapped_at_creation: false,
         });
 
-        let bg_main = make_bind_group(&device, &bind_group_layout, &uniform_main, &tri_buffer, "bg-main");
-        let bg_shadow =
-            make_bind_group(&device, &bind_group_layout, &uniform_shadow, &tri_buffer, "bg-shadow");
+        let bg_main = std::array::from_fn(|i| {
+            make_bind_group(
+                &device,
+                &bind_group_layout,
+                &uniform_main[i],
+                &tri_buffer,
+                &format!("bg-main-{i}"),
+            )
+        });
+        let bg_shadow = std::array::from_fn(|i| {
+            make_bind_group(
+                &device,
+                &bind_group_layout,
+                &uniform_shadow[i],
+                &tri_buffer,
+                &format!("bg-shadow-{i}"),
+            )
+        });
 
         let unpadded_bpr = width * 4;
         let padded_bpr = padded_bytes_per_row(width);
@@ -455,12 +584,17 @@ impl HeadlessRenderer {
             height,
             unpadded_bpr,
             padded_bpr,
+            msaa_count,
             adapter_info,
             color_tex,
             color_view,
             depth_view,
+            msaa_color_view,
+            msaa_depth_view,
             sky_pipeline,
             surface_pipeline,
+            sky_pipeline_msaa,
+            surface_pipeline_msaa,
             bind_group_layout,
             uniform_main,
             uniform_shadow,
@@ -481,6 +615,10 @@ impl HeadlessRenderer {
         self.unpadded_bpr == self.padded_bpr
     }
 
+    pub fn msaa_samples(&self) -> u32 {
+        self.msaa_count
+    }
+
     fn ensure_tri_capacity(&mut self, needed_bytes: u64) {
         if needed_bytes <= self.tri_capacity {
             return;
@@ -493,59 +631,78 @@ impl HeadlessRenderer {
             mapped_at_creation: false,
         });
         self.tri_capacity = new_cap;
-        self.bg_main = make_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.uniform_main,
-            &self.tri_buffer,
-            "bg-main",
-        );
-        self.bg_shadow = make_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.uniform_shadow,
-            &self.tri_buffer,
-            "bg-shadow",
-        );
+        self.bg_main = std::array::from_fn(|i| {
+            make_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_main[i],
+                &self.tri_buffer,
+                &format!("bg-main-{i}"),
+            )
+        });
+        self.bg_shadow = std::array::from_fn(|i| {
+            make_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_shadow[i],
+                &self.tri_buffer,
+                &format!("bg-shadow-{i}"),
+            )
+        });
     }
 
-    /// Submit one frame into the triple-buffered readback ring.
+    /// Upload frame triangles once; subsequent `submit_pass` calls share this storage buffer.
+    pub fn upload_triangles(&mut self, triangles: &[Triangle]) -> u32 {
+        if !triangles.is_empty() {
+            let bytes = bytemuck::cast_slice(triangles);
+            self.ensure_tri_capacity(bytes.len() as u64);
+            self.queue.write_buffer(&self.tri_buffer, 0, bytes);
+        }
+        triangles.len() as u32
+    }
+
+    /// Submit one render pass into the triple-buffered readback ring using already-uploaded triangles.
     /// If the reused slot holds an older in-flight frame, it is waited on, copied into `get_buf()`,
-    /// and delivered to `on_frame(frame_idx, rgba_buf)` before submitting the new frame.
-    pub fn submit_frame<G, F>(
+    /// and delivered to `on_frame(tag, rgba_buf)` before submitting the new pass.
+    pub fn submit_pass<G, F>(
         &mut self,
-        frame_idx: usize,
+        tag: FrameTag,
         uniforms: &CameraUniforms,
-        triangles: &[Triangle],
+        tri_count: u32,
         mut get_buf: G,
         mut on_frame: F,
     ) -> Result<()>
     where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
+        G: FnMut(FrameTag) -> Vec<u8>,
+        F: FnMut(FrameTag, Vec<u8>) -> Result<()>,
     {
         let slot_idx = self.next_slot % RING_SIZE;
         self.next_slot += 1;
 
         self.collect_slot(slot_idx, &mut get_buf, &mut on_frame)?;
 
-        let tri_count = triangles.len() as u32;
-        if !triangles.is_empty() {
-            let bytes = bytemuck::cast_slice(triangles);
-            self.ensure_tri_capacity(bytes.len() as u64);
-            self.queue.write_buffer(&self.tri_buffer, 0, bytes);
-        }
-
-        self.queue
-            .write_buffer(&self.uniform_main, 0, bytemuck::bytes_of(uniforms));
+        self.queue.write_buffer(
+            &self.uniform_main[slot_idx],
+            0,
+            bytemuck::bytes_of(uniforms),
+        );
 
         let draw_shadows = uniforms.light[3] > 0.0 && tri_count > 0;
         if draw_shadows {
             let mut shadow_u = *uniforms;
             shadow_u.settings[1] = 1;
-            self.queue
-                .write_buffer(&self.uniform_shadow, 0, bytemuck::bytes_of(&shadow_u));
+            self.queue.write_buffer(
+                &self.uniform_shadow[slot_idx],
+                0,
+                bytemuck::bytes_of(&shadow_u),
+            );
         }
+
+        // Apply 4x MSAA only to visual passes (guide, clean, wire); keep depth/matte/normal crisp 1x.
+        let use_msaa = self.msaa_count == 4
+            && uniforms.settings[0] <= 1
+            && self.msaa_color_view.is_some()
+            && self.msaa_depth_view.is_some();
 
         let mut encoder = self
             .device
@@ -554,19 +711,43 @@ impl HeadlessRenderer {
             });
 
         {
+            let (color_view, resolve_target, depth_view, sky_pl, surf_pl) = if use_msaa {
+                (
+                    self.msaa_color_view.as_ref().expect("msaa color"),
+                    Some(&self.color_view),
+                    self.msaa_depth_view.as_ref().expect("msaa depth"),
+                    self.sky_pipeline_msaa.as_ref().expect("msaa sky pipeline"),
+                    self.surface_pipeline_msaa
+                        .as_ref()
+                        .expect("msaa surface pipeline"),
+                )
+            } else {
+                (
+                    &self.color_view,
+                    None,
+                    &self.depth_view,
+                    &self.sky_pipeline,
+                    &self.surface_pipeline,
+                )
+            };
+
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
+                    view: color_view,
+                    resolve_target,
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
+                        store: if use_msaa {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Store,
@@ -578,17 +759,17 @@ impl HeadlessRenderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(0, &self.bg_main, &[]);
+            pass.set_pipeline(sky_pl);
+            pass.set_bind_group(0, &self.bg_main[slot_idx], &[]);
             pass.draw(0..3, 0..1);
 
             if tri_count > 0 {
-                pass.set_pipeline(&self.surface_pipeline);
+                pass.set_pipeline(surf_pl);
                 if draw_shadows {
-                    pass.set_bind_group(0, &self.bg_shadow, &[]);
+                    pass.set_bind_group(0, &self.bg_shadow[slot_idx], &[]);
                     pass.draw(0..3, 0..tri_count);
                 }
-                pass.set_bind_group(0, &self.bg_main, &[]);
+                pass.set_bind_group(0, &self.bg_main[slot_idx], &[]);
                 pass.draw(0..3, 0..tri_count);
             }
         }
@@ -623,15 +804,15 @@ impl HeadlessRenderer {
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-        self.slots[slot_idx].pending = Some((frame_idx, sub_idx, rx));
+        self.slots[slot_idx].pending = Some((tag, sub_idx, rx));
         Ok(())
     }
 
     /// Drain all pending readback slots in strict FIFO submission order.
     pub fn flush<G, F>(&mut self, mut get_buf: G, mut on_frame: F) -> Result<()>
     where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
+        G: FnMut(FrameTag) -> Vec<u8>,
+        F: FnMut(FrameTag, Vec<u8>) -> Result<()>,
     {
         for offset in 0..RING_SIZE {
             let slot_idx = (self.next_slot + offset) % RING_SIZE;
@@ -647,10 +828,10 @@ impl HeadlessRenderer {
         on_frame: &mut F,
     ) -> Result<()>
     where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
+        G: FnMut(FrameTag) -> Vec<u8>,
+        F: FnMut(FrameTag, Vec<u8>) -> Result<()>,
     {
-        let Some((frame_idx, sub_idx, rx)) = self.slots[slot_idx].pending.take() else {
+        let Some((tag, sub_idx, rx)) = self.slots[slot_idx].pending.take() else {
             return Ok(());
         };
         self.device
@@ -664,7 +845,7 @@ impl HeadlessRenderer {
             .map_err(|e| anyhow!("staging buffer map_async failed: {e}"))?;
 
         let frame_bytes = (self.unpadded_bpr as usize) * (self.height as usize);
-        let mut out = get_buf();
+        let mut out = get_buf(tag);
         out.resize(frame_bytes, 0);
 
         {
@@ -686,30 +867,7 @@ impl HeadlessRenderer {
             }
         }
         self.slots[slot_idx].staging.unmap();
-        on_frame(frame_idx, out)
-    }
-
-    pub fn render_one(&mut self, uniforms: &CameraUniforms, triangles: &[Triangle]) -> Result<Vec<u8>> {
-        let mut result = None;
-        let expected_bytes = (self.unpadded_bpr as usize) * (self.height as usize);
-        self.submit_frame(
-            0,
-            uniforms,
-            triangles,
-            || Vec::with_capacity(expected_bytes),
-            |_, buf| {
-                result = Some(buf);
-                Ok(())
-            },
-        )?;
-        self.flush(
-            || Vec::with_capacity(expected_bytes),
-            |_, buf| {
-                result = Some(buf);
-                Ok(())
-            },
-        )?;
-        result.ok_or_else(|| anyhow!("no frame returned from render_one"))
+        on_frame(tag, out)
     }
 }
 

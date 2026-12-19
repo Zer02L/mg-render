@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
+use crate::inspect::SheetMode;
 use crate::scene::RenderPass;
 use crate::video::HwAccel;
 
@@ -24,10 +25,12 @@ pub enum Command {
     /// Create a starter `.luau` scene file.
     New(NewArgs),
     /// Validate built-in WGSL (naga) and a Luau scene without launching GPU or ffmpeg.
-    Validate(SceneArgs),
+    Validate(ValidateArgs),
     /// Print exact integer frame ranges, durations, and cut points for a scene.
     Info(SceneArgs),
-    /// Render a scene to MP4 and/or PNG inspection outputs (--still, --contact-sheet, --cuts).
+    /// Compare two PNG frames and optionally write a visual diff heatmap.
+    Diff(DiffArgs),
+    /// Render a scene to MP4 and/or PNG inspection outputs (--still, --quad-view, --contact-sheet, --cuts).
     Render(RenderArgs),
 }
 
@@ -62,6 +65,33 @@ pub struct SceneArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ValidateArgs {
+    pub scene: PathBuf,
+    /// Evaluate every frame in every shot (default checks first, midpoint, and last frame).
+    #[arg(long)]
+    pub all_frames: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    pub image_a: PathBuf,
+    pub image_b: PathBuf,
+    /// Optional output path for a visual difference heatmap PNG.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Per-channel difference threshold (0..=255) to count a pixel as changed.
+    #[arg(long, default_value_t = 2)]
+    pub threshold: u8,
+    /// Allow overwriting an existing diff heatmap PNG.
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct RenderArgs {
     pub scene: PathBuf,
 
@@ -87,17 +117,29 @@ pub struct RenderArgs {
     #[arg(long)]
     pub frames: Option<usize>,
 
-    /// Output render pass.
-    #[arg(long, value_enum, default_value_t = RenderPass::Guide)]
-    pub pass: RenderPass,
+    /// Output render pass (single pass).
+    #[arg(long, value_enum)]
+    pub pass: Option<RenderPass>,
+
+    /// Comma-separated render passes sharing a single Luau evaluation and geometry upload per frame.
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "pass")]
+    pub passes: Option<Vec<RenderPass>>,
 
     /// Render a single still frame to PNG (works without ffmpeg).
     #[arg(long)]
     pub still: Option<usize>,
 
-    /// Write a 3x3 PNG contact sheet with HUD timecodes (enabled automatically with --draft).
+    /// With --still, combine guide, depth, matte, and wire into one 2x2 inspection PNG.
+    #[arg(long)]
+    pub quad_view: bool,
+
+    /// Write a PNG contact sheet with HUD timecodes (enabled automatically with --draft).
     #[arg(long)]
     pub contact_sheet: bool,
+
+    /// Contact sheet sampling mode (auto picks per-shot midpoints for 2..=16 shots).
+    #[arg(long, value_enum, default_value_t = SheetMode::Auto)]
+    pub sheet_mode: SheetMode,
 
     /// Write a side-by-side PNG strip of OUT/IN frames for every cut in range.
     #[arg(long)]
@@ -106,6 +148,14 @@ pub struct RenderArgs {
     /// Overlay composition guides (rule of thirds, 90% safe frame, center crosshair).
     #[arg(long)]
     pub guides: bool,
+
+    /// MSAA sample count for visual passes (guide, clean, wire): 1 or 4. Depth/matte/normal stay 1x.
+    #[arg(long, default_value_t = 4)]
+    pub msaa: u32,
+
+    /// Calibrated depth range in metres as `near,far` (e.g. `1,40`) for stable depth across cuts.
+    #[arg(long)]
+    pub depth_range: Option<String>,
 
     /// Skip MP4 encoding (useful for PNG-only inspection without ffmpeg).
     #[arg(long)]
@@ -123,7 +173,7 @@ pub struct RenderArgs {
     #[arg(long, value_enum, default_value_t = HwAccel::Off)]
     pub hw: HwAccel,
 
-    /// Number of parallel Luau VM producer threads (auto: 1 for <30 frames, 2..=4 otherwise).
+    /// Number of parallel Luau VM / CPU raster worker threads (auto: 1 for <30 frames, 2..=4 otherwise).
     #[arg(long)]
     pub jobs: Option<usize>,
 

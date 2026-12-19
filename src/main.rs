@@ -5,6 +5,7 @@ mod inspect;
 mod lua_rt;
 mod scene;
 mod sha256;
+mod telemetry;
 mod video;
 
 use anyhow::{Context, Result, bail};
@@ -12,19 +13,23 @@ use clap::Parser;
 use crossbeam_channel::bounded;
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::cli::{Cli, Command, RenderArgs};
+use crate::cli::{Cli, Command, DiffArgs, RenderArgs};
 use crate::cpu_raster::CpuRasterizer;
-use crate::gpu::{AdapterReport, GpuProbe, HeadlessRenderer, probe_gpu, validate_builtin_wgsl};
-use crate::inspect::{ContactSheetCollector, CutStripCollector, write_png_rgba};
+use crate::gpu::{
+    AdapterReport, FrameTag, GpuProbe, HeadlessRenderer, probe_gpu, validate_builtin_wgsl,
+};
+use crate::inspect::{
+    ContactSheetCollector, CutStripCollector, diff_pngs, write_png_rgba, write_quad_view_png,
+};
 use crate::lua_rt::{PreparedFrame, SceneRuntime};
-use crate::scene::{CameraUniforms, Triangle};
+use crate::scene::{CameraUniforms, RenderPass, Triangle};
 use crate::sha256::{sha256_bytes, sha256_file};
+use crate::telemetry::{ShotFraming, analyze_frame_framing};
 use crate::video::{FfmpegStatus, VideoProbeMeta, VideoWriter, probe_ffmpeg};
 
 #[derive(Serialize)]
@@ -53,6 +58,15 @@ struct ListReport {
 }
 
 #[derive(Serialize)]
+struct PassOutputReport {
+    pass: String,
+    video_path: Option<String>,
+    video_sha256: Option<String>,
+    still_path: Option<String>,
+    video: Option<VideoProbeMeta>,
+}
+
+#[derive(Serialize)]
 struct RenderReport {
     ok: bool,
     scene: String,
@@ -64,7 +78,9 @@ struct RenderReport {
     start_frame: usize,
     frame_count: usize,
     jobs: usize,
+    msaa: u32,
     guides: bool,
+    depth_range: Option<[f32; 2]>,
     zero_copy_readback: bool,
     encoder: Option<String>,
     adapter: AdapterReport,
@@ -75,21 +91,29 @@ struct RenderReport {
     cuts_path: Option<String>,
     manifest_path: Option<String>,
     video: Option<VideoProbeMeta>,
+    pass_outputs: Vec<PassOutputReport>,
+    framing: Vec<ShotFraming>,
     elapsed_seconds: f64,
 }
 
 enum FrameRenderer {
-    Gpu(HeadlessRenderer),
+    Gpu(Box<HeadlessRenderer>),
     Cpu(CpuRasterizer),
 }
 
 impl FrameRenderer {
-    fn open(width: u32, height: u32, force_software: bool, force_cpu_raster: bool) -> Self {
+    fn open(
+        width: u32,
+        height: u32,
+        force_software: bool,
+        force_cpu_raster: bool,
+        requested_msaa: u32,
+    ) -> Self {
         if force_cpu_raster {
             return Self::Cpu(CpuRasterizer::new(width, height));
         }
-        match HeadlessRenderer::new(width, height, force_software) {
-            Ok(gpu) => Self::Gpu(gpu),
+        match HeadlessRenderer::new(width, height, force_software, requested_msaa) {
+            Ok(gpu) => Self::Gpu(Box::new(gpu)),
             Err(err) => {
                 eprintln!(
                     "warning: no Vulkan adapter available ({err:#}); falling back to built-in CPU rasterizer"
@@ -113,41 +137,85 @@ impl FrameRenderer {
         }
     }
 
-    fn render_one(&mut self, uniforms: &CameraUniforms, triangles: &[Triangle]) -> Result<Vec<u8>> {
+    fn msaa_samples(&self) -> u32 {
         match self {
-            Self::Gpu(r) => r.render_one(uniforms, triangles),
-            Self::Cpu(r) => r.render_one(uniforms, triangles),
+            Self::Gpu(r) => r.msaa_samples(),
+            Self::Cpu(_) => 1,
         }
     }
 
-    fn submit_frame<G, F>(
+    fn render_passes_one(
         &mut self,
-        frame_idx: usize,
-        uniforms: &CameraUniforms,
+        base_uniforms: &CameraUniforms,
         triangles: &[Triangle],
-        get_buf: G,
-        on_frame: F,
-    ) -> Result<()>
-    where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
-    {
+        passes: &[RenderPass],
+    ) -> Result<Vec<Vec<u8>>> {
+        let base_shadow = base_uniforms.light[3];
         match self {
-            Self::Gpu(r) => r.submit_frame(frame_idx, uniforms, triangles, get_buf, on_frame),
-            Self::Cpu(r) => r.submit_frame(frame_idx, uniforms, triangles, get_buf, on_frame),
+            Self::Gpu(gpu) => {
+                let tri_count = gpu.upload_triangles(triangles);
+                let mut results: Vec<Option<Vec<u8>>> = vec![None; passes.len()];
+                let cap = triangles_frame_bytes(base_uniforms);
+                for (pass_idx, &pass) in passes.iter().enumerate() {
+                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow);
+                    let tag = FrameTag {
+                        frame_idx: 0,
+                        pass_idx,
+                        shot_num: 1,
+                        lens_mm: 35.0,
+                    };
+                    gpu.submit_pass(
+                        tag,
+                        &u,
+                        tri_count,
+                        |_| Vec::with_capacity(cap),
+                        |done_tag, buf| {
+                            results[done_tag.pass_idx] = Some(buf);
+                            Ok(())
+                        },
+                    )?;
+                }
+                gpu.flush(
+                    |_| Vec::with_capacity(cap),
+                    |done_tag, buf| {
+                        results[done_tag.pass_idx] = Some(buf);
+                        Ok(())
+                    },
+                )?;
+                results
+                    .into_iter()
+                    .map(|r| r.ok_or_else(|| anyhow::anyhow!("missing pass output from GPU")))
+                    .collect()
+            }
+            Self::Cpu(cpu) => {
+                let mut out = Vec::with_capacity(passes.len());
+                for &pass in passes {
+                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow);
+                    out.push(cpu.render_one(&u, triangles)?);
+                }
+                Ok(out)
+            }
         }
     }
+}
 
-    fn flush<G, F>(&mut self, get_buf: G, on_frame: F) -> Result<()>
-    where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
-    {
-        match self {
-            Self::Gpu(r) => r.flush(get_buf, on_frame),
-            Self::Cpu(r) => r.flush(get_buf, on_frame),
-        }
-    }
+fn triangles_frame_bytes(u: &CameraUniforms) -> usize {
+    (u.horizon[3] as usize) * (u.zenith[3] as usize) * 4
+}
+
+fn uniforms_for_pass(base: &CameraUniforms, pass: RenderPass, base_shadow: f32) -> CameraUniforms {
+    let mut u = *base;
+    u.settings[0] = pass.shader_id();
+    u.settings[1] = 0;
+    let guides_bit = base.settings[3] & 1;
+    let clean_bit = if pass.is_clean() { 2 } else { 0 };
+    u.settings[3] = guides_bit | clean_bit;
+    u.light[3] = if pass == RenderPass::Guide {
+        base_shadow
+    } else {
+        0.0
+    };
+    u
 }
 
 const STARTER_TEMPLATE: &str = r#"-- Minimal mg-render scene template.
@@ -161,7 +229,7 @@ return {
             stage = function(scene, beat)
                 local t = ease_in_out(beat.u)
                 scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
-                scene:ground(80, 0x8d959b, 0)
+                scene:ground(80, 0x8d959b, 0, 1.0)
 
                 scene:group(SET)
                 scene:box(vec(0, 1.0, -5), vec(6, 2, 1.2), 0x4b5c6b)
@@ -180,7 +248,7 @@ return {
             stage = function(scene, beat)
                 local t = ease_in_out(beat.u)
                 scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
-                scene:ground(80, 0x8d959b, 0)
+                scene:ground(80, 0x8d959b, 0, 1.0)
 
                 scene:group(SET)
                 scene:box(vec(0, 1.0, -5), vec(6, 2, 1.2), 0x4b5c6b)
@@ -217,8 +285,9 @@ fn run() -> Result<()> {
         Command::Doctor(args) => cmd_doctor(args.json),
         Command::List(args) => cmd_list(&args.dir, args.json),
         Command::New(args) => cmd_new(&args.name, &args.dir),
-        Command::Validate(args) => cmd_validate(&args.scene, args.json),
+        Command::Validate(args) => cmd_validate(&args.scene, args.all_frames, args.json),
         Command::Info(args) => cmd_info(&args.scene, args.json),
+        Command::Diff(args) => cmd_diff(args),
         Command::Render(args) => cmd_render(args),
     }
 }
@@ -270,7 +339,10 @@ fn cmd_doctor(json: bool) -> Result<()> {
                 report.ffmpeg.version.as_deref().unwrap_or("found")
             );
             if !report.ffmpeg.hw_encoders.is_empty() {
-                println!("            hw encoders: {}", report.ffmpeg.hw_encoders.join(", "));
+                println!(
+                    "            hw encoders: {}",
+                    report.ffmpeg.hw_encoders.join(", ")
+                );
             }
         } else {
             println!(
@@ -305,9 +377,7 @@ fn collect_luau_scenes(dir: &Path, out: &mut Vec<SceneListEntry>) -> Result<()> 
         let meta = entry.metadata()?;
         if meta.is_dir() {
             collect_luau_scenes(&path, out)?;
-        } else if meta.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("luau")
-        {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("luau") {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -333,7 +403,10 @@ fn cmd_list(dir: &Path, json: bool) -> Result<()> {
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            println!("no scenes found in {} (directory does not exist)", report.dir);
+            println!(
+                "no scenes found in {} (directory does not exist)",
+                report.dir
+            );
         }
         return Ok(());
     }
@@ -379,17 +452,21 @@ fn cmd_new(name: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_validate(scene_path: &Path, json: bool) -> Result<()> {
+fn cmd_validate(scene_path: &Path, all_frames: bool, json: bool) -> Result<()> {
     let start = Instant::now();
     validate_builtin_wgsl()?;
     let mut rt = SceneRuntime::load_file(scene_path)?;
-    let report = rt.validate(true, start)?;
+    let report = rt.validate(true, all_frames, start)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
             "OK  {}  ({} fps, {} frames, {:.2}s, validated in {:.1} ms)",
-            report.scene, report.fps, report.total_frames, report.duration_seconds, report.elapsed_ms
+            report.scene,
+            report.fps,
+            report.total_frames,
+            report.duration_seconds,
+            report.elapsed_ms
         );
         for s in &report.shots {
             println!(
@@ -402,6 +479,11 @@ fn cmd_validate(scene_path: &Path, json: bool) -> Result<()> {
                 s.first_lens_mm,
                 s.last_lens_mm
             );
+        }
+        for f in &report.framing {
+            for note in &f.notes {
+                println!("  framing shot {:02} ({}): {note}", f.shot, f.name);
+            }
         }
         for w in &report.warnings {
             println!("  warning: {w}");
@@ -430,6 +512,39 @@ fn cmd_info(scene_path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_diff(args: DiffArgs) -> Result<()> {
+    if let Some(ref out) = args.out {
+        check_no_overwrite(&[out.as_path()], args.force)?;
+    }
+    let report = diff_pngs(
+        &args.image_a,
+        &args.image_b,
+        args.threshold,
+        args.out.as_deref(),
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let psnr = report
+            .psnr_db
+            .map(|v| format!("{v:.2} dB"))
+            .unwrap_or_else(|| "inf".to_string());
+        println!(
+            "diff {}x{} | changed={} ({:.2}%) | mean={:.2} | max={} | psnr={psnr}",
+            report.width,
+            report.height,
+            report.changed_pixels,
+            report.changed_percent,
+            report.mean_abs_diff,
+            report.max_diff
+        );
+        if let Some(ref p) = report.out_path {
+            println!("  heatmap: {p}");
+        }
+    }
+    Ok(())
+}
+
 fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     let stem = base
         .file_stem()
@@ -437,6 +552,60 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
         .unwrap_or("render");
     let dir = base.parent().unwrap_or_else(|| Path::new("."));
     dir.join(format!("{stem}.{suffix}"))
+}
+
+fn derive_pass_path(base: &Path, pass: RenderPass, is_multi: bool) -> PathBuf {
+    if !is_multi {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("render");
+    let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let dir = base.parent().unwrap_or_else(|| Path::new("."));
+    dir.join(format!("{stem}-{}.{ext}", pass.as_str()))
+}
+
+fn resolve_passes(single: Option<RenderPass>, multi: Option<Vec<RenderPass>>) -> Vec<RenderPass> {
+    if let Some(list) = multi {
+        let mut out = Vec::new();
+        for p in list {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![single.unwrap_or(RenderPass::Guide)]
+}
+
+fn parse_depth_range(spec: Option<&str>) -> Result<Option<(f32, f32)>> {
+    let Some(s) = spec else {
+        return Ok(None);
+    };
+    let mut parts = s.split(',').map(str::trim);
+    let near_s = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("--depth-range expects `near,far` (e.g. `1,40`)"))?;
+    let far_s = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("--depth-range expects `near,far` (e.g. `1,40`)"))?;
+    if parts.next().is_some() {
+        bail!("--depth-range expects exactly two comma-separated values `near,far`");
+    }
+    let near: f32 = near_s
+        .parse()
+        .with_context(|| format!("invalid near value in --depth-range: {near_s:?}"))?;
+    let far: f32 = far_s
+        .parse()
+        .with_context(|| format!("invalid far value in --depth-range: {far_s:?}"))?;
+    if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+        bail!("--depth-range must satisfy 0 < near < far (got {near}, {far})");
+    }
+    Ok(Some((near, far)))
 }
 
 fn check_no_overwrite(paths: &[&Path], force: bool) -> Result<()> {
@@ -473,8 +642,29 @@ fn resolve_jobs(requested: Option<usize>, frame_count: usize) -> Result<usize> {
     Ok(n.clamp(2, 4).min(frame_count))
 }
 
+struct PreparedCpuFrame {
+    frame_idx: usize,
+    shot_num: usize,
+    lens_mm: f32,
+    framing: Option<ShotFraming>,
+    pass_buffers: Vec<Vec<u8>>,
+}
+
 fn cmd_render(args: RenderArgs) -> Result<()> {
     let started = Instant::now();
+    if args.msaa != 1 && args.msaa != 4 {
+        bail!("--msaa must be 1 or 4 (got {})", args.msaa);
+    }
+    let depth_range = parse_depth_range(args.depth_range.as_deref())?;
+    let depth_range_json = depth_range.map(|(n, f)| [n, f]);
+    if args.quad_view && args.still.is_none() {
+        bail!("--quad-view requires --still <frame>");
+    }
+
+    let passes = resolve_passes(args.pass, args.passes.clone());
+    let is_multi_pass = passes.len() > 1;
+    let solo_clean = !is_multi_pass && passes[0].is_clean();
+
     let scene_name = args.scene.display().to_string();
     let scene_source = std::fs::read_to_string(&args.scene)
         .with_context(|| format!("failed to read scene file {scene_name}"))?;
@@ -496,53 +686,175 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         bail!("resolution {width}x{height} must be even for yuv420p video encoding");
     }
 
-    // Still mode: render a single PNG frame without FFmpeg.
+    // Still mode: render single frame (or 2x2 quad-view / multi-pass stills) without FFmpeg.
     if let Some(still_frame) = args.still {
-        let out_path = args.out.clone().unwrap_or_else(|| {
+        if args.quad_view {
+            let out_path = args.out.clone().unwrap_or_else(|| {
+                PathBuf::from("renders").join(format!("{scene_stem}-quad-f{still_frame:04}.png"))
+            });
+            check_no_overwrite(&[out_path.as_path()], args.force)?;
+
+            let (shot_info, _) = rt.evaluate_frame(still_frame, RenderPass::Guide)?;
+            let base_u = rt.scene_data().build_uniforms_ext(
+                width,
+                height,
+                RenderPass::Guide,
+                args.guides,
+                depth_range,
+            )?;
+            let framing = vec![analyze_frame_framing(
+                shot_info.shot,
+                &shot_info.name,
+                still_frame,
+                &base_u,
+                &rt.scene_data().triangles,
+            )];
+
+            let mut renderer =
+                FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
+            let adapter = renderer.adapter_info().clone();
+            let zero_copy = renderer.is_zero_copy_readback();
+            let msaa = renderer.msaa_samples();
+
+            let quad_passes = [
+                RenderPass::Guide,
+                RenderPass::Depth,
+                RenderPass::Matte,
+                RenderPass::Wire,
+            ];
+            let bufs =
+                renderer.render_passes_one(&base_u, &rt.scene_data().triangles, &quad_passes)?;
+            let guide_label = format!("GUIDE S{:02} F{still_frame:04}", shot_info.shot);
+            write_quad_view_png(
+                &out_path,
+                width,
+                height,
+                &[
+                    (&guide_label, &bufs[0]),
+                    ("DEPTH", &bufs[1]),
+                    ("MATTE", &bufs[2]),
+                    ("WIRE", &bufs[3]),
+                ],
+            )?;
+
+            let pass_outputs = vec![PassOutputReport {
+                pass: "quad".to_string(),
+                video_path: None,
+                video_sha256: None,
+                still_path: Some(out_path.display().to_string()),
+                video: None,
+            }];
+            let report = RenderReport {
+                ok: true,
+                scene: rt.path,
+                scene_sha256,
+                pass: "quad".to_string(),
+                width,
+                height,
+                fps,
+                start_frame: still_frame,
+                frame_count: 1,
+                jobs: 1,
+                msaa,
+                guides: args.guides,
+                depth_range: depth_range_json,
+                zero_copy_readback: zero_copy,
+                encoder: None,
+                adapter,
+                video_path: None,
+                video_sha256: None,
+                still_path: Some(out_path.display().to_string()),
+                contact_sheet_path: None,
+                cuts_path: None,
+                manifest_path: None,
+                video: None,
+                pass_outputs,
+                framing,
+                elapsed_seconds: started.elapsed().as_secs_f64(),
+            };
+            emit_render_report(&report, args.json);
+            return Ok(());
+        }
+
+        let base_out = args.out.clone().unwrap_or_else(|| {
             PathBuf::from("renders").join(format!(
                 "{scene_stem}-{}-f{still_frame:04}.png",
-                args.pass.as_str()
+                passes[0].as_str()
             ))
         });
-        check_no_overwrite(&[out_path.as_path()], args.force)?;
+        let still_paths: Vec<PathBuf> = passes
+            .iter()
+            .map(|&p| derive_pass_path(&base_out, p, is_multi_pass))
+            .collect();
+        let refs: Vec<&Path> = still_paths.iter().map(PathBuf::as_path).collect();
+        check_no_overwrite(&refs, args.force)?;
 
-        rt.evaluate_frame(still_frame, args.pass)?;
-        let uniforms = rt
-            .scene_data()
-            .build_uniforms_with_flags(width, height, args.pass, args.guides)?;
+        let eval_pass = if solo_clean {
+            RenderPass::Clean
+        } else {
+            RenderPass::Guide
+        };
+        let (shot_info, _) = rt.evaluate_frame(still_frame, eval_pass)?;
+        let base_u = rt.scene_data().build_uniforms_ext(
+            width,
+            height,
+            eval_pass,
+            args.guides,
+            depth_range,
+        )?;
+        let framing = vec![analyze_frame_framing(
+            shot_info.shot,
+            &shot_info.name,
+            still_frame,
+            &base_u,
+            &rt.scene_data().triangles,
+        )];
 
-        let mut renderer = FrameRenderer::open(width, height, args.software, args.cpu_raster);
+        let mut renderer =
+            FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
         let adapter = renderer.adapter_info().clone();
         let zero_copy = renderer.is_zero_copy_readback();
+        let msaa = renderer.msaa_samples();
 
-        let rgba = {
-            let sd = rt.scene_data();
-            renderer.render_one(&uniforms, &sd.triangles)?
-        };
-        write_png_rgba(&out_path, width, height, &rgba)?;
+        let bufs = renderer.render_passes_one(&base_u, &rt.scene_data().triangles, &passes)?;
+        let mut pass_outputs = Vec::with_capacity(passes.len());
+        for (i, &p) in passes.iter().enumerate() {
+            write_png_rgba(&still_paths[i], width, height, &bufs[i])?;
+            pass_outputs.push(PassOutputReport {
+                pass: p.as_str().to_string(),
+                video_path: None,
+                video_sha256: None,
+                still_path: Some(still_paths[i].display().to_string()),
+                video: None,
+            });
+        }
 
         let report = RenderReport {
             ok: true,
             scene: rt.path,
             scene_sha256,
-            pass: args.pass.as_str().to_string(),
+            pass: passes[0].as_str().to_string(),
             width,
             height,
             fps,
             start_frame: still_frame,
             frame_count: 1,
             jobs: 1,
+            msaa,
             guides: args.guides,
+            depth_range: depth_range_json,
             zero_copy_readback: zero_copy,
             encoder: None,
             adapter,
             video_path: None,
             video_sha256: None,
-            still_path: Some(out_path.display().to_string()),
+            still_path: Some(still_paths[0].display().to_string()),
             contact_sheet_path: None,
             cuts_path: None,
             manifest_path: None,
             video: None,
+            pass_outputs,
+            framing,
             elapsed_seconds: started.elapsed().as_secs_f64(),
         };
         emit_render_report(&report, args.json);
@@ -581,14 +893,23 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     };
 
     let effective_jobs = resolve_jobs(args.jobs, count)?;
+    let end_frame = start_frame + count;
 
     let base_out = args.out.clone().unwrap_or_else(|| {
         let draft_tag = if args.draft { "-draft" } else { "" };
+        let pass_tag = if is_multi_pass {
+            "multi"
+        } else {
+            passes[0].as_str()
+        };
         PathBuf::from("renders").join(format!(
-            "{scene_stem}-{}{range_suffix}{draft_tag}.mp4",
-            args.pass.as_str()
+            "{scene_stem}-{pass_tag}{range_suffix}{draft_tag}.mp4"
         ))
     });
+    let pass_video_paths: Vec<PathBuf> = passes
+        .iter()
+        .map(|&p| derive_pass_path(&base_out, p, is_multi_pass))
+        .collect();
 
     let want_sheet = args.contact_sheet || args.draft;
     let want_cuts = args.cuts;
@@ -602,6 +923,25 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         .map(|s| (s.first - 1, s.shot - 1, s.first, s.shot))
         .collect();
 
+    let shots_in_range: Vec<(usize, usize)> = rt
+        .info
+        .shots
+        .iter()
+        .filter(|s| s.end_exclusive > start_frame && s.first < end_frame)
+        .map(|s| (s.first, s.end_exclusive))
+        .collect();
+
+    let mut midpoint_shots: HashMap<usize, (usize, String)> = HashMap::new();
+    for s in &rt.info.shots {
+        let lo = s.first.max(start_frame);
+        let hi = s.end_exclusive.min(end_frame);
+        if lo < hi {
+            let ideal_mid = s.first + s.frames / 2;
+            let pick = ideal_mid.clamp(lo, hi - 1);
+            midpoint_shots.insert(pick, (s.shot, s.name.clone()));
+        }
+    }
+
     let sheet_out_path = sidecar_path(&base_out, "sheet.png");
     let cuts_out_path = sidecar_path(&base_out, "cuts.png");
     let manifest_path = sidecar_path(&base_out, "json");
@@ -613,7 +953,9 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     // Check overwrite protection BEFORE launching renderer or ffmpeg.
     let mut guarded_paths: Vec<&Path> = vec![manifest_path.as_path()];
     if want_video {
-        guarded_paths.push(base_out.as_path());
+        for p in &pass_video_paths {
+            guarded_paths.push(p.as_path());
+        }
     }
     if want_sheet {
         guarded_paths.push(sheet_out_path.as_path());
@@ -623,173 +965,413 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     }
     check_no_overwrite(&guarded_paths, args.force)?;
 
-    let mut renderer = FrameRenderer::open(width, height, args.software, args.cpu_raster);
+    let mut renderer =
+        FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
+    let msaa = renderer.msaa_samples();
 
-    let mut sheet = want_sheet.then(|| ContactSheetCollector::new(start_frame, count, width, height));
-
-    let writer = if want_video {
-        Some(VideoWriter::spawn(
-            &base_out,
+    let mut sheet = want_sheet.then(|| {
+        ContactSheetCollector::new(
+            start_frame,
+            count,
+            &shots_in_range,
+            args.sheet_mode,
             width,
             height,
-            fps,
-            count,
-            args.draft,
-            args.hw,
-        )?)
+        )
+    });
+
+    let writers: Vec<Option<VideoWriter>> = if want_video {
+        let mut ws = Vec::with_capacity(passes.len());
+        for p_path in &pass_video_paths {
+            ws.push(Some(VideoWriter::spawn(
+                p_path, width, height, fps, count, args.draft, args.hw,
+            )?));
+        }
+        ws
     } else {
-        None
+        (0..passes.len()).map(|_| None).collect()
     };
-    let encoder_used = writer.as_ref().map(|w| w.encoder().to_string());
+    let encoder_used = writers
+        .first()
+        .and_then(|w| w.as_ref())
+        .map(|w| w.encoder().to_string());
 
+    let eval_pass = if solo_clean {
+        RenderPass::Clean
+    } else {
+        RenderPass::Guide
+    };
     let frame_bytes = (width as usize) * (height as usize) * 4;
-    let local_buf: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
-    let meta_queue: Rc<RefCell<VecDeque<(usize, f32)>>> = Rc::new(RefCell::new(VecDeque::new()));
+    let mut framing_records: Vec<ShotFraming> = Vec::with_capacity(midpoint_shots.len());
 
-    let mut get_buf = || {
-        if let Some(ref w) = writer {
-            w.take_buffer()
-        } else {
-            local_buf
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| Vec::with_capacity(frame_bytes))
+    let writers_cell = RefCell::new(writers);
+    let local_buf_cell = RefCell::new(Some(Vec::with_capacity(frame_bytes)));
+
+    let mut get_buf = |tag: FrameTag| {
+        if let Some(Some(w)) = writers_cell.borrow().get(tag.pass_idx) {
+            return w.take_buffer();
         }
+        local_buf_cell
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(frame_bytes))
     };
 
-    let mut on_frame = |frame_idx: usize, buf: Vec<u8>| -> Result<()> {
-        let (shot_num, lens_mm) = meta_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or((1, 35.0));
-        if let Some(ref mut s) = sheet {
-            s.capture(frame_idx, &buf, shot_num, fps, lens_mm)?;
+    let mut on_frame = |tag: FrameTag, buf: Vec<u8>| -> Result<()> {
+        if tag.pass_idx == 0 {
+            if let Some(ref mut s) = sheet {
+                s.capture(tag.frame_idx, &buf, tag.shot_num, fps, tag.lens_mm)?;
+            }
+            if let Some(ref mut c) = cut_strip {
+                c.capture(tag.frame_idx, &buf)?;
+            }
         }
-        if let Some(ref mut c) = cut_strip {
-            c.capture(frame_idx, &buf)?;
-        }
-        if let Some(ref w) = writer {
+        let mut ws = writers_cell.borrow_mut();
+        if let Some(Some(w)) = ws.get_mut(tag.pass_idx) {
             w.send_frame(buf)?;
         } else {
-            *local_buf.borrow_mut() = Some(buf);
+            *local_buf_cell.borrow_mut() = Some(buf);
         }
         Ok(())
     };
 
-    if effective_jobs == 1 {
-        for i in 0..count {
-            let frame_idx = start_frame + i;
-            let (shot_info, lens_mm) = rt.evaluate_frame(frame_idx, args.pass)?;
-            let uniforms = rt.scene_data().build_uniforms_with_flags(
-                width,
-                height,
-                args.pass,
-                args.guides,
-            )?;
-            meta_queue.borrow_mut().push_back((shot_info.shot, lens_mm));
-            let sd = rt.scene_data();
-            renderer.submit_frame(frame_idx, &uniforms, &sd.triangles, &mut get_buf, &mut on_frame)?;
-        }
-        renderer.flush(&mut get_buf, &mut on_frame)?;
-    } else {
-        let cancel = AtomicBool::new(false);
-        let (tri_recycle_tx, tri_recycle_rx) = bounded::<Vec<Triangle>>(effective_jobs * 2);
-        let pass = args.pass;
-        let guides = args.guides;
+    match &mut renderer {
+        FrameRenderer::Cpu(_) if effective_jobs > 1 => {
+            let cancel = AtomicBool::new(false);
+            let guides = args.guides;
+            let passes_ref = &passes;
+            let mid_ref = &midpoint_shots;
 
-        let render_res: Result<()> = std::thread::scope(|scope| {
-            let mut rxs = Vec::with_capacity(effective_jobs);
-            for w in 0..effective_jobs {
-                let (tx, rx) = bounded::<Result<PreparedFrame>>(2);
-                rxs.push(rx);
-                let src = scene_source.as_str();
-                let name = scene_name.as_str();
-                let cancel_ref = &cancel;
-                let recycle_rx = tri_recycle_rx.clone();
+            let render_res: Result<()> = std::thread::scope(|scope| {
+                let mut rxs = Vec::with_capacity(effective_jobs);
+                for w in 0..effective_jobs {
+                    let (tx, rx) = bounded::<Result<PreparedCpuFrame>>(2);
+                    rxs.push(rx);
+                    let src = scene_source.as_str();
+                    let name = scene_name.as_str();
+                    let cancel_ref = &cancel;
 
-                scope.spawn(move || {
-                    let mut worker_rt = match SceneRuntime::load_source(name, src) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return;
+                    scope.spawn(move || {
+                        let mut worker_rt = match SceneRuntime::load_source(name, src) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        let mut worker_cpu = CpuRasterizer::new(width, height);
+                        let mut reused_tris: Vec<Triangle> = Vec::new();
+                        let mut i = w;
+                        while i < count {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let frame_idx = start_frame + i;
+                            let prepared = worker_rt.evaluate_frame_into(
+                                frame_idx,
+                                eval_pass,
+                                width,
+                                height,
+                                guides,
+                                depth_range,
+                                std::mem::take(&mut reused_tris),
+                            );
+                            let pf = match prepared {
+                                Ok(pf) => pf,
+                                Err(e) => {
+                                    let _ = tx.send(Err(e));
+                                    return;
+                                }
+                            };
+                            let framing = mid_ref.get(&frame_idx).map(|(sn, sname)| {
+                                analyze_frame_framing(
+                                    *sn,
+                                    sname,
+                                    frame_idx,
+                                    &pf.uniforms,
+                                    &pf.triangles,
+                                )
+                            });
+                            let base_shadow = pf.uniforms.light[3];
+                            let mut pass_buffers = Vec::with_capacity(passes_ref.len());
+                            for &p in passes_ref {
+                                let u = uniforms_for_pass(&pf.uniforms, p, base_shadow);
+                                let mut buf = vec![0u8; frame_bytes];
+                                worker_cpu.render_into(&u, &pf.triangles, &mut buf);
+                                pass_buffers.push(buf);
+                            }
+                            reused_tris = pf.triangles;
+                            reused_tris.clear();
+
+                            let out = PreparedCpuFrame {
+                                frame_idx,
+                                shot_num: pf.shot_num,
+                                lens_mm: pf.lens_mm,
+                                framing,
+                                pass_buffers,
+                            };
+                            if tx.send(Ok(out)).is_err() {
+                                break;
+                            }
+                            i += effective_jobs;
+                        }
+                    });
+                }
+
+                let mut loop_res: Result<()> = Ok(());
+                for i in 0..count {
+                    let rx = &rxs[i % effective_jobs];
+                    let frame = match rx.recv() {
+                        Ok(Ok(f)) => f,
+                        Ok(Err(e)) => {
+                            loop_res = Err(e);
+                            break;
+                        }
+                        Err(_) => {
+                            loop_res = Err(anyhow::anyhow!(
+                                "CPU render worker {} exited unexpectedly",
+                                i % effective_jobs
+                            ));
+                            break;
                         }
                     };
-                    let mut i = w;
-                    while i < count {
-                        if cancel_ref.load(Ordering::Relaxed) {
+                    if let Some(f) = frame.framing {
+                        framing_records.push(f);
+                    }
+                    for (pass_idx, buf) in frame.pass_buffers.into_iter().enumerate() {
+                        let tag = FrameTag {
+                            frame_idx: frame.frame_idx,
+                            pass_idx,
+                            shot_num: frame.shot_num,
+                            lens_mm: frame.lens_mm,
+                        };
+                        if let Err(e) = on_frame(tag, buf) {
+                            loop_res = Err(e);
                             break;
                         }
-                        let frame_idx = start_frame + i;
-                        let reused = recycle_rx.try_recv().unwrap_or_default();
-                        let res = worker_rt.evaluate_frame_into(
-                            frame_idx, pass, width, height, guides, reused,
-                        );
-                        let failed = res.is_err();
-                        if tx.send(res).is_err() || failed {
-                            break;
-                        }
-                        i += effective_jobs;
                     }
-                });
-            }
-
-            let mut loop_res: Result<()> = Ok(());
-            for i in 0..count {
-                let rx = &rxs[i % effective_jobs];
-                let prepared = match rx.recv() {
-                    Ok(Ok(p)) => p,
-                    Ok(Err(e)) => {
-                        loop_res = Err(e);
+                    if loop_res.is_err() {
                         break;
                     }
-                    Err(_) => {
-                        loop_res = Err(anyhow::anyhow!(
-                            "Luau producer worker {} exited unexpectedly",
-                            i % effective_jobs
-                        ));
-                        break;
-                    }
-                };
-                meta_queue
-                    .borrow_mut()
-                    .push_back((prepared.shot_num, prepared.lens_mm));
-                if let Err(e) = renderer.submit_frame(
-                    prepared.frame_idx,
-                    &prepared.uniforms,
-                    &prepared.triangles,
-                    &mut get_buf,
-                    &mut on_frame,
-                ) {
-                    loop_res = Err(e);
-                    break;
                 }
-                let mut tris = prepared.triangles;
-                tris.clear();
-                let _ = tri_recycle_tx.try_send(tris);
-            }
-
-            if loop_res.is_err() {
-                cancel.store(true, Ordering::Relaxed);
-                // Drop receivers immediately so any worker blocked in tx.send wakes up and exits.
+                if loop_res.is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 drop(rxs);
-                return loop_res;
+                loop_res
+            });
+            render_res?;
+        }
+        FrameRenderer::Cpu(cpu) => {
+            for i in 0..count {
+                let frame_idx = start_frame + i;
+                let (shot_info, lens_mm) = rt.evaluate_frame(frame_idx, eval_pass)?;
+                let base_u = rt.scene_data().build_uniforms_ext(
+                    width,
+                    height,
+                    eval_pass,
+                    args.guides,
+                    depth_range,
+                )?;
+                let sd = rt.scene_data();
+                if let Some((sn, sname)) = midpoint_shots.get(&frame_idx) {
+                    framing_records.push(analyze_frame_framing(
+                        *sn,
+                        sname,
+                        frame_idx,
+                        &base_u,
+                        &sd.triangles,
+                    ));
+                }
+                let base_shadow = base_u.light[3];
+                for (pass_idx, &p) in passes.iter().enumerate() {
+                    let u = uniforms_for_pass(&base_u, p, base_shadow);
+                    let tag = FrameTag {
+                        frame_idx,
+                        pass_idx,
+                        shot_num: shot_info.shot,
+                        lens_mm,
+                    };
+                    let mut buf = get_buf(tag);
+                    buf.resize(frame_bytes, 0);
+                    cpu.render_into(&u, &sd.triangles, &mut buf);
+                    on_frame(tag, buf)?;
+                }
             }
-            drop(rxs);
-            renderer.flush(&mut get_buf, &mut on_frame)
-        });
-        render_res?;
+        }
+        FrameRenderer::Gpu(gpu) if effective_jobs == 1 => {
+            for i in 0..count {
+                let frame_idx = start_frame + i;
+                let (shot_info, lens_mm) = rt.evaluate_frame(frame_idx, eval_pass)?;
+                let base_u = rt.scene_data().build_uniforms_ext(
+                    width,
+                    height,
+                    eval_pass,
+                    args.guides,
+                    depth_range,
+                )?;
+                let sd = rt.scene_data();
+                if let Some((sn, sname)) = midpoint_shots.get(&frame_idx) {
+                    framing_records.push(analyze_frame_framing(
+                        *sn,
+                        sname,
+                        frame_idx,
+                        &base_u,
+                        &sd.triangles,
+                    ));
+                }
+                let tri_count = gpu.upload_triangles(&sd.triangles);
+                let base_shadow = base_u.light[3];
+                for (pass_idx, &p) in passes.iter().enumerate() {
+                    let u = uniforms_for_pass(&base_u, p, base_shadow);
+                    let tag = FrameTag {
+                        frame_idx,
+                        pass_idx,
+                        shot_num: shot_info.shot,
+                        lens_mm,
+                    };
+                    gpu.submit_pass(tag, &u, tri_count, &mut get_buf, &mut on_frame)?;
+                }
+            }
+            gpu.flush(&mut get_buf, &mut on_frame)?;
+        }
+        FrameRenderer::Gpu(gpu) => {
+            let cancel = AtomicBool::new(false);
+            let (tri_recycle_tx, tri_recycle_rx) = bounded::<Vec<Triangle>>(effective_jobs * 2);
+            let guides = args.guides;
+
+            let render_res: Result<()> = std::thread::scope(|scope| {
+                let mut rxs = Vec::with_capacity(effective_jobs);
+                for w in 0..effective_jobs {
+                    let (tx, rx) = bounded::<Result<PreparedFrame>>(2);
+                    rxs.push(rx);
+                    let src = scene_source.as_str();
+                    let name = scene_name.as_str();
+                    let cancel_ref = &cancel;
+                    let recycle_rx = tri_recycle_rx.clone();
+
+                    scope.spawn(move || {
+                        let mut worker_rt = match SceneRuntime::load_source(name, src) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        let mut i = w;
+                        while i < count {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let frame_idx = start_frame + i;
+                            let reused = recycle_rx.try_recv().unwrap_or_default();
+                            let res = worker_rt.evaluate_frame_into(
+                                frame_idx,
+                                eval_pass,
+                                width,
+                                height,
+                                guides,
+                                depth_range,
+                                reused,
+                            );
+                            let failed = res.is_err();
+                            if tx.send(res).is_err() || failed {
+                                break;
+                            }
+                            i += effective_jobs;
+                        }
+                    });
+                }
+
+                let mut loop_res: Result<()> = Ok(());
+                for i in 0..count {
+                    let rx = &rxs[i % effective_jobs];
+                    let prepared = match rx.recv() {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            loop_res = Err(e);
+                            break;
+                        }
+                        Err(_) => {
+                            loop_res = Err(anyhow::anyhow!(
+                                "Luau producer worker {} exited unexpectedly",
+                                i % effective_jobs
+                            ));
+                            break;
+                        }
+                    };
+                    if let Some((sn, sname)) = midpoint_shots.get(&prepared.frame_idx) {
+                        framing_records.push(analyze_frame_framing(
+                            *sn,
+                            sname,
+                            prepared.frame_idx,
+                            &prepared.uniforms,
+                            &prepared.triangles,
+                        ));
+                    }
+                    let tri_count = gpu.upload_triangles(&prepared.triangles);
+                    let base_shadow = prepared.uniforms.light[3];
+                    for (pass_idx, &p) in passes.iter().enumerate() {
+                        let u = uniforms_for_pass(&prepared.uniforms, p, base_shadow);
+                        let tag = FrameTag {
+                            frame_idx: prepared.frame_idx,
+                            pass_idx,
+                            shot_num: prepared.shot_num,
+                            lens_mm: prepared.lens_mm,
+                        };
+                        if let Err(e) =
+                            gpu.submit_pass(tag, &u, tri_count, &mut get_buf, &mut on_frame)
+                        {
+                            loop_res = Err(e);
+                            break;
+                        }
+                    }
+                    if loop_res.is_err() {
+                        break;
+                    }
+                    let mut tris = prepared.triangles;
+                    tris.clear();
+                    let _ = tri_recycle_tx.try_send(tris);
+                }
+
+                if loop_res.is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                    drop(rxs);
+                    return loop_res;
+                }
+                drop(rxs);
+                gpu.flush(&mut get_buf, &mut on_frame)
+            });
+            render_res?;
+        }
     }
 
-    let (video_meta, video_sha256) = if let Some(w) = writer {
-        let meta = w.finish()?;
-        let hash = sha256_file(&base_out)?;
-        (Some(meta), Some(hash))
-    } else {
-        (None, None)
-    };
+    let _ = get_buf;
+    drop(on_frame);
+    let writers = writers_cell.into_inner();
+    let mut pass_outputs = Vec::with_capacity(passes.len());
+    for (idx, w_opt) in writers.into_iter().enumerate() {
+        let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
+            let meta = w.finish()?;
+            let hash = sha256_file(&pass_video_paths[idx])?;
+            (
+                Some(pass_video_paths[idx].display().to_string()),
+                Some(hash),
+                Some(meta),
+            )
+        } else {
+            (None, None, None)
+        };
+        pass_outputs.push(PassOutputReport {
+            pass: passes[idx].as_str().to_string(),
+            video_path: v_path,
+            video_sha256: v_sha,
+            still_path: None,
+            video: v_meta,
+        });
+    }
 
     let sheet_path = if let Some(s) = sheet {
         s.finish(&sheet_out_path)?;
@@ -812,28 +1394,34 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         None
     };
 
+    framing_records.sort_by_key(|f| f.shot);
+
     let report = RenderReport {
         ok: true,
         scene: rt.path,
         scene_sha256,
-        pass: args.pass.as_str().to_string(),
+        pass: pass_outputs[0].pass.clone(),
         width,
         height,
         fps,
         start_frame,
         frame_count: count,
         jobs: effective_jobs,
+        msaa,
         guides: args.guides,
+        depth_range: depth_range_json,
         zero_copy_readback: zero_copy,
         encoder: encoder_used,
         adapter,
-        video_path: want_video.then(|| base_out.display().to_string()),
-        video_sha256,
+        video_path: pass_outputs[0].video_path.clone(),
+        video_sha256: pass_outputs[0].video_sha256.clone(),
         still_path: None,
         contact_sheet_path: sheet_path.as_ref().map(|p| p.display().to_string()),
         cuts_path: cuts_path.as_ref().map(|p| p.display().to_string()),
         manifest_path: Some(manifest_path.display().to_string()),
-        video: video_meta,
+        video: pass_outputs[0].video.clone(),
+        pass_outputs,
+        framing: framing_records,
         elapsed_seconds: started.elapsed().as_secs_f64(),
     };
 
@@ -856,24 +1444,36 @@ fn emit_render_report(report: &RenderReport, json: bool) {
         return;
     }
     println!(
-        "{} | {}x{} {} | {} frame(s) | jobs={} | {:.2}s | zero_copy={}",
+        "{} | {}x{} {} | {} frame(s) | jobs={} | msaa={} | {:.2}s | zero_copy={}",
         report.adapter.name,
         report.width,
         report.height,
         report.pass,
         report.frame_count,
         report.jobs,
+        report.msaa,
         report.elapsed_seconds,
         report.zero_copy_readback
     );
     if let Some(ref enc) = report.encoder {
         println!("  enc:   {enc}");
     }
-    if let Some(ref p) = report.video_path {
-        println!("  video: {p}");
-    }
-    if let Some(ref p) = report.still_path {
-        println!("  still: {p}");
+    if report.pass_outputs.len() > 1 {
+        for po in &report.pass_outputs {
+            if let Some(ref p) = po.video_path {
+                println!("  video [{}]: {p}", po.pass);
+            }
+            if let Some(ref p) = po.still_path {
+                println!("  still [{}]: {p}", po.pass);
+            }
+        }
+    } else {
+        if let Some(ref p) = report.video_path {
+            println!("  video: {p}");
+        }
+        if let Some(ref p) = report.still_path {
+            println!("  still: {p}");
+        }
     }
     if let Some(ref p) = report.contact_sheet_path {
         println!("  sheet: {p}");
@@ -892,7 +1492,7 @@ mod tests {
     #[test]
     fn gpu_struct_sizes_match_wgsl() {
         assert_eq!(std::mem::size_of::<Triangle>(), 48);
-        assert_eq!(std::mem::size_of::<CameraUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<CameraUniforms>(), 144);
     }
 
     #[test]
@@ -917,7 +1517,7 @@ mod tests {
             let mut rt = SceneRuntime::load_file(Path::new(path))
                 .unwrap_or_else(|e| panic!("failed loading {path}: {e}"));
             let rep = rt
-                .validate(true, Instant::now())
+                .validate(true, false, Instant::now())
                 .unwrap_or_else(|e| panic!("failed validating {path}: {e}"));
             assert!(rep.ok);
             assert!(

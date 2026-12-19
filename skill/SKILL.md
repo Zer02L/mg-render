@@ -1,6 +1,6 @@
 ---
 name: mg-render
-description: Create, validate, visually inspect, and render silent 3D motion-guide videos (guide, wire, depth, matte, clean) using the headless `mg-render` Rust/wgpu/Luau engine before spending AI video generation credits.
+description: Create, validate, visually inspect, and render silent 3D motion-guide videos (guide, wire, depth, matte, clean, normal) using the headless `mg-render` Rust/wgpu/Luau engine before spending AI video generation credits.
 ---
 
 # `mg-render` AI Motion-Guide Skill
@@ -28,27 +28,27 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
    mg-render info films/my-scene.luau --json
    mg-render validate films/my-scene.luau --json
    ```
-   Fix every reported `file:line: message` before rendering.
+   `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` for exhaustive checks) and emits framing telemetry (`framing[]`: bbox, clipping, safe-frame, `min_cam_dist`). Fix every reported `file:line: message` before rendering.
 
 4. **Draft visual review & "change one thing at a time" iteration:**
    ```bash
    mg-render render films/my-scene.luau --draft --contact-sheet --cuts --guides --out renders/my-scene-draft.mp4 --json
    ```
-   `--draft` renders at `960x540` (zero-copy 256-byte row alignment) and writes:
-   - `renders/my-scene-draft.sheet.png` (3×3 grid with shot, frame, timestamp, lens HUD)
+   `--draft` renders at `960x540` (zero-copy 256-byte row alignment, 4× MSAA on visual passes) and writes:
+   - `renders/my-scene-draft.sheet.png` (shot-aware per-shot grid for 2..=16 shots or 3×3 uniform grid via `--sheet-mode`, with HUD timecodes and aspect-preserving tiles)
    - `renders/my-scene-draft.cuts.png` (`OUT` / `IN` frame pairs across every cut)
    - `--guides` overlays rule-of-thirds, 90% safe-frame, and center crosshair for sharper framing checks.
 
-   Inspect the PNGs directly with your image-reading tool. Change **one variable at a time** (lens OR camera height OR blocking timing) and iterate quickly with `--still <frame>`, `--shot N --draft`, and **`--force`** when intentionally overwriting an existing take (outputs are protected from accidental overwrite by default).
+   Inspect the PNGs directly with your image-reading tool. Change **one variable at a time** (lens OR camera height OR blocking timing) and iterate quickly with `--still <frame> --quad-view`, `mg-render diff old.png new.png --out diff.png --json`, `--shot N --draft`, and **`--force`** when intentionally overwriting an existing take (outputs are protected from accidental overwrite by default).
 
 5. **Final 1080p export & video-model handoff:**
    ```bash
-   mg-render render films/my-scene.luau --hw auto --out renders/my-scene-guide.mp4 --json
-   mg-render render films/my-scene.luau --hw auto --pass depth --out renders/my-scene-depth.mp4 --json
-   mg-render render films/my-scene.luau --hw auto --pass matte --out renders/my-scene-matte.mp4 --json
-   mg-render render films/my-scene.luau --hw auto --pass wire  --out renders/my-scene-wire.mp4  --json
+   mg-render render films/my-scene.luau --hw auto \
+     --passes guide,depth,matte,wire,normal \
+     --depth-range 1,40 \
+     --out renders/my-scene.mp4 --json
    ```
-   Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`off`), `--jobs N` for heavy procedural scenes (100k+ tris/frame), and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `scene_sha256`, `video_sha256`, and the actual `encoder` used.
+   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, and `normal` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, and the actual `encoder` used.
 
    Stop before any paid cloud video generation. Prepare lookdev prompts and the 7-section `[GOAL] / [REFERENCES] / [CONTINUITY] / [TIMED SHOTS] / [VISUAL STYLE] / [AUDIO] / [EXCLUSIONS]` handoff prompt from [workflow.md](references/workflow.md), and report MP4 paths, hashes, shot timings, GPU/CPU adapter, encoder, and export time.
 

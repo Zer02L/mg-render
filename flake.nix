@@ -10,6 +10,7 @@
       supportedSystems = [
         "x86_64-linux"
         "aarch64-linux"
+        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
@@ -24,7 +25,7 @@
         in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "mg-render";
-            version = "0.1.3";
+            version = "0.2.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
@@ -38,7 +39,7 @@
               wrapProgram "$out/bin/mg-render" \
                 --set-default DISABLE_MANGOHUD 1 \
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg-full ]}" \
-                ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''--prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"''}
+                ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''--prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}:/run/opengl-driver/lib"''}
             '';
           };
         });

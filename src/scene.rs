@@ -31,6 +31,7 @@ pub enum RenderPass {
     Depth,
     Matte,
     Clean,
+    Normal,
 }
 
 impl RenderPass {
@@ -40,6 +41,7 @@ impl RenderPass {
             Self::Wire => 1,
             Self::Depth => 2,
             Self::Matte => 3,
+            Self::Normal => 4,
         }
     }
 
@@ -54,6 +56,7 @@ impl RenderPass {
             Self::Depth => "depth",
             Self::Matte => "matte",
             Self::Clean => "clean",
+            Self::Normal => "normal",
         }
     }
 }
@@ -72,7 +75,7 @@ pub struct Triangle {
 
 const _: () = assert!(std::mem::size_of::<Triangle>() == 48);
 
-/// GPU-aligned camera and pass uniforms matching `preview.wgsl` (128 bytes).
+/// GPU-aligned camera and pass uniforms matching `preview.wgsl` (144 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct CameraUniforms {
@@ -83,10 +86,42 @@ pub struct CameraUniforms {
     pub light: [f32; 4],      // sun_dir.xyz, shadow_enabled
     pub horizon: [f32; 4],    // low_rgb (0..255), width
     pub zenith: [f32; 4],     // high_rgb (0..255), height
-    pub settings: [u32; 4],   // pass_id, is_shadow, tri_count, flags
+    pub settings: [u32; 4], // pass_id, is_shadow, tri_count, flags (bit0=guides, bit1=clean_filter)
+    pub extra: [f32; 4], // ground_y, grid_spacing (0=off), depth_near (0=auto), depth_far (0=auto)
 }
 
-const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 128);
+const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 144);
+
+/// Right-handed basis aligning local `+Z` toward `to - from` and local `+Y` toward `world_up`.
+pub fn look_at_basis(from: Vec3, to: Vec3, world_up: Vec3) -> Result<Mat3> {
+    if !from.is_finite() || !to.is_finite() || !world_up.is_finite() {
+        bail!("look_at: arguments must be finite vectors");
+    }
+    let delta = to - from;
+    let dist = delta.length();
+    if dist < 1e-5 {
+        bail!("look_at: `from` and `to` must be distinct");
+    }
+    let forward = delta / dist;
+    let up_len = world_up.length();
+    let mut up_ref = if up_len > 1e-5 {
+        world_up / up_len
+    } else {
+        Vec3::Y
+    };
+    let mut right = up_ref.cross(forward);
+    if right.length() < 1e-4 {
+        up_ref = if forward.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        right = up_ref.cross(forward);
+    }
+    let right = right.normalize();
+    let up = forward.cross(right);
+    Ok(Mat3::from_cols(right, up, forward))
+}
 
 /// Right-handed rotation basis helpers matching `cpp-motion-guide` conventions.
 pub fn rx(angle: f32) -> Mat3 {
@@ -172,6 +207,8 @@ pub struct SceneData {
     pub low_rgb: [f32; 3],
     pub high_rgb: [f32; 3],
     pub sun: Vec3,
+    pub ground_y: f32,
+    pub grid_spacing: f32,
     pub group: u32,
     pub shadows: bool,
     pub clean: bool,
@@ -190,6 +227,8 @@ impl Default for SceneData {
             low_rgb: [232.0, 225.0, 206.0],
             high_rgb: [117.0, 133.0, 150.0],
             sun: Vec3::new(0.65, 0.83, 0.42),
+            ground_y: 0.0,
+            grid_spacing: 0.0,
             group: group::GROUND,
             shadows: true,
             clean: false,
@@ -209,6 +248,8 @@ impl SceneData {
         self.low_rgb = [232.0, 225.0, 206.0];
         self.high_rgb = [117.0, 133.0, 150.0];
         self.sun = Vec3::new(0.65, 0.83, 0.42);
+        self.ground_y = 0.0;
+        self.grid_spacing = 0.0;
         self.group = group::GROUND;
         self.shadows = true;
         self.clean = clean;
@@ -223,7 +264,13 @@ impl SceneData {
         self.camera_set = true;
     }
 
-    pub fn set_sky(&mut self, low_hex: u32, high_hex: u32, sun: Option<Vec3>, far_fog: Option<f32>) {
+    pub fn set_sky(
+        &mut self,
+        low_hex: u32,
+        high_hex: u32,
+        sun: Option<Vec3>,
+        far_fog: Option<f32>,
+    ) {
         self.low_rgb = hex_to_rgb255(low_hex);
         self.high_rgb = hex_to_rgb255(high_hex);
         if let Some(s) = sun {
@@ -256,6 +303,9 @@ impl SceneData {
         if self.skip_in_clean() {
             return Ok(());
         }
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            bail!("invalid triangle vertex: coordinates must be finite (got NaN/Inf)");
+        }
         self.check_cap(1)?;
         self.triangles.push(Triangle {
             a: a.to_array(),
@@ -272,6 +322,9 @@ impl SceneData {
     pub fn quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: u32) -> Result<()> {
         if self.skip_in_clean() {
             return Ok(());
+        }
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() {
+            bail!("invalid quad vertex: coordinates must be finite (got NaN/Inf)");
         }
         self.check_cap(2)?;
         self.triangles.push(Triangle {
@@ -356,21 +409,21 @@ impl SceneData {
             let (sa, ca) = a.sin_cos();
             let mut prev = Vec3::ZERO;
             let mut last = Vec3::ZERO;
-            for i in 0..=n {
+            for (i, slot) in ring.iter_mut().enumerate().take(n + 1) {
                 let b = std::f32::consts::TAU * (i as f32 / n as f32);
                 let (sb, cb) = b.sin_cos();
                 let v = t.transform_point(Vec3::new(ca * sb, sa, ca * cb) * size);
                 if i > 0 && j > 0 {
                     if j > 1 {
-                        self.tri(prev, ring[i], v, color)?;
+                        self.tri(prev, *slot, v, color)?;
                     }
                     if j < lat_steps {
                         self.tri(prev, v, last, color)?;
                     }
                 }
-                prev = ring[i];
+                prev = *slot;
                 last = v;
-                ring[i] = v;
+                *slot = v;
             }
         }
         Ok(())
@@ -512,7 +565,202 @@ impl SceneData {
         )
     }
 
-    pub fn ground(&mut self, half_size: f32, color: u32, y: f32) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn capsule(
+        &mut self,
+        frame: Frame,
+        pos: Vec3,
+        radius: f32,
+        height: f32,
+        color: u32,
+        rot: Mat3,
+        segments: i32,
+    ) -> Result<()> {
+        if self.skip_in_clean() {
+            return Ok(());
+        }
+        if !radius.is_finite() || !height.is_finite() || radius <= 0.0 || height < 0.0 {
+            bail!("invalid capsule dimensions: radius must be > 0 and height >= 0 (finite)");
+        }
+        if height <= radius * 2.0 + 1e-5 {
+            return self.ball(frame, pos, Vec3::splat(radius), color, rot, segments);
+        }
+        let t = frame.at(pos, rot);
+        let n = segments.clamp(6, 32) as usize;
+        let half_cyl = (height - radius * 2.0) * 0.5;
+        let hemi_steps = (n / 4).max(2);
+
+        // Build latitude rings from south pole (-PI/2) to north pole (+PI/2).
+        let mut ring_pts: Vec<(f32, f32)> = Vec::with_capacity((hemi_steps + 1) * 2);
+        for j in 0..=hemi_steps {
+            let a = std::f32::consts::FRAC_PI_2 * (j as f32 / hemi_steps as f32 - 1.0);
+            let (sa, ca) = a.sin_cos();
+            ring_pts.push((sa * radius - half_cyl, ca * radius));
+        }
+        for j in 0..=hemi_steps {
+            let a = std::f32::consts::FRAC_PI_2 * (j as f32 / hemi_steps as f32);
+            let (sa, ca) = a.sin_cos();
+            ring_pts.push((sa * radius + half_cyl, ca * radius));
+        }
+
+        let mut prev_ring = [Vec3::ZERO; 33];
+        let mut curr_ring = [Vec3::ZERO; 33];
+        let south_pole = t.transform_point(Vec3::new(0.0, -radius - half_cyl, 0.0));
+        let north_pole = t.transform_point(Vec3::new(0.0, radius + half_cyl, 0.0));
+        let ring_count = ring_pts.len();
+
+        for (rj, &(y, r)) in ring_pts.iter().enumerate() {
+            if rj == 0 || rj + 1 == ring_count {
+                continue;
+            }
+            for (i, slot) in curr_ring.iter_mut().take(n + 1).enumerate() {
+                let th = std::f32::consts::TAU * (i as f32 / n as f32);
+                let (st, ct) = th.sin_cos();
+                *slot = t.transform_point(Vec3::new(r * st, y, r * ct));
+            }
+            if rj == 1 {
+                for i in 0..n {
+                    self.tri(south_pole, curr_ring[i], curr_ring[i + 1], color)?;
+                }
+            } else {
+                for i in 0..n {
+                    self.quad(
+                        prev_ring[i],
+                        prev_ring[i + 1],
+                        curr_ring[i + 1],
+                        curr_ring[i],
+                        color,
+                    )?;
+                }
+            }
+            if rj + 2 == ring_count {
+                for i in 0..n {
+                    self.tri(curr_ring[i], north_pole, curr_ring[i + 1], color)?;
+                }
+            }
+            prev_ring[..=n].copy_from_slice(&curr_ring[..=n]);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mannequin(
+        &mut self,
+        frame: Frame,
+        pos: Vec3,
+        height: f32,
+        stride_phase: f32,
+        lean: f32,
+        color: u32,
+        rot: Mat3,
+        show_gaze: bool,
+    ) -> Result<()> {
+        if self.skip_in_clean() {
+            return Ok(());
+        }
+        if !height.is_finite() || height <= 0.05 {
+            bail!("invalid mannequin height ({height}): must be finite and > 0.05");
+        }
+        let s = height / 1.80;
+        let t = frame.at(pos, rot);
+        let bob = stride_phase.sin().abs() * 0.08 * s;
+        // Local +Z is forward, matching `look_at_basis`.
+        let body = t.at(Vec3::new(0.0, 0.96 * s + bob, 0.0), rx(lean));
+
+        // Torso & head.
+        self.box_prim(
+            body,
+            Vec3::new(0.0, 0.22 * s, 0.0),
+            Vec3::new(0.40 * s, 0.56 * s, 0.28 * s),
+            color,
+            Mat3::IDENTITY,
+            Vec3::ONE,
+            0.0,
+        )?;
+        self.ball(
+            body,
+            Vec3::new(0.0, 0.68 * s, 0.04 * s),
+            Vec3::splat(0.15 * s),
+            0xffd19e,
+            Mat3::IDENTITY,
+            10,
+        )?;
+
+        let swing = stride_phase.sin() * 0.65;
+        for side in [-1.0_f32, 1.0_f32] {
+            let hip = t.at(
+                Vec3::new(side * 0.12 * s, 0.88 * s + bob, 0.0),
+                rx(swing * side),
+            );
+            self.beam(
+                hip,
+                Vec3::ZERO,
+                Vec3::new(0.0, -0.45 * s, 0.0),
+                0.085 * s,
+                0.072 * s,
+                0x1e2c3a,
+                8,
+                1.0,
+            )?;
+            self.beam(
+                hip,
+                Vec3::new(0.0, -0.45 * s, 0.0),
+                Vec3::new(0.0, -0.88 * s, 0.0),
+                0.068 * s,
+                0.052 * s,
+                0x2c3f52,
+                8,
+                1.0,
+            )?;
+            let shoulder = t.at(
+                Vec3::new(side * 0.26 * s, 1.38 * s + bob, 0.0),
+                rx(-swing * side * 0.85),
+            );
+            self.beam(
+                shoulder,
+                Vec3::ZERO,
+                Vec3::new(0.0, -0.52 * s, 0.0),
+                0.058 * s,
+                0.044 * s,
+                color,
+                8,
+                1.0,
+            )?;
+        }
+
+        if show_gaze {
+            self.arrow(
+                body.transform_point(Vec3::new(0.0, 0.68 * s, 0.20 * s)),
+                body.transform_point(Vec3::new(0.0, 0.64 * s, 1.05 * s)),
+                ink(0xe63946),
+                Some(0.032 * s),
+                8,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn ground(
+        &mut self,
+        half_size: f32,
+        color: u32,
+        y: f32,
+        grid_m: Option<f32>,
+    ) -> Result<()> {
+        if !half_size.is_finite() || !y.is_finite() || half_size <= 0.0 {
+            bail!("invalid ground parameters: half_size must be > 0 and y finite");
+        }
+        let spacing = match grid_m {
+            Some(g) => {
+                if !g.is_finite() || g < 0.0 {
+                    bail!("invalid ground grid spacing ({g}): must be finite and >= 0");
+                }
+                g
+            }
+            None => 0.0,
+        };
+        self.ground_y = y;
+        self.grid_spacing = spacing;
         let prev_group = self.group;
         self.group = group::GROUND;
         let res = self.quad(
@@ -526,16 +774,22 @@ impl SceneData {
         res
     }
 
-    pub fn build_uniforms(&self, width: u32, height: u32, pass: RenderPass) -> Result<CameraUniforms> {
-        self.build_uniforms_with_flags(width, height, pass, false)
+    pub fn build_uniforms(
+        &self,
+        width: u32,
+        height: u32,
+        pass: RenderPass,
+    ) -> Result<CameraUniforms> {
+        self.build_uniforms_ext(width, height, pass, false, None)
     }
 
-    pub fn build_uniforms_with_flags(
+    pub fn build_uniforms_ext(
         &self,
         width: u32,
         height: u32,
         pass: RenderPass,
         guides: bool,
+        depth_range: Option<(f32, f32)>,
     ) -> Result<CameraUniforms> {
         let delta = self.look - self.cam;
         let dist = delta.length();
@@ -572,7 +826,10 @@ impl SceneData {
         } else {
             0.0
         };
-        let focal_px = self.lens_mm * (width as f32) / 36.0;
+        // Anchor focal length to the long sensor edge so portrait (9:16) keeps realistic FOV.
+        let focal_px = self.lens_mm * (width.max(height) as f32) / 36.0;
+        let flags = (if guides { 1 } else { 0 }) | (if pass.is_clean() { 2 } else { 0 });
+        let (depth_near, depth_far) = depth_range.unwrap_or((0.0, 0.0));
 
         Ok(CameraUniforms {
             origin: [self.cam.x, self.cam.y, self.cam.z, dist],
@@ -580,14 +837,20 @@ impl SceneData {
             horizontal: [right.x, right.y, right.z, focal_px],
             vertical: [up.x, up.y, up.z, self.far_fog],
             light: [sun_dir.x, sun_dir.y, sun_dir.z, shadow_flag],
-            horizon: [self.low_rgb[0], self.low_rgb[1], self.low_rgb[2], width as f32],
-            zenith: [self.high_rgb[0], self.high_rgb[1], self.high_rgb[2], height as f32],
-            settings: [
-                pass.shader_id(),
-                0,
-                self.triangles.len() as u32,
-                if guides { 1 } else { 0 },
+            horizon: [
+                self.low_rgb[0],
+                self.low_rgb[1],
+                self.low_rgb[2],
+                width as f32,
             ],
+            zenith: [
+                self.high_rgb[0],
+                self.high_rgb[1],
+                self.high_rgb[2],
+                height as f32,
+            ],
+            settings: [pass.shader_id(), 0, self.triangles.len() as u32, flags],
+            extra: [self.ground_y, self.grid_spacing, depth_near, depth_far],
         })
     }
 }

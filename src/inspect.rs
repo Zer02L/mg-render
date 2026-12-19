@@ -1,18 +1,236 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, Resizer};
 use font8x8::{BASIC_FONTS, UnicodeFonts};
+use serde::Serialize;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
-pub const TILE_W: u32 = 480;
-pub const TILE_H: u32 = 270;
+pub const TILE_LONG_EDGE: u32 = 480;
 const BORDER: u32 = 2;
 const BG_COLOR: [u8; 4] = [14, 18, 24, 255];
 const BAR_COLOR: [u8; 4] = [10, 14, 20, 220];
 const TEXT_COLOR: [u8; 4] = [240, 245, 250, 255];
 const ACCENT_COLOR: [u8; 4] = [255, 118, 42, 255];
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SheetMode {
+    #[default]
+    Auto,
+    Shots,
+    Uniform,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffReport {
+    pub ok: bool,
+    pub image_a: String,
+    pub image_b: String,
+    pub out_path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub threshold: u8,
+    pub total_pixels: usize,
+    pub changed_pixels: usize,
+    pub changed_percent: f64,
+    pub mean_abs_diff: f64,
+    pub max_diff: u8,
+    pub psnr_db: Option<f64>,
+}
+
+/// Compute aspect-ratio-preserving tile dimensions with long edge 480 (exact 480x270 for 16:9).
+pub fn tile_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (480, 270);
+    }
+    if (src_w as u64) * 9 == (src_h as u64) * 16 {
+        return (480, 270);
+    }
+    let (w, h) = if src_w >= src_h {
+        let h = ((src_h as f64) * (TILE_LONG_EDGE as f64) / (src_w as f64)).round() as u32;
+        (TILE_LONG_EDGE, h)
+    } else {
+        let w = ((src_w as f64) * (TILE_LONG_EDGE as f64) / (src_h as f64)).round() as u32;
+        (w, TILE_LONG_EDGE)
+    };
+    let even = |v: u32| (v.max(64) + 1) & !1;
+    (even(w), even(h))
+}
+
+pub fn read_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open PNG file {}", path.display()))?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .with_context(|| format!("failed to read PNG header {}", path.display()))?;
+    let buf_size = reader
+        .output_buffer_size()
+        .with_context(|| format!("failed to compute PNG buffer size {}", path.display()))?;
+    let mut raw = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut raw)
+        .with_context(|| format!("failed to decode PNG {}", path.display()))?;
+    raw.truncate(info.buffer_size());
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw,
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in &raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => bail!("unsupported PNG color type {other:?} in {}", path.display()),
+    };
+    Ok((info.width, info.height, rgba))
+}
+
+pub fn diff_pngs(
+    a_path: &Path,
+    b_path: &Path,
+    threshold: u8,
+    out_path: Option<&Path>,
+) -> Result<DiffReport> {
+    let (wa, ha, a) = read_png_rgba(a_path)?;
+    let (wb, hb, b) = read_png_rgba(b_path)?;
+    if wa != wb || ha != hb {
+        bail!(
+            "cannot diff images of different sizes: {}x{} ({}) vs {}x{} ({})",
+            wa,
+            ha,
+            a_path.display(),
+            wb,
+            hb,
+            b_path.display()
+        );
+    }
+
+    let total_pixels = (wa as usize) * (ha as usize);
+    let mut changed_pixels = 0usize;
+    let mut sum_abs = 0u64;
+    let mut sum_sq = 0u64;
+    let mut max_diff = 0u8;
+    let mut heatmap = out_path.map(|_| vec![0u8; total_pixels * 4]);
+
+    for (idx, (pa, pb)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let dr = (pa[0] as i32 - pb[0] as i32).unsigned_abs() as u8;
+        let dg = (pa[1] as i32 - pb[1] as i32).unsigned_abs() as u8;
+        let db = (pa[2] as i32 - pb[2] as i32).unsigned_abs() as u8;
+        let pmax = dr.max(dg).max(db);
+        max_diff = max_diff.max(pmax);
+        sum_abs += (dr as u64) + (dg as u64) + (db as u64);
+        sum_sq += (dr as u64) * (dr as u64) + (dg as u64) * (dg as u64) + (db as u64) * (db as u64);
+        let changed = pmax > threshold;
+        if changed {
+            changed_pixels += 1;
+        }
+        if let Some(ref mut hm) = heatmap {
+            let off = idx * 4;
+            if changed {
+                let t = (pmax as f32 / 48.0).clamp(0.25, 1.0);
+                hm[off] = 255;
+                hm[off + 1] = ((1.0 - t) * 200.0 + 40.0).round() as u8;
+                hm[off + 2] = (t * 110.0).round() as u8;
+                hm[off + 3] = 255;
+            } else {
+                let luma =
+                    (0.299 * pa[0] as f32 + 0.587 * pa[1] as f32 + 0.114 * pa[2] as f32) * 0.35;
+                let v = luma.round().clamp(0.0, 255.0) as u8;
+                hm[off] = v;
+                hm[off + 1] = v;
+                hm[off + 2] = v;
+                hm[off + 3] = 255;
+            }
+        }
+    }
+
+    if let (Some(path), Some(buf)) = (out_path, heatmap) {
+        write_png_rgba(path, wa, ha, &buf)?;
+    }
+
+    let denom = (total_pixels * 3).max(1) as f64;
+    let mean_abs_diff = sum_abs as f64 / denom;
+    let mse = sum_sq as f64 / denom;
+    let psnr_db = if mse > 0.0 {
+        Some(10.0 * ((255.0_f64 * 255.0) / mse).log10())
+    } else {
+        None
+    };
+    let changed_percent = if total_pixels > 0 {
+        changed_pixels as f64 * 100.0 / total_pixels as f64
+    } else {
+        0.0
+    };
+
+    Ok(DiffReport {
+        ok: true,
+        image_a: a_path.display().to_string(),
+        image_b: b_path.display().to_string(),
+        out_path: out_path.map(|p| p.display().to_string()),
+        width: wa,
+        height: ha,
+        threshold,
+        total_pixels,
+        changed_pixels,
+        changed_percent,
+        mean_abs_diff,
+        max_diff,
+        psnr_db,
+    })
+}
+
+pub fn write_quad_view_png(
+    path: &Path,
+    src_w: u32,
+    src_h: u32,
+    panels: &[(&str, &[u8]); 4],
+) -> Result<()> {
+    let (tile_w, tile_h) = tile_dimensions(src_w, src_h);
+    let mut resizer = Resizer::new();
+    let cols = 2u32;
+    let rows = 2u32;
+    let canvas_w = cols * tile_w + (cols + 1) * BORDER;
+    let canvas_h = rows * tile_h + (rows + 1) * BORDER;
+    let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
+    fill_canvas(&mut canvas, BG_COLOR);
+
+    for (i, &(label, rgba)) in panels.iter().enumerate() {
+        let tile = resize_rgba(&mut resizer, src_w, src_h, rgba, tile_w, tile_h)?;
+        let col = (i as u32) % cols;
+        let row = (i as u32) / cols;
+        let dx = BORDER + col * (tile_w + BORDER);
+        let dy = BORDER + row * (tile_h + BORDER);
+        blit_tile(&mut canvas, canvas_w, &tile, tile_w, tile_h, dx, dy);
+        draw_hud_label(&mut canvas, canvas_w, canvas_h, dx + 6, dy + 6, label);
+    }
+    write_png_rgba(path, canvas_w, canvas_h, &canvas)
+}
 
 pub fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
@@ -37,11 +255,17 @@ pub fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     Ok(())
 }
 
-fn resize_rgba(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) -> Result<Vec<u8>> {
+fn resize_rgba(
+    resizer: &mut Resizer,
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
     let src_img = ImageRef::new(src_w, src_h, src, PixelType::U8x4)
         .context("failed to wrap source frame for resize")?;
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
-    let mut resizer = Resizer::new();
     resizer
         .resize(&src_img, &mut dst_img, None)
         .context("failed to resize frame tile")?;
@@ -118,7 +342,7 @@ fn blit_tile(
 }
 
 fn fill_canvas(canvas: &mut [u8], color: [u8; 4]) {
-    for px in canvas.chunks_exact_mut(4) {
+    for px in canvas.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&color);
     }
 }
@@ -133,27 +357,65 @@ pub struct ContactSheetCollector {
     tiles: Vec<CapturedTile>,
     src_w: u32,
     src_h: u32,
+    tile_w: u32,
+    tile_h: u32,
+    resizer: Resizer,
 }
 
 impl ContactSheetCollector {
-    pub fn new(start_frame: usize, count: usize, src_w: u32, src_h: u32) -> Self {
-        let n = count.clamp(1, 9);
-        let mut targets = Vec::with_capacity(n);
-        if n == 1 {
-            targets.push(start_frame);
-        } else {
-            for i in 0..n {
-                let f = start_frame + (i * (count - 1)) / (n - 1);
-                if targets.last().copied() != Some(f) {
-                    targets.push(f);
+    pub fn new(
+        start_frame: usize,
+        count: usize,
+        shots_in_range: &[(usize, usize)],
+        mode: SheetMode,
+        src_w: u32,
+        src_h: u32,
+    ) -> Self {
+        let end = start_frame + count;
+        let use_shots = match mode {
+            SheetMode::Shots => !shots_in_range.is_empty(),
+            SheetMode::Uniform => false,
+            SheetMode::Auto => shots_in_range.len() >= 2 && shots_in_range.len() <= 16,
+        };
+
+        let mut targets = Vec::new();
+        if use_shots {
+            for &(s_first, s_end) in shots_in_range {
+                let lo = s_first.max(start_frame);
+                let hi = s_end.min(end);
+                if lo >= hi {
+                    continue;
+                }
+                let ideal_mid = s_first + (s_end - s_first) / 2;
+                let pick = ideal_mid.clamp(lo, hi - 1);
+                if !targets.contains(&pick) {
+                    targets.push(pick);
+                }
+            }
+            targets.sort_unstable();
+        }
+        if targets.is_empty() {
+            let n = count.clamp(1, 9);
+            if n == 1 {
+                targets.push(start_frame);
+            } else {
+                for i in 0..n {
+                    let f = start_frame + (i * (count - 1)) / (n - 1);
+                    if targets.last().copied() != Some(f) {
+                        targets.push(f);
+                    }
                 }
             }
         }
+        let (tile_w, tile_h) = tile_dimensions(src_w, src_h);
         Self {
             targets,
-            tiles: Vec::with_capacity(9),
+            tiles: Vec::with_capacity(16),
             src_w,
             src_h,
+            tile_w,
+            tile_h,
+            resizer: Resizer::new(),
         }
     }
 
@@ -161,14 +423,31 @@ impl ContactSheetCollector {
         self.targets.contains(&frame_idx)
     }
 
-    pub fn capture(&mut self, frame_idx: usize, rgba: &[u8], shot_num: usize, fps: u32, lens_mm: f32) -> Result<()> {
+    pub fn capture(
+        &mut self,
+        frame_idx: usize,
+        rgba: &[u8],
+        shot_num: usize,
+        fps: u32,
+        lens_mm: f32,
+    ) -> Result<()> {
         if !self.wants(frame_idx) {
             return Ok(());
         }
-        let tile = resize_rgba(self.src_w, self.src_h, rgba, TILE_W, TILE_H)?;
+        let tile = resize_rgba(
+            &mut self.resizer,
+            self.src_w,
+            self.src_h,
+            rgba,
+            self.tile_w,
+            self.tile_h,
+        )?;
         let secs = frame_idx as f64 / fps as f64;
         let label = format!("S{shot_num:02} F{frame_idx:04} {secs:.2}s {:.0}mm", lens_mm);
-        self.tiles.push(CapturedTile { label, pixels: tile });
+        self.tiles.push(CapturedTile {
+            label,
+            pixels: tile,
+        });
         Ok(())
     }
 
@@ -176,19 +455,27 @@ impl ContactSheetCollector {
         if self.tiles.is_empty() {
             return Ok(());
         }
-        let cols = 3u32;
-        let rows = ((self.tiles.len() as u32) + cols - 1) / cols;
-        let canvas_w = cols * TILE_W + (cols + 1) * BORDER;
-        let canvas_h = rows * TILE_H + (rows + 1) * BORDER;
+        let cols: u32 = if self.tiles.len() <= 9 { 3 } else { 4 };
+        let rows = (self.tiles.len() as u32).div_ceil(cols);
+        let canvas_w = cols * self.tile_w + (cols + 1) * BORDER;
+        let canvas_h = rows * self.tile_h + (rows + 1) * BORDER;
         let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
         fill_canvas(&mut canvas, BG_COLOR);
 
         for (i, tile) in self.tiles.iter().enumerate() {
             let col = (i as u32) % cols;
             let row = (i as u32) / cols;
-            let dx = BORDER + col * (TILE_W + BORDER);
-            let dy = BORDER + row * (TILE_H + BORDER);
-            blit_tile(&mut canvas, canvas_w, &tile.pixels, TILE_W, TILE_H, dx, dy);
+            let dx = BORDER + col * (self.tile_w + BORDER);
+            let dy = BORDER + row * (self.tile_h + BORDER);
+            blit_tile(
+                &mut canvas,
+                canvas_w,
+                &tile.pixels,
+                self.tile_w,
+                self.tile_h,
+                dx,
+                dy,
+            );
             draw_hud_label(&mut canvas, canvas_w, canvas_h, dx + 6, dy + 6, &tile.label);
         }
         write_png_rgba(path, canvas_w, canvas_h, &canvas)
@@ -200,6 +487,9 @@ pub struct CutStripCollector {
     captured: std::collections::HashMap<usize, Vec<u8>>,
     src_w: u32,
     src_h: u32,
+    tile_w: u32,
+    tile_h: u32,
+    resizer: Resizer,
 }
 
 impl CutStripCollector {
@@ -216,11 +506,15 @@ impl CutStripCollector {
             .copied()
             .filter(|&(out_f, _, in_f, _)| out_f >= start_frame && in_f < end)
             .collect();
+        let (tile_w, tile_h) = tile_dimensions(src_w, src_h);
         Self {
             cut_pairs,
             captured: std::collections::HashMap::new(),
             src_w,
             src_h,
+            tile_w,
+            tile_h,
+            resizer: Resizer::new(),
         }
     }
 
@@ -238,7 +532,14 @@ impl CutStripCollector {
         if !self.wants(frame_idx) || self.captured.contains_key(&frame_idx) {
             return Ok(());
         }
-        let tile = resize_rgba(self.src_w, self.src_h, rgba, TILE_W, TILE_H)?;
+        let tile = resize_rgba(
+            &mut self.resizer,
+            self.src_w,
+            self.src_h,
+            rgba,
+            self.tile_w,
+            self.tile_h,
+        )?;
         self.captured.insert(frame_idx, tile);
         Ok(())
     }
@@ -249,15 +550,23 @@ impl CutStripCollector {
         }
         let divider = 4u32;
         let rows = self.cut_pairs.len() as u32;
-        let canvas_w = TILE_W * 2 + divider + BORDER * 2;
-        let canvas_h = rows * TILE_H + (rows + 1) * BORDER;
+        let canvas_w = self.tile_w * 2 + divider + BORDER * 2;
+        let canvas_h = rows * self.tile_h + (rows + 1) * BORDER;
         let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
         fill_canvas(&mut canvas, BG_COLOR);
 
         for (r, &(out_f, out_s, in_f, in_s)) in self.cut_pairs.iter().enumerate() {
-            let dy = BORDER + (r as u32) * (TILE_H + BORDER);
+            let dy = BORDER + (r as u32) * (self.tile_h + BORDER);
             if let Some(left) = self.captured.get(&out_f) {
-                blit_tile(&mut canvas, canvas_w, left, TILE_W, TILE_H, BORDER, dy);
+                blit_tile(
+                    &mut canvas,
+                    canvas_w,
+                    left,
+                    self.tile_w,
+                    self.tile_h,
+                    BORDER,
+                    dy,
+                );
                 draw_hud_label(
                     &mut canvas,
                     canvas_w,
@@ -268,8 +577,8 @@ impl CutStripCollector {
                 );
             }
             // Bright vertical cut divider line.
-            let div_x0 = BORDER + TILE_W;
-            for y in dy..dy + TILE_H {
+            let div_x0 = BORDER + self.tile_w;
+            for y in dy..dy + self.tile_h {
                 for x in div_x0..div_x0 + divider {
                     let idx = ((y * canvas_w + x) * 4) as usize;
                     canvas[idx..idx + 4].copy_from_slice(&ACCENT_COLOR);
@@ -277,7 +586,15 @@ impl CutStripCollector {
             }
             let right_x = div_x0 + divider;
             if let Some(right) = self.captured.get(&in_f) {
-                blit_tile(&mut canvas, canvas_w, right, TILE_W, TILE_H, right_x, dy);
+                blit_tile(
+                    &mut canvas,
+                    canvas_w,
+                    right,
+                    self.tile_w,
+                    self.tile_h,
+                    right_x,
+                    dy,
+                );
                 draw_hud_label(
                     &mut canvas,
                     canvas_w,

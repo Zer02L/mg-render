@@ -16,9 +16,9 @@ pub struct CpuRasterizer {
 
 #[derive(Clone, Copy)]
 struct ClipVert {
-    pos: Vec3,     // world position
-    z_view: f32,   // dot(pos - cam, forward)
-    w: [f32; 3],   // barycentric weights
+    pos: Vec3,   // world position
+    z_view: f32, // dot(pos - cam, forward)
+    w: [f32; 3], // barycentric weights
 }
 
 impl CpuRasterizer {
@@ -47,37 +47,14 @@ impl CpuRasterizer {
         true
     }
 
-    pub fn render_one(&mut self, uniforms: &CameraUniforms, triangles: &[Triangle]) -> Result<Vec<u8>> {
+    pub fn render_one(
+        &mut self,
+        uniforms: &CameraUniforms,
+        triangles: &[Triangle],
+    ) -> Result<Vec<u8>> {
         let mut out = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         self.render_into(uniforms, triangles, &mut out);
         Ok(out)
-    }
-
-    pub fn submit_frame<G, F>(
-        &mut self,
-        frame_idx: usize,
-        uniforms: &CameraUniforms,
-        triangles: &[Triangle],
-        mut get_buf: G,
-        mut on_frame: F,
-    ) -> Result<()>
-    where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
-    {
-        let mut out = get_buf();
-        let bytes = (self.width as usize) * (self.height as usize) * 4;
-        out.resize(bytes, 0);
-        self.render_into(uniforms, triangles, &mut out);
-        on_frame(frame_idx, out)
-    }
-
-    pub fn flush<G, F>(&mut self, _get_buf: G, _on_frame: F) -> Result<()>
-    where
-        G: FnMut() -> Vec<u8>,
-        F: FnMut(usize, Vec<u8>) -> Result<()>,
-    {
-        Ok(())
     }
 
     pub fn render_into(&mut self, u: &CameraUniforms, triangles: &[Triangle], out: &mut [u8]) {
@@ -87,6 +64,11 @@ impl CpuRasterizer {
         let hf = self.height as f32;
         let pass_id = u.settings[0];
         let guides = (u.settings[3] & 1) != 0;
+        let clean_filter = (u.settings[3] & 2) != 0;
+        let ground_y = u.extra[0];
+        let grid_spacing = u.extra[1];
+        let depth_near = u.extra[2];
+        let depth_far = u.extra[3];
 
         let origin = Vec3::new(u.origin[0], u.origin[1], u.origin[2]);
         let focus_dist = u.origin[3];
@@ -107,14 +89,21 @@ impl CpuRasterizer {
             let r = (0.043_f32 * 255.0).round() as u8;
             let g = (0.064_f32 * 255.0).round() as u8;
             let b = (0.081_f32 * 255.0).round() as u8;
-            for px in out.chunks_exact_mut(4) {
+            for px in out.as_chunks_mut::<4>().0 {
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;
                 px[3] = 255;
             }
+        } else if pass_id == 4 {
+            for px in out.as_chunks_mut::<4>().0 {
+                px[0] = 128;
+                px[1] = 128;
+                px[2] = 255;
+                px[3] = 255;
+            }
         } else if pass_id >= 2 {
-            for px in out.chunks_exact_mut(4) {
+            for px in out.as_chunks_mut::<4>().0 {
                 px[0] = 0;
                 px[1] = 0;
                 px[2] = 0;
@@ -128,9 +117,15 @@ impl CpuRasterizer {
                     let pix_x = x as f32 - 0.5 * wf;
                     let a = forward.y + (right.y * pix_x - up.y * pix_y) / focal_px;
                     let t = (a * 1.8).clamp(0.0, 1.0);
-                    let r = (horizon[0] + (zenith[0] - horizon[0]) * t).floor().clamp(0.0, 255.0) as u8;
-                    let g = (horizon[1] + (zenith[1] - horizon[1]) * t).floor().clamp(0.0, 255.0) as u8;
-                    let b = (horizon[2] + (zenith[2] - horizon[2]) * t).floor().clamp(0.0, 255.0) as u8;
+                    let r = (horizon[0] + (zenith[0] - horizon[0]) * t)
+                        .floor()
+                        .clamp(0.0, 255.0) as u8;
+                    let g = (horizon[1] + (zenith[1] - horizon[1]) * t)
+                        .floor()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = (horizon[2] + (zenith[2] - horizon[2]) * t)
+                        .floor()
+                        .clamp(0.0, 255.0) as u8;
                     let idx = row_base + x * 4;
                     out[idx] = r;
                     out[idx + 1] = g;
@@ -145,15 +140,27 @@ impl CpuRasterizer {
             let shadow_rgb = [74.0_f32, 73.0, 76.0];
             for tri in triangles {
                 let g = tri.group;
+                if clean_filter && (2..=10).contains(&g) {
+                    continue;
+                }
                 let a = Vec3::from_array(tri.a);
                 let b = Vec3::from_array(tri.b);
                 let c = Vec3::from_array(tri.c);
-                if g <= 1 || g == 10 || g == 11 || g == 13 || a.y > 12.0 || a.y < 0.015 {
+                let min_y = a.y.min(b.y.min(c.y));
+                let max_y = a.y.max(b.y.max(c.y));
+                if g <= 1
+                    || g == 10
+                    || g == 11
+                    || g == 13
+                    || max_y > ground_y + 12.0
+                    || max_y < ground_y + 0.015
+                    || min_y < ground_y - 1.0
+                {
                     continue;
                 }
-                let sa = cast_shadow(a, sun);
-                let sb = cast_shadow(b, sun);
-                let sc = cast_shadow(c, sun);
+                let sa = cast_shadow(a, sun, ground_y);
+                let sb = cast_shadow(b, sun, ground_y);
+                let sc = cast_shadow(c, sun, ground_y);
                 let za = (sa - origin).dot(forward);
                 let zb = (sb - origin).dot(forward);
                 let zc = (sc - origin).dot(forward);
@@ -171,15 +178,21 @@ impl CpuRasterizer {
                     zc,
                     [0.0, 0.0, 1.0],
                     shadow_rgb,
+                    Vec3::Y,
                     0,
+                    true,
                     origin,
                     focus_dist,
                     near,
+                    forward,
                     right,
                     up,
                     focal_px,
                     far_fog,
                     horizon,
+                    grid_spacing,
+                    depth_near,
+                    depth_far,
                     pass_id,
                     out,
                 );
@@ -199,6 +212,9 @@ impl CpuRasterizer {
         }; 4];
 
         for tri in triangles {
+            if clean_filter && (2..=10).contains(&tri.group) {
+                continue;
+            }
             let a = Vec3::from_array(tri.a);
             let b = Vec3::from_array(tri.b);
             let c = Vec3::from_array(tri.c);
@@ -210,14 +226,15 @@ impl CpuRasterizer {
                 continue;
             }
 
+            let raw_n = (b - a).cross(c - a);
+            let len = raw_n.length().max(1e-10);
+            let mut n = raw_n / len;
+            if n.dot(a - origin) > 0.0 {
+                n = -n;
+            }
+
             let mut rgb = unpack_color(tri.color);
             if tri.color < 0x0100_0000 {
-                let raw_n = (b - a).cross(c - a);
-                let len = raw_n.length().max(1e-10);
-                let mut n = raw_n / len;
-                if n.dot(a - origin) > 0.0 {
-                    n = -n;
-                }
                 let shade = 0.52 + 0.14 * n.y + 0.47 * n.dot(sun).max(0.0);
                 rgb = [
                     rgb[0] * shade + 3.0,
@@ -238,15 +255,21 @@ impl CpuRasterizer {
                     zc,
                     [0.0, 0.0, 1.0],
                     rgb,
+                    n,
                     tri.group,
+                    false,
                     origin,
                     focus_dist,
                     near,
+                    forward,
                     right,
                     up,
                     focal_px,
                     far_fog,
                     horizon,
+                    grid_spacing,
+                    depth_near,
+                    depth_far,
                     pass_id,
                     out,
                 );
@@ -279,15 +302,21 @@ impl CpuRasterizer {
                         clip_out[2].z_view,
                         clip_out[2].w,
                         rgb,
+                        n,
                         tri.group,
+                        false,
                         origin,
                         focus_dist,
                         near,
+                        forward,
                         right,
                         up,
                         focal_px,
                         far_fog,
                         horizon,
+                        grid_spacing,
+                        depth_near,
+                        depth_far,
                         pass_id,
                         out,
                     );
@@ -304,15 +333,21 @@ impl CpuRasterizer {
                         clip_out[3].z_view,
                         clip_out[3].w,
                         rgb,
+                        n,
                         tri.group,
+                        false,
                         origin,
                         focus_dist,
                         near,
+                        forward,
                         right,
                         up,
                         focal_px,
                         far_fog,
                         horizon,
+                        grid_spacing,
+                        depth_near,
+                        depth_far,
                         pass_id,
                         out,
                     );
@@ -338,15 +373,21 @@ impl CpuRasterizer {
         z2: f32,
         w2: [f32; 3],
         rgb: [f32; 3],
+        normal: Vec3,
         group: u32,
+        is_shadow: bool,
         origin: Vec3,
         focus_dist: f32,
         near: f32,
+        forward: Vec3,
         right: Vec3,
         up: Vec3,
         focal_px: f32,
         far_fog: f32,
         horizon: [f32; 3],
+        grid_spacing: f32,
+        depth_near: f32,
+        depth_far: f32,
         pass_id: u32,
         out: &mut [u8],
     ) {
@@ -361,7 +402,7 @@ impl CpuRasterizer {
         let s2 = project_screen(p2, z2, origin, right, up, focal_px, wf, hf);
 
         let mut area = edge(s0, s1, s2);
-        if area.abs() < 1e-4 {
+        if !area.is_finite() || area.abs() < 1e-4 {
             return;
         }
 
@@ -424,6 +465,14 @@ impl CpuRasterizer {
         };
         let edge_max = if is_actor { 1.15 } else { 0.72 };
         let line_alpha = if is_actor { 0.87 } else { 0.58 };
+        let normal_rgb = [
+            ((normal.dot(right) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((normal.dot(up) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((-normal.dot(forward) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let calibrated_depth = depth_far > depth_near && depth_far > 0.0;
+        let inv_focal = 1.0 / focal_px;
+        let draw_grid = pass_id == 0 && !is_shadow && group == 0 && grid_spacing > 0.0;
 
         let start_p = [min_x as f32 + 0.5, min_y as f32 + 0.5];
         let mut e0_row = edge(s1, s2, start_p);
@@ -476,21 +525,29 @@ impl CpuRasterizer {
                                 let alpha = line_alpha * a;
                                 out[off] = ((wire_ink[0] + (wire_line[0] - wire_ink[0]) * alpha)
                                     .clamp(0.0, 1.0)
-                                    * 255.0) as u8;
+                                    * 255.0)
+                                    .round() as u8;
                                 out[off + 1] = ((wire_ink[1]
                                     + (wire_line[1] - wire_ink[1]) * alpha)
                                     .clamp(0.0, 1.0)
-                                    * 255.0) as u8;
+                                    * 255.0)
+                                    .round() as u8;
                                 out[off + 2] = ((wire_ink[2]
                                     + (wire_line[2] - wire_ink[2]) * alpha)
                                     .clamp(0.0, 1.0)
-                                    * 255.0) as u8;
+                                    * 255.0)
+                                    .round() as u8;
                                 out[off + 3] = 255;
                             }
                             2 => {
-                                let ratio = (z / (focus_dist * 1.07).max(0.001)).abs();
-                                let k = 1.0 / (1.0 + ratio.powf(2.4));
-                                let v = (k.clamp(0.0, 1.0) * 255.0) as u8;
+                                let k = if calibrated_depth {
+                                    1.0 - ((z - depth_near) / (depth_far - depth_near))
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    let ratio = (z / (focus_dist * 1.07).max(0.001)).abs();
+                                    1.0 / (1.0 + ratio.powf(2.4))
+                                };
+                                let v = (k.clamp(0.0, 1.0) * 255.0).round() as u8;
                                 out[off] = v;
                                 out[off + 1] = v;
                                 out[off + 2] = v;
@@ -502,21 +559,58 @@ impl CpuRasterizer {
                                 out[off + 2] = (matte[2] * 255.0).round() as u8;
                                 out[off + 3] = 255;
                             }
+                            4 => {
+                                out[off] = normal_rgb[0];
+                                out[off + 1] = normal_rgb[1];
+                                out[off + 2] = normal_rgb[2];
+                                out[off + 3] = 255;
+                            }
                             _ => {
+                                let mut surf_rgb = rgb;
+                                if draw_grid {
+                                    let pix_x = (x as f32) - 0.5 * wf;
+                                    let pix_y = (y as f32) - 0.5 * hf;
+                                    let wp = origin + forward * z + right * (pix_x * z * inv_focal)
+                                        - up * (pix_y * z * inv_focal);
+                                    let z_px = 1.0 / (inv_z + inv_z_dx).max(1e-6);
+                                    let z_py = 1.0 / (inv_z + inv_z_dy).max(1e-6);
+                                    let wp_dx = origin
+                                        + forward * z_px
+                                        + right * ((pix_x + 1.0) * z_px * inv_focal)
+                                        - up * (pix_y * z_px * inv_focal)
+                                        - wp;
+                                    let wp_dy = origin
+                                        + forward * z_py
+                                        + right * (pix_x * z_py * inv_focal)
+                                        - up * ((pix_y + 1.0) * z_py * inv_focal)
+                                        - wp;
+                                    let fw_x = (wp_dx.x.abs() + wp_dy.x.abs()).max(1e-5);
+                                    let fw_z = (wp_dx.z.abs() + wp_dy.z.abs()).max(1e-5);
+                                    let g =
+                                        ground_grid_factor(wp.x, wp.z, fw_x, fw_z, grid_spacing);
+                                    surf_rgb = [
+                                        surf_rgb[0] * (1.0 - 0.38 * g),
+                                        surf_rgb[1] * (1.0 - 0.38 * g),
+                                        surf_rgb[2] * (1.0 - 0.38 * g),
+                                    ];
+                                }
                                 let mut haze = z / (z + far_fog);
                                 haze = haze * haze * (2.0 - haze);
                                 if group == 0 {
                                     haze = (1.7 * haze).clamp(0.0, 1.0);
                                 }
-                                out[off] = (rgb[0] + (horizon[0] - rgb[0]) * haze)
+                                out[off] = (surf_rgb[0] + (horizon[0] - surf_rgb[0]) * haze)
                                     .floor()
-                                    .clamp(0.0, 255.0) as u8;
-                                out[off + 1] = (rgb[1] + (horizon[1] - rgb[1]) * haze)
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                                out[off + 1] = (surf_rgb[1] + (horizon[1] - surf_rgb[1]) * haze)
                                     .floor()
-                                    .clamp(0.0, 255.0) as u8;
-                                out[off + 2] = (rgb[2] + (horizon[2] - rgb[2]) * haze)
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                                out[off + 2] = (surf_rgb[2] + (horizon[2] - surf_rgb[2]) * haze)
                                     .floor()
-                                    .clamp(0.0, 255.0) as u8;
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                                 out[off + 3] = 255;
                             }
                         }
@@ -543,11 +637,41 @@ fn unpack_color(k: u32) -> [f32; 3] {
 }
 
 #[inline]
-fn cast_shadow(p: Vec3, light: Vec3) -> Vec3 {
+fn cast_shadow(p: Vec3, light: Vec3, ground_y: f32) -> Vec3 {
     let ly = light.y.max(0.001);
-    p - light * (p.y / ly) + Vec3::new(0.0, 0.004, 0.0)
+    let h = (p.y - ground_y).max(0.0);
+    Vec3::new(
+        p.x - light.x * (h / ly),
+        ground_y + 0.004,
+        p.z - light.z * (h / ly),
+    )
 }
 
+#[inline]
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+#[inline]
+fn ground_grid_factor(wp_x: f32, wp_z: f32, fw_x: f32, fw_z: f32, spacing: f32) -> f32 {
+    let s1 = spacing.max(0.01);
+    let dx = fw_x.max(1e-5);
+    let dz = fw_z.max(1e-5);
+    let g1x = (fract(wp_x / s1 - 0.5) - 0.5).abs() * s1 / dx;
+    let g1z = (fract(wp_z / s1 - 0.5) - 0.5).abs() * s1 / dz;
+    let l1 = 1.0 - g1x.min(g1z).min(1.0);
+    let fade1 = 1.0 - smoothstep(0.15, 0.6, fw_x.max(fw_z) / s1);
+
+    let s5 = s1 * 5.0;
+    let g5x = (fract(wp_x / s5 - 0.5) - 0.5).abs() * s5 / dx;
+    let g5z = (fract(wp_z / s5 - 0.5) - 0.5).abs() * s5 / dz;
+    let l5 = 1.0 - g5x.min(g5z).min(1.0);
+    let fade5 = 1.0 - smoothstep(0.15, 0.6, fw_x.max(fw_z) / s5);
+
+    (l1 * fade1 * 0.22).max(l5 * fade5 * 0.38).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn project_screen(
     p: Vec3,
@@ -574,7 +698,11 @@ fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
 
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    let diff = edge1 - edge0;
+    if diff.abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / diff).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
