@@ -1,0 +1,5 @@
+/target
+/renders
+*.mp4
+*.png
+.DS_Store
