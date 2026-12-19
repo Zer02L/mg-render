@@ -1,0 +1,198 @@
+# `mg-render`
+
+**English** | [Русский](README.ru.md)
+
+Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.1.3`).
+
+`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 5 control passes (`guide`, `wire`, `depth`, `matte`, `clean`) locally in a single **`7.6 MB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
+
+---
+
+## Key Features
+
+- **Single binary, cross-platform GPU + CPU fallback:** One `wgpu` backend (`vulkan` on Linux, `metal` on macOS, `dx12` on Windows) and one shader ([preview.wgsl](src/shader/preview.wgsl)), plus a built-in pure-Rust reversed-Z software rasterizer ([cpu_raster.rs](src/cpu_raster.rs)) that activates via `--cpu-raster` or automatically when no Vulkan adapter/ICD is present.
+- **Sandboxed Luau scene scripting:** Single-file declarative + procedural scenes (`{ fps, shots }`) with native unboxed 3D `vector` math, `sandbox(true)`, `64 MiB` memory limit, `500 ms` / `500k`-step per-frame interrupt budget, and a `2,000,000` triangle cap.
+- **5 synchronized render passes:** `guide` (shaded + sky + ground shadows), `wire` (anti-aliased barycentric hidden-line wireframe), `depth`, `matte` (semantic ID mask for `GROUND`, `SET`, `PROP`, `LEAD`, `SECOND`, `CROWD`, `FX`, `BACKDROP`), and `clean` (empty plate with actors/props/FX hidden).
+- **Agent-native visual inspection (no FFmpeg needed):** `--still <frame>`, 3×3 `--contact-sheet` with HUD timecodes/lenses (auto-enabled on `--draft`), `--cuts` OUT/IN frame strips across every cut, and `--guides` (rule-of-thirds, 90% safe frame, center crosshair).
+- **Reproducible, silent MP4 pipeline:** Verified via `ffprobe` (strictly 1 video stream, 0 audio streams, `h264`, `bt709`, exact frame count), SHA-256 hashes (`scene_sha256`, `video_sha256`) in JSON manifests, overwrite protection unless `--force` is passed, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|off`) with safe fallback to `libx264`.
+- **Parallel Luau VM pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs with bounded backpressure and buffer recycling.
+- **Zero-config NixOS/Linux UX:** Automatically sets `DISABLE_MANGOHUD=1` at startup on Linux, discovers `ffmpeg`/`ffprobe` in standard system and `/nix/store` paths, and ships [flake.nix](flake.nix) and [scripts/mg-render.sh](scripts/mg-render.sh).
+
+### Measured Performance (`v0.1.3`)
+
+Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.2 — full breakdown in [docs/BENCHMARK.md](docs/BENCHMARK.md):
+
+| Workload | Result |
+| --- | --- |
+| Release binary size (thin LTO, stripped) | **`7.6 MB`** (`7,868,112 B`) |
+| `validate --json` (11 shots, 528 frames, `naga` + Luau) | **`4.1–4.3 ms`** |
+| Draft `960×540` `libx264` + 3×3 sheet + 10-cut strip + `ffprobe` (528f) | **`1.30–1.48 s`** |
+| Final `1920×1080` `libx264` (`--jobs 4`, 528f, `bt709`) | **`7.54 s`** |
+| Final `1920×1080` `h264_nvenc` (`--jobs 4`, 528f, `bt709`) | **`5.83 s`** (**`90.6 fps`** end-to-end) |
+| Heavy stress test (`120k` tris/frame × 60f, `--no-video`) | `0.490 s` (`--jobs 1`) → **`0.294 s`** (`--jobs 4`, **`1.67×`**) |
+| Built-in `--cpu-raster --still 0` (`960×540`, `--guides`) | **`25.5 ms`** |
+
+---
+
+## Comparison: `mg-render` vs `cpp-motion-guide` vs Three.js vs Blender
+
+| Dimension | `mg-render` (this repo) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
+| --- | --- | --- | --- | --- |
+| **Runtime & install footprint** | Single **`7.6 MB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
+| **Platform / GPU backends** | Single `wgpu` backend (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Separate native Metal (macOS) & D3D11 (Windows) backends; Linux secondary | WebGL/WebGPU inside Chromium (SwiftShader software fallback can be fragile headless) | OpenGL/Vulkan (`EEVEE`) and `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
+| **Scene authoring language** | Sandboxed **Luau** (`{ fps, shots }` + procedural functions) | **C++17** compiled per scene | **JS / TypeScript** (best-known syntax for LLMs, rich ecosystem) | **Python (`bpy`)** (steep API churn across versions, stateful scene graph) |
+| **LLM authoring friction** | Low–medium (`~=` vs `!=`, 1-based arrays, `local`; mitigated by hints & docs) | Low–medium (C++ syntax familiar, but boilerplate/headers/compiler errors add churn) | Very low (native JS/TS, huge training corpus) | Medium–high (`bpy` ops/context errors, version-specific API differences) |
+| **Edit → inspect cycle** | **`~4 ms` validate**, **`~25 ms`–`0.4 s` still**, **`1.3 s`** 528f draft (no compile step) | Requires C++ recompile + link on every scene change | Fast reload, but Chromium startup + frame capture/IPC add latency | Slow process startup (`~1–5 s+`), `EEVEE`/`Cycles` shader compile overhead |
+| **Sandboxing for LLM code** | **Strict built-in:** `sandbox(true)`, `64 MiB` RAM, `500 ms` / `500k`-step interrupt, no I/O | **None:** arbitrary native C++ with full OS/FS/memory access (UB/segfaults/hangs) | Browser sandbox helps, though headless flags and Node glue still need care | **None:** arbitrary Python (`bpy`) with full OS/FS/network access |
+| **Built-in AI inspection & reproducibility** | Native `--still`, 3×3 `--contact-sheet`, `--cuts`, `--guides`, JSON + `scene_sha256`/`video_sha256`, `--force` guard | Scripted via Python wrapper (`guide.py`) + pixel tests | Must be built/wired yourself (Puppeteer screenshots, `ffmpeg` piping, contact sheets) | Must be built/wired yourself (Python compositor, `ffmpeg`, contact sheets, hashing) |
+| **Control passes** | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | Manual setup (custom materials, `EffectComposer`, render targets) | Industry-leading AOVs, Cryptomatte, Z/Mist, Normal, Clay, Freestyle |
+| **Video encoding** | Built-in pipe: `libx264` + `--hw auto\|nvenc\|vaapi\|videotoolbox`, `bt709`, `ffprobe`-checked | Via `ffmpeg` pipeline | Separate `ffmpeg` step or slow MediaRecorder/frame-dump glue | Built-in FFmpeg output (plus external pipelines) |
+| **3D assets, PBR, rigging & sims** | Greybox primitives & procedural geometry today (`.glb` planned in `v0.2`) | Procedural C++ geometry & lightweight meshes | Strong `.glb`/`.gltf`, PBR, shaders, huge ecosystem of loaders & controls | Full DCC suite: sculpting, rigging, IK, cloth/fluid/smoke sims, Cycles photorealism |
+| **Headless Linux / Docker / VPS** | Excellent (native Vulkan, `lavapipe`, or zero-dep `--cpu-raster`) | Weakest on Linux/Docker (built primarily around macOS/Windows native toolchains) | Works, but Chromium flags + shared memory + GPU passthrough are finicky | Works via `xvfb`/`egl`, heavy container image and slower cold starts |
+
+### When to Choose Each Tool
+
+- **Choose `mg-render`** when an AI agent needs a fast, safe, reproducible, cross-platform CLI to block shots, inspect contact sheets/cuts/composition guides, and export silent `guide`/`depth`/`matte`/`wire`/`clean` MP4s — especially on Linux, NixOS, CI, or GPU-less VPS/Docker hosts.
+- **Choose [`cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide)** if you specifically want compiled C++17 static type-checking across every branch of a scene (catching typos in rare mid-shot `if` branches at compile time) or raw `-O2` native CPU speed for millions of procedurally generated triangles per frame on macOS/Windows.
+- **Choose Three.js** when you want an **interactive web viewer / browser UI**, real-time client-side previews, rich JS/TS ecosystem libraries, or already run a Node/Playwright pipeline where Chromium's footprint isn't a concern.
+- **Choose Blender / Headless Blender** when you need real **final-pixel rendering** or complex DCC workflows: rigged characters, mocap/IK, cloth/particle/fluid simulations, photoreal `Cycles` lighting, Cryptomatte AOVs, compositing, or intricate `.blend`/FBX/USD asset pipelines.
+
+In short, `mg-render` occupies the **previs / motion-guide sweet spot**: far lighter, faster to spin up, and safer to automate than Blender or headless Chromium, and far easier to iterate and deploy cross-platform than per-scene compiled C++.
+
+---
+
+## Quick Start
+
+### Build from Source
+
+Requires Rust `1.88+` (Edition `2024`). `ffmpeg` and `ffprobe` are optional — PNG inspection (`--still`, `--contact-sheet`, `--cuts`, `--guides`, `--no-video`) works without them.
+
+```bash
+cargo build --release
+# Optional: install locally
+cp target/release/mg-render ~/.local/bin/mg-render
+```
+
+### NixOS / Nix
+
+```bash
+# Build wrapped package (sets DISABLE_MANGOHUD=1, ffmpeg-full, vulkan-loader, mesa)
+nix build
+
+# Enter dev shell
+nix develop
+
+# Or use the zero-config wrapper script against target/release or ~/.local/bin
+./scripts/mg-render.sh doctor --json
+```
+
+### Typical 5-Step Workflow
+
+```bash
+# 1. Check GPU/CPU fallback, WGSL shader, ffmpeg, and hardware encoders
+mg-render doctor --json
+mg-render list --dir examples --json
+
+# 2. Create a new scene (after locking your shot-list — see skill/references/workflow.md)
+mg-render new chase --dir films
+
+# 3. Inspect exact frame boundaries and validate (CPU-only, ~4 ms)
+mg-render info films/chase.luau --json
+mg-render validate films/chase.luau --json
+
+# 4. Render cheap 960x540 draft + contact sheet + cut strip + framing guides
+mg-render render films/chase.luau --draft --contact-sheet --cuts --guides \
+  --out renders/chase-draft.mp4 --json
+
+# 5. Export final 1080p MP4 (+ control passes as needed)
+mg-render render films/chase.luau --hw auto --out renders/chase-guide.mp4 --json
+mg-render render films/chase.luau --hw auto --pass depth --out renders/chase-depth.mp4 --json
+mg-render render films/chase.luau --hw auto --pass matte --out renders/chase-matte.mp4 --json
+mg-render render films/chase.luau --hw auto --pass wire  --out renders/chase-wire.mp4  --json
+```
+
+Existing `.mp4`, `.json`, and `.png` outputs are protected from accidental overwrite — pass **`--force`** when intentionally replacing a take. On hosts without Vulkan/ICDs, `--cpu-raster` works explicitly (and triggers automatically if no Vulkan adapter is found).
+
+---
+
+## Minimal Luau Scene
+
+Units are **metres**, **Y up**, right-handed coordinates. All durations are whole integer frames, and `stage(scene, beat)` should be pure/stateless in `beat`:
+
+```lua
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "establish",
+            frames = 48,
+            stage = function(scene, beat)
+                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
+                scene:ground(80, 0x8d959b, 0)
+
+                scene:group(SET)
+                scene:cylinder(vec(-3, 1.5, -4), 0.35, 3.0, 0x4b5c6b)
+
+                scene:group(LEAD)
+                local x = mix(-4.5, 4.5, ease_in_out(beat.u))
+                scene:ball(vec(x, 0.7, 0), 0.7, 0xff511b, 16)
+                scene:arrow(vec(x, 1.7, 0), vec(x + 1.4, 1.7, 0), ink(0xe63946))
+
+                scene:camera(cam_dolly(vec(-2, 2.6, 10.5), vec(2, 2.2, 9.5), beat.u), vec(x * 0.4, 1.0, -0.5), 35)
+            end,
+        },
+    },
+}
+```
+
+Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam_dolly`, `cam_handheld`, `beat` fields, and pass semantics): [skill/references/luau-api.md](skill/references/luau-api.md).
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+| --- | --- |
+| `mg-render doctor [--json]` | Inspect GPU/Vulkan adapters, CPU fallback, WGSL validity, `ffmpeg`/`ffprobe`, and `hw_encoders`. |
+| `mg-render list [--dir films] [--json]` | Recursively list `.luau` scenes in sorted order. |
+| `mg-render new <name> [--dir films]` | Generate a starter `.luau` scene file. |
+| `mg-render validate <scene> [--json]` | CPU-only WGSL (`naga`) + Luau validation on first/last frame of every shot. |
+| `mg-render info <scene> [--json]` | Print exact integer frame ranges, timestamps, and cut points. |
+| `mg-render render <scene> [flags]` | Render MP4 and/or PNG inspection artifacts. |
+
+Key `render` flags:
+- `--draft` (`960×540`, zero-copy 256 B row alignment, fast encode, auto contact sheet)
+- `--width <u32> --height <u32>` (even dimensions `1..=4096`)
+- `--shot <N>` (1-based) or `--start <frame> --frames <count>`
+- `--pass guide|wire|depth|matte|clean`
+- `--still <frame>` (single PNG, works without `ffmpeg`)
+- `--contact-sheet`, `--cuts`, `--guides`, `--no-video`
+- `--hw off|auto|nvenc|vaapi|videotoolbox` (safe fallback to `libx264`)
+- `--jobs <N>` (parallel Luau VM producer threads)
+- `--software` (force fallback Vulkan adapter such as `lavapipe`) / `--cpu-raster` (pure-Rust software rasterizer)
+- `--out <path>`, `--force`, `--json`
+
+---
+
+## AI Agent Skill, Examples & Testing
+
+- **Agent skill & prompt templates:**
+  - [skill/SKILL.md](skill/SKILL.md) — 5-step execution workflow and LLM Luau gotchas.
+  - [skill/references/workflow.md](skill/references/workflow.md) — copy-paste `shot-list`, greybox limitations, lookdev reference prompts, and 7-section video-model handoff template (with exact `matte` color legend).
+  - [skill/references/luau-api.md](skill/references/luau-api.md) — concise Luau API cheat-sheet.
+- **Included examples:**
+  - [examples/starter.luau](examples/starter.luau) — 2-shot, 96-frame (`4.0 s @ 24 fps`) quick check scene.
+  - [examples/alpine.luau](examples/alpine.luau) — 120-frame (`5.0 s @ 24 fps`) procedural aircraft over mountain ridges.
+  - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
+- **Tests:** Run `cargo test` (`11` unit tests + `8` pixel/integration tests in [tests/pixel_regression.rs](tests/pixel_regression.rs) covering geometric centroids, `guide` vs `clean`, `matte` ID colors, silent MP4 `ffprobe` verification, SHA-256 hashes, `--force`, `list`, MangoHud silencing, `h264_nvenc` + fallback, deterministic `--jobs 1` vs `--jobs 4`, `--guides` crosshair, and GPU-vs-CPU rasterizer parity).
+- **Project docs:**
+  - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & Pass 1 vs Pass 2 numbers.
+  - [docs/PLAN-MVP.md](docs/PLAN-MVP.md) — completed MVP (`v0.1`).
+  - [docs/PLAN-IMPROVEMENTS.md](docs/PLAN-IMPROVEMENTS.md) — completed Waves 1–3 (`v0.1.1`–`v0.1.3`).
+  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — upcoming roadmap (`.glb` + instancing in `v0.2`, WGSL `postprod` in `v0.3`, multi-pass `--passes` & `--diff` in `v0.4`, CI/`cargo-dist` in `v1.0`).
+
+---
+
+## License
+
+MIT

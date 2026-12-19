@@ -1,0 +1,198 @@
+# `mg-render`
+
+[English](README.md) | **Русский**
+
+Headless, кроссплатформенный 3D motion-guide рендерер для ИИ-агентов — написан на **Rust**, **`wgpu`** и **Luau** (`v0.1.3`).
+
+`mg-render` позволяет ИИ-агенту локально заблокировать сцену, зафиксировать траектории камеры, фокусные расстояния, точные целочисленные длительности планов, жёсткие склейки и 5 управляющих пассов (`guide`, `wire`, `depth`, `matte`, `clean`) в одном бинаре размером **`7.6 МБ`** — без Python, компилятора C++ и браузера — до траты кредитов на платные модели генерации видео.
+
+---
+
+## Ключевые возможности
+
+- **Один бинарь, кроссплатформенный GPU + CPU fallback:** единый бэкенд `wgpu` (`vulkan` на Linux, `metal` на macOS, `dx12` на Windows) и один шейдер ([preview.wgsl](src/shader/preview.wgsl)), плюс встроенный pure-Rust софтверный растеризатор с reversed-Z ([cpu_raster.rs](src/cpu_raster.rs)), который включается по флагу `--cpu-raster` или автоматически при отсутствии Vulkan-адаптера/ICD.
+- **Песочница Luau:** один файл сцены объединяет декларативный контракт (`{ fps, shots }`) и процедурную геометрию с нативным unboxed 3D-вектором `vector`, `sandbox(true)`, лимитом памяти `64 MiB`, бюджетом `500 ms` / `500k` шагов на кадр и ограничением `2 000 000` треугольников.
+- **5 синхронных пассов рендера:** `guide` (освещённая превиз-сцена + небо + тени на земле), `wire` (anti-aliased барицентрическая сетка с hidden-line removal), `depth` (карта глубины), `matte` (семантические ID-маски для `GROUND`, `SET`, `PROP`, `LEAD`, `SECOND`, `CROWD`, `FX`, `BACKDROP`) и `clean` (чистый фон без актёров/пропов/FX).
+- **Встроенная визуальная инспекция для ИИ (без FFmpeg):** `--still <frame>`, сетка 3×3 `--contact-sheet` с HUD (шот, кадр, таймкод, линза; включается автоматически с `--draft`), `--cuts` (парные полосы `OUT`/`IN` для каждой склейки) и `--guides` (сетка третей, 90% safe-frame, центральное перекрестие).
+- **Воспроизводимый немой MP4-пайплайн:** проверка через `ffprobe` (строго 1 видеопоток, 0 аудиопотоков, `h264`, `bt709`, точное число кадров), хэши `scene_sha256` и `video_sha256` в JSON-манифесте, защита от случайной перезаписи (нужен `--force`) и аппаратное кодирование (`--hw auto|nvenc|vaapi|videotoolbox|off`) с безопасным fallback на `libx264`.
+- **Параллельный пул Luau VM:** `--jobs N` (авто `2..=4` при 30+ кадрах) детерминированно вычисляет кадры в независимых `mlua::Lua` VM с ограниченной очередью (backpressure) и переиспользованием буферов треугольников.
+- **Zero-config на NixOS / Linux:** автоматически выставляет `DISABLE_MANGOHUD=1` при старте на Linux, сам ищет `ffmpeg`/`ffprobe` в системных путях и `/nix/store`, а также поставляет [flake.nix](flake.nix) и wrapper [scripts/mg-render.sh](scripts/mg-render.sh).
+
+### Замеры производительности (`v0.1.3`)
+
+Стенд: NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.2 — подробности в [docs/BENCHMARK.md](docs/BENCHMARK.md):
+
+| Сценарий | Результат |
+| --- | --- |
+| Размер релизного бинаря (thin LTO, stripped) | **`7.6 МБ`** (`7,868,112 B`) |
+| `validate --json` (11 шотов, 528 кадров, `naga` + Luau) | **`4.1–4.3 ms`** |
+| Draft `960×540` `libx264` + 3×3 лист + полоса из 10 склеек + `ffprobe` (528f) | **`1.30–1.48 s`** |
+| Финал `1920×1080` `libx264` (`--jobs 4`, 528f, `bt709`) | **`7.54 s`** |
+| Финал `1920×1080` `h264_nvenc` (`--jobs 4`, 528f, `bt709`) | **`5.83 s`** (**`90.6 fps`** end-to-end) |
+| Стресс-тест (`120k` tris/кадр × 60f, `--no-video`) | `0.490 s` (`--jobs 1`) → **`0.294 s`** (`--jobs 4`, **`1.67×`**) |
+| Встроенный `--cpu-raster --still 0` (`960×540`, `--guides`) | **`25.5 ms`** |
+
+---
+
+## Сравнение: `mg-render` vs `cpp-motion-guide` vs Three.js vs Blender
+
+| Критерий | `mg-render` (этот проект) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
+| --- | --- | --- | --- | --- |
+| **Рантайм и размер установки** | Один бинарь **`7.6 МБ`** (+ опциональные `ffmpeg`/`ffprobe` для MP4) | Python + компилятор C++17 (Xcode/Clang или MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 МБ+`) + `ffmpeg` | Полный Blender (`~300 МБ–1 ГБ+`), встроенный Python, тяжёлые GPU/OS-зависимости |
+| **Графические бэкенды** | Один `wgpu` (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Раздельные нативные Metal (macOS) и D3D11 (Windows); Linux вторичен | WebGL/WebGPU внутри Chromium (софтверный SwiftShader в headless капризен) | OpenGL/Vulkan (`EEVEE`) и `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
+| **Язык сцен** | Изолированный **Luau** (`{ fps, shots }` + процедурные функции) | **C++17** (отдельная компиляция под каждую сцену) | **JS / TypeScript** (лучше всего знаком LLM, огромная экосистема) | **Python (`bpy`)** (частые изменения API между версиями, stateful-сцена) |
+| **Трение при генерации LLM** | Низкое–среднее (`~=` вместо `!=`, 1-based массивы, `local`; закрыто подсказками и доками) | Низкое–среднее (C++ хорошо знаком, но заголовки/шаблон/ошибки компиляции замедляют цикл) | Очень низкое (нативный JS/TS, максимальный корпус примеров) | Среднее–высокое (ошибки контекста `bpy.ops`, расхождения версий API) |
+| **Цикл правка → просмотр** | **`~4 ms` validate**, **`~25 ms`–`0.4 s` still**, **`1.3 s`** draft на 528f (без компиляции) | Перекомпиляция и линковка C++ на каждую правку | Быстрая перезагрузка, но запуск Chromium + захват кадров/IPC дают задержку | Медленный холодный старт (`~1–5 s+`), компиляция шейдеров `EEVEE`/`Cycles` |
+| **Песочница для кода LLM** | **Строгая встроенная:** `sandbox(true)`, `64 MiB` RAM, interrupt `500 ms` / `500k` шагов, без I/O | **Нет:** произвольный нативный C++ с полным доступом к ОС/ФС/памяти (UB/segfault/зависания) | Песочница браузера помогает, но Node-обвязка и флаги Chromium требуют осторожности | **Нет:** произвольный Python (`bpy`) с полным доступом к ОС/ФС/сети |
+| **Инспекция для ИИ и воспроизводимость** | Нативные `--still`, 3×3 `--contact-sheet`, `--cuts`, `--guides`, JSON + `scene_sha256`/`video_sha256`, защита `--force` | Скрипты в Python-обёртке (`guide.py`) + пиксельные тесты | Нужно собирать самостоятельно (скриншоты Puppeteer, пайп в `ffmpeg`, листы) | Нужно собирать самостоятельно (композитор Python, `ffmpeg`, листы, хэши) |
+| **Управляющие пассы** | 5 встроенных: `guide`, `wire`, `depth`, `matte`, `clean` | 5 встроенных: `guide`, `wire`, `depth`, `matte`, `clean` | Ручная настройка (материалы, `EffectComposer`, render targets) | Эталон индустрии: AOV, Cryptomatte, Z/Mist, Normal, Clay, Freestyle |
+| **Кодирование видео** | Встроенный пайп: `libx264` + `--hw auto\|nvenc\|vaapi\|videotoolbox`, `bt709`, проверка `ffprobe` | Через пайплайн `ffmpeg` | Отдельный вызов `ffmpeg` или медленный MediaRecorder / дамп кадров | Встроенный вывод FFmpeg (плюс внешние пайплайны) |
+| **3D-ассеты, PBR, риггинг и симуляции** | Сейчас greybox-примитивы и процедурная геометрия (`.glb` в плане `v0.2`) | Процедурная C++-геометрия и лёгкие меши | Сильные `.glb`/`.gltf`, PBR, шейдеры, огромная экосистема загрузчиков и контролов | Полноценный DCC: скульпт, риггинг, IK, ткань/жидкости/дым, фотореализм `Cycles` |
+| **Headless Linux / Docker / VPS** | Отлично (нативный Vulkan, `lavapipe` или zero-dep `--cpu-raster`) | Слабое место на Linux/Docker (ориентирован прежде всего на macOS/Windows) | Работает, но флаги Chromium, `/dev/shm` и проброс GPU капризны | Работает через `xvfb`/`egl`, но образ контейнера тяжёлый и старт медленнее |
+
+### Когда какой инструмент выбрать
+
+- **Выбирай `mg-render`**, если ИИ-агенту нужен быстрый, безопасный, воспроизводимый и кроссплатформенный CLI для блокинга планов, просмотра контакт-листов/склеек/сеток и экспорта немых `guide`/`depth`/`matte`/`wire`/`clean` MP4 — особенно на Linux, NixOS, CI или VPS/Docker без GPU.
+- **Выбирай [`cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide)**, если тебе принципиальна статическая проверка типов C++17 во всех ветках сцены (опечатки в редких `if`-ветках середины шота ловятся на этапе компиляции) или максимальная нативная скорость `-O2` для миллионов процедурных треугольников на кадр под macOS/Windows.
+- **Выбирай Three.js**, если нужен **интерактивный веб-просмотрщик / UI в браузере**, клиентское превью в реальном времени, богатая экосистема JS/TS или уже есть готовый пайплайн на Node/Playwright, где размер Chromium не критичен.
+- **Выбирай Blender / Headless Blender**, если нужен **финальный рендер** или сложный DCC-пайплайн: персонажный риггинг, мокап/IK, симуляции ткани/частиц/жидкостей, фотореалистичный свет `Cycles`, Cryptomatte AOV, композитинг или сложные `.blend`/FBX/USD-ассеты.
+
+Итого: `mg-render` занимает **нишу превиза и motion-guide** — он на порядок легче, быстрее стартует и безопаснее в автоматизации, чем Blender или headless Chromium, и заметно удобнее в итерациях и кроссплатформенной доставке, чем компиляция C++ под каждую сцену.
+
+---
+
+## Быстрый старт
+
+### Сборка из исходников
+
+Требуется Rust `1.88+` (Edition `2024`). `ffmpeg` и `ffprobe` опциональны — PNG-инспекция (`--still`, `--contact-sheet`, `--cuts`, `--guides`, `--no-video`) работает и без них.
+
+```bash
+cargo build --release
+# Опционально: установить локально
+cp target/release/mg-render ~/.local/bin/mg-render
+```
+
+### NixOS / Nix
+
+```bash
+# Собрать обёрнутый пакет (DISABLE_MANGOHUD=1, ffmpeg-full, vulkan-loader, mesa)
+nix build
+
+# Войти в devShell
+nix develop
+
+# Или запустить zero-config wrapper поверх target/release или ~/.local/bin
+./scripts/mg-render.sh doctor --json
+```
+
+### Типовой 5-шаговый цикл
+
+```bash
+# 1. Проверить GPU/CPU fallback, WGSL-шейдер, ffmpeg и аппаратные энкодеры
+mg-render doctor --json
+mg-render list --dir examples --json
+
+# 2. Создать сцену (после утверждения shot-list — см. skill/references/workflow.md)
+mg-render new chase --dir films
+
+# 3. Проверить точные границы кадров и провалидировать (CPU-only, ~4 ms)
+mg-render info films/chase.luau --json
+mg-render validate films/chase.luau --json
+
+# 4. Отрендерить быстрый 960x540 черновик + контакт-лист + полосу склеек + сетки
+mg-render render films/chase.luau --draft --contact-sheet --cuts --guides \
+  --out renders/chase-draft.mp4 --json
+
+# 5. Экспортировать финальный 1080p MP4 (+ нужные управляющие пассы)
+mg-render render films/chase.luau --hw auto --out renders/chase-guide.mp4 --json
+mg-render render films/chase.luau --hw auto --pass depth --out renders/chase-depth.mp4 --json
+mg-render render films/chase.luau --hw auto --pass matte --out renders/chase-matte.mp4 --json
+mg-render render films/chase.luau --hw auto --pass wire  --out renders/chase-wire.mp4  --json
+```
+
+Существующие `.mp4`, `.json` и `.png` защищены от случайной перезаписи — для замены дубля передай **`--force`**. На окружениях без Vulkan/ICD работает `--cpu-raster` (и включается автоматически, если Vulkan-адаптер не найден).
+
+---
+
+## Минимальный пример сцены на Luau
+
+Единицы измерения: **метры**, ось **Y вверх**, правая система координат. Все длительности задаются целыми кадрами; функция `stage(scene, beat)` должна быть чистой (без изменяемого состояния между кадрами):
+
+```lua
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "establish",
+            frames = 48,
+            stage = function(scene, beat)
+                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
+                scene:ground(80, 0x8d959b, 0)
+
+                scene:group(SET)
+                scene:cylinder(vec(-3, 1.5, -4), 0.35, 3.0, 0x4b5c6b)
+
+                scene:group(LEAD)
+                local x = mix(-4.5, 4.5, ease_in_out(beat.u))
+                scene:ball(vec(x, 0.7, 0), 0.7, 0xff511b, 16)
+                scene:arrow(vec(x, 1.7, 0), vec(x + 1.4, 1.7, 0), ink(0xe63946))
+
+                scene:camera(cam_dolly(vec(-2, 2.6, 10.5), vec(2, 2.2, 9.5), beat.u), vec(x * 0.4, 1.0, -0.5), 35)
+            end,
+        },
+    },
+}
+```
+
+Полная шпаргалка по API (примитивы, `frame`, цвета, `catmull_rom`, `cam_orbit`, `cam_dolly`, `cam_handheld`, поля `beat` и пассы): [skill/references/luau-api.md](skill/references/luau-api.md).
+
+---
+
+## Справочник CLI
+
+| Команда | Назначение |
+| --- | --- |
+| `mg-render doctor [--json]` | Проверка GPU/Vulkan-адаптеров, CPU fallback, WGSL, `ffmpeg`/`ffprobe` и `hw_encoders`. |
+| `mg-render list [--dir films] [--json]` | Рекурсивный отсортированный список `.luau`-сцен. |
+| `mg-render new <name> [--dir films]` | Создание стартового файла сцены `.luau`. |
+| `mg-render validate <scene> [--json]` | CPU-проверка WGSL (`naga`) и Luau на первом/последнем кадре каждого шота. |
+| `mg-render info <scene> [--json]` | Точные диапазоны кадров, таймкоды и точки склеек. |
+| `mg-render render <scene> [flags]` | Рендер MP4 и/или PNG-артефактов инспекции. |
+
+Основные флаги `render`:
+- `--draft` (`960×540`, zero-copy выравнивание строк по 256 Б, быстрое кодирование, авто контакт-лист)
+- `--width <u32> --height <u32>` (чётные размеры `1..=4096`)
+- `--shot <N>` (1-based) или `--start <frame> --frames <count>`
+- `--pass guide|wire|depth|matte|clean`
+- `--still <frame>` (один PNG-кадр, работает без `ffmpeg`)
+- `--contact-sheet`, `--cuts`, `--guides`, `--no-video`
+- `--hw off|auto|nvenc|vaapi|videotoolbox` (безопасный fallback на `libx264`)
+- `--jobs <N>` (число параллельных потоков Luau VM)
+- `--software` (принудительный fallback Vulkan-адаптер вроде `lavapipe`) / `--cpu-raster` (встроенный pure-Rust растеризатор)
+- `--out <path>`, `--force`, `--json`
+
+---
+
+## AI-скил, примеры и тестирование
+
+- **Скил и шаблоны промптов:**
+  - [skill/SKILL.md](skill/SKILL.md) — 5-шаговый цикл работы агента и памятка по граблям Luau для LLM.
+  - [skill/references/workflow.md](skill/references/workflow.md) — шаблоны `shot-list`, ограничений greybox, lookdev-референсов и 7-секционный handoff-шаблон (с палитрой `matte`).
+  - [skill/references/luau-api.md](skill/references/luau-api.md) — краткий справочник Luau API.
+- **Примеры сцен:**
+  - [examples/starter.luau](examples/starter.luau) — 2 шота, 96 кадров (`4.0 s @ 24 fps`).
+  - [examples/alpine.luau](examples/alpine.luau) — 120 кадров (`5.0 s @ 24 fps`), процедурный самолёт над горными хребтами.
+  - [examples/courier_run.luau](examples/courier_run.luau) — 11 шотов, 528 кадров (`22.0 s @ 24 fps`), сцена бенчмарка.
+- **Тесты:** `cargo test` (`11` unit-тестов + `8` пиксельных/интеграционных тестов в [tests/pixel_regression.rs](tests/pixel_regression.rs): центроиды геометрии, `guide` vs `clean`, ID-цвета `matte`, немой MP4 через `ffprobe`, SHA-256, защита `--force`, `list`, подавление MangoHud, `h264_nvenc` + fallback, детерминизм `--jobs 1` vs `--jobs 4`, перекрестие `--guides`, совпадение GPU и CPU-растеризатора).
+- **Документация и планы:**
+  - [docs/BENCHMARK.md](docs/BENCHMARK.md) — стресс-тест на 11 шотов и сравнение Pass 1 vs Pass 2.
+  - [docs/PLAN-MVP.md](docs/PLAN-MVP.md) — завершённый MVP (`v0.1`).
+  - [docs/PLAN-IMPROVEMENTS.md](docs/PLAN-IMPROVEMENTS.md) — завершённые Волны 1–3 (`v0.1.1`–`v0.1.3`).
+  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — дальнейшая дорожная карта (`.glb` + инстансинг в `v0.2`, WGSL `postprod` в `v0.3`, мультипасс `--passes` и `--diff` в `v0.4`, CI/`cargo-dist` в `v1.0`).
+
+---
+
+## Лицензия
+
+MIT
