@@ -28,6 +28,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Print exact integer frame ranges, durations, and cut points for a scene.
     Info(SceneArgs),
+    /// Inspect a binary `.glb` asset (AABB, mesh/triangle counts) and optionally render a preview PNG.
+    InspectGlb(InspectGlbArgs),
     /// Compare two PNG frames and optionally write a visual diff heatmap.
     Diff(DiffArgs),
     /// Render a scene to MP4 and/or PNG inspection outputs (--still, --quad-view, --contact-sheet, --cuts).
@@ -67,9 +69,42 @@ pub struct SceneArgs {
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
     pub scene: PathBuf,
+    /// Optional additional directory allowed for relative `scene:model("...")` `.glb` paths.
+    #[arg(long)]
+    pub assets_dir: Option<PathBuf>,
     /// Evaluate every frame in every shot (default checks first, midpoint, and last frame).
     #[arg(long)]
     pub all_frames: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InspectGlbArgs {
+    /// Path to a binary `.glb` model file.
+    pub model: PathBuf,
+    /// Optional output path for a preview PNG (`--out` is an alias).
+    #[arg(long, alias = "out")]
+    pub preview: Option<PathBuf>,
+    /// With --preview, combine guide, depth, matte, and wire into one 2x2 inspection PNG.
+    #[arg(long)]
+    pub quad_view: bool,
+    #[arg(long, default_value_t = 960)]
+    pub width: u32,
+    #[arg(long, default_value_t = 540)]
+    pub height: u32,
+    /// MSAA sample count for visual passes (guide, wire): 1 or 4.
+    #[arg(long, default_value_t = 4)]
+    pub msaa: u32,
+    /// Force software/fallback Vulkan adapter (e.g. lavapipe).
+    #[arg(long)]
+    pub software: bool,
+    /// Force the built-in pure-Rust CPU software rasterizer (no Vulkan required).
+    #[arg(long)]
+    pub cpu_raster: bool,
+    /// Allow overwriting an existing preview PNG.
+    #[arg(long)]
+    pub force: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -176,6 +211,10 @@ pub struct RenderArgs {
     /// Number of parallel Luau VM / CPU raster worker threads (auto: 1 for <30 frames, 2..=4 otherwise).
     #[arg(long)]
     pub jobs: Option<usize>,
+
+    /// Optional additional directory allowed for relative `scene:model("...")` `.glb` paths.
+    #[arg(long)]
+    pub assets_dir: Option<PathBuf>,
 
     /// Allow overwriting existing output files (.mp4, .json, .png).
     #[arg(long)]

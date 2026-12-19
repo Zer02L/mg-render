@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::assets::{AssetRegistry, ModelAnchor, ModelOpts};
 use crate::scene::{
-    CameraUniforms, Frame, RenderPass, SceneData, Triangle, group, ink, look_at_basis, noise_u32,
-    pack_rgb, rx, ry, rz,
+    CameraUniforms, Frame, RenderPass, SceneData, SceneInstance, Triangle, group, ink,
+    look_at_basis, noise_u32, pack_rgb, rx, ry, rz,
 };
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 
@@ -62,6 +63,8 @@ pub struct ValidationReport {
     pub wgsl_ok: bool,
     pub shots: Vec<ShotValidation>,
     pub framing: Vec<ShotFraming>,
+    pub models_loaded: Vec<String>,
+    pub retained_meshes: usize,
     pub warnings: Vec<String>,
     pub elapsed_ms: f64,
 }
@@ -72,6 +75,7 @@ pub struct PreparedFrame {
     pub lens_mm: f32,
     pub uniforms: CameraUniforms,
     pub triangles: Vec<Triangle>,
+    pub instances: Vec<SceneInstance>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,8 +200,64 @@ fn to_mlua_err(e: anyhow::Error) -> mlua::Error {
     mlua::Error::runtime(e.to_string())
 }
 
+fn parse_model_opts(tbl: &Table) -> mlua::Result<ModelOpts> {
+    let mut opts = ModelOpts::default();
+    for pair in tbl.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if matches!(v, Value::Nil) {
+            continue;
+        }
+        let key = match k {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => {
+                return Err(mlua::Error::runtime(
+                    "scene:model options keys must be strings",
+                ));
+            }
+        };
+        match key.as_str() {
+            "height" => opts.height = Some(value_to_f32(&v)?),
+            "width" => opts.width = Some(value_to_f32(&v)?),
+            "depth" => opts.depth = Some(value_to_f32(&v)?),
+            "scale" => opts.scale = value_to_size_vec3(&v)?,
+            "anchor" => {
+                let s = match v {
+                    Value::String(s) => s.to_str()?.to_string(),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:model `anchor` must be a string",
+                        ));
+                    }
+                };
+                opts.anchor = ModelAnchor::parse(&s).map_err(to_mlua_err)?;
+            }
+            "rot" => opts.rot = value_to_basis(&v)?,
+            "group" => opts.group = Some(value_to_u32(&v)?),
+            "tint" => opts.tint = Some(value_to_u32(&v)?),
+            "color" => opts.color = Some(value_to_u32(&v)?),
+            "shadows" => {
+                opts.shadows = match v {
+                    Value::Boolean(b) => Some(b),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:model `shadows` must be a boolean",
+                        ));
+                    }
+                };
+            }
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "unknown scene:model option {other:?}; allowed keys: height, width, depth, scale, anchor, rot, group, tint, color, shadows"
+                )));
+            }
+        }
+    }
+    Ok(opts)
+}
+
 struct LuaScene {
     data: Rc<RefCell<SceneData>>,
+    registry: Arc<AssetRegistry>,
 }
 
 impl UserData for LuaScene {
@@ -306,7 +366,7 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .box_prim(frame, pos, size, color, rot, top_scale, shear)
+                    .box_prim(&this.registry, frame, pos, size, color, rot, top_scale, shear)
                     .map_err(to_mlua_err)
             } else {
                 if args.len() < 3 {
@@ -323,7 +383,16 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .box_prim(Frame::default(), pos, size, color, rot, Vec3::ONE, 0.0)
+                    .box_prim(
+                        &this.registry,
+                        Frame::default(),
+                        pos,
+                        size,
+                        color,
+                        rot,
+                        Vec3::ONE,
+                        0.0,
+                    )
                     .map_err(to_mlua_err)
             }
         });
@@ -355,7 +424,7 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .ball(frame, pos, size, color, rot, segs)
+                    .ball(&this.registry, frame, pos, size, color, rot, segs)
                     .map_err(to_mlua_err)
             } else {
                 if args.len() < 3 {
@@ -372,7 +441,15 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .ball(Frame::default(), pos, size, color, Mat3::IDENTITY, segs)
+                    .ball(
+                        &this.registry,
+                        Frame::default(),
+                        pos,
+                        size,
+                        color,
+                        Mat3::IDENTITY,
+                        segs,
+                    )
                     .map_err(to_mlua_err)
             }
         });
@@ -466,7 +543,7 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .cylinder(frame, pos, radius, height, color, rot, segs)
+                    .cylinder(&this.registry, frame, pos, radius, height, color, rot, segs)
                     .map_err(to_mlua_err)
             } else {
                 if args.len() < 4 {
@@ -488,7 +565,16 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .cylinder(Frame::default(), pos, radius, height, color, rot, segs)
+                    .cylinder(
+                        &this.registry,
+                        Frame::default(),
+                        pos,
+                        radius,
+                        height,
+                        color,
+                        rot,
+                        segs,
+                    )
                     .map_err(to_mlua_err)
             }
         });
@@ -523,7 +609,7 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .cone(frame, pos, radius, height, color, rot, segs)
+                    .cone(&this.registry, frame, pos, radius, height, color, rot, segs)
                     .map_err(to_mlua_err)
             } else {
                 if args.len() < 4 {
@@ -545,7 +631,16 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .cone(Frame::default(), pos, radius, height, color, rot, segs)
+                    .cone(
+                        &this.registry,
+                        Frame::default(),
+                        pos,
+                        radius,
+                        height,
+                        color,
+                        rot,
+                        segs,
+                    )
                     .map_err(to_mlua_err)
             }
         });
@@ -580,7 +675,7 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .capsule(frame, pos, radius, height, color, rot, segs)
+                    .capsule(&this.registry, frame, pos, radius, height, color, rot, segs)
                     .map_err(to_mlua_err)
             } else {
                 if args.len() < 4 {
@@ -602,7 +697,16 @@ impl UserData for LuaScene {
                 };
                 this.data
                     .borrow_mut()
-                    .capsule(Frame::default(), pos, radius, height, color, rot, segs)
+                    .capsule(
+                        &this.registry,
+                        Frame::default(),
+                        pos,
+                        radius,
+                        height,
+                        color,
+                        rot,
+                        segs,
+                    )
                     .map_err(to_mlua_err)
             }
         });
@@ -661,7 +765,92 @@ impl UserData for LuaScene {
             }
             this.data
                 .borrow_mut()
-                .mannequin(frame, pos, height, stride, lean, color, rot, show_gaze)
+                .mannequin(
+                    &this.registry,
+                    frame,
+                    pos,
+                    height,
+                    stride,
+                    lean,
+                    color,
+                    rot,
+                    show_gaze,
+                )
+                .map_err(to_mlua_err)
+        });
+
+        // Calling styles:
+        // 1) scene:model(path, opts?)
+        // 2) scene:model(path, pos, opts?)
+        // 3) scene:model(path, frame, opts?)
+        // 4) scene:model(path, frame, local_pos, opts?)
+        methods.add_method("model", |_, this, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(mlua::Error::runtime(
+                    "scene:model requires a relative .glb path as the first argument",
+                ));
+            }
+            let rel_path = match &args[0] {
+                Value::String(s) => s.to_str()?.to_string(),
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "scene:model first argument must be a string path to a .glb file",
+                    ));
+                }
+            };
+            let (frame, pos, opts_val) = if args.len() == 1 {
+                (Frame::default(), Vec3::ZERO, None)
+            } else {
+                match &args[1] {
+                    Value::UserData(ud) if ud.is::<LuaFrame>() => {
+                        let f = ud.borrow::<LuaFrame>()?.0;
+                        if args.len() >= 4 {
+                            (f, value_to_vec3(&args[2])?, args.get(3))
+                        } else if let Some(a2) = args.get(2) {
+                            match a2 {
+                                Value::Nil => (f, Vec3::ZERO, None),
+                                Value::Vector(_) => (f, value_to_vec3(a2)?, None),
+                                Value::Table(t) => {
+                                    if matches!(t.raw_get::<Value>(1)?, Value::Nil) {
+                                        (f, Vec3::ZERO, Some(a2))
+                                    } else {
+                                        (f, value_to_vec3(a2)?, None)
+                                    }
+                                }
+                                _ => {
+                                    return Err(mlua::Error::runtime(
+                                        "scene:model(path, frame, ...) expected local_pos vector or options table",
+                                    ));
+                                }
+                            }
+                        } else {
+                            (f, Vec3::ZERO, None)
+                        }
+                    }
+                    Value::Table(t) => {
+                        if args.len() == 2 && matches!(t.raw_get::<Value>(1)?, Value::Nil) {
+                            (Frame::default(), Vec3::ZERO, Some(&args[1]))
+                        } else {
+                            (Frame::default(), value_to_vec3(&args[1])?, args.get(2))
+                        }
+                    }
+                    Value::Nil => (Frame::default(), Vec3::ZERO, args.get(2)),
+                    _ => (Frame::default(), value_to_vec3(&args[1])?, args.get(2)),
+                }
+            };
+
+            let opts = match opts_val {
+                Some(Value::Table(t)) => parse_model_opts(t)?,
+                Some(Value::Nil) | None => ModelOpts::default(),
+                Some(_) => {
+                    return Err(mlua::Error::runtime(
+                        "scene:model options argument must be a table",
+                    ));
+                }
+            };
+            this.data
+                .borrow_mut()
+                .model(&this.registry, &rel_path, frame, pos, &opts)
                 .map_err(to_mlua_err)
         });
 
@@ -762,6 +951,7 @@ pub struct SceneRuntime {
     lua: Lua,
     guard: Arc<GuardState>,
     scene_data: Rc<RefCell<SceneData>>,
+    registry: Arc<AssetRegistry>,
     scene_key: RegistryKey,
     beat_key: RegistryKey,
     stage_keys: Vec<RegistryKey>,
@@ -772,12 +962,35 @@ pub struct SceneRuntime {
 
 impl SceneRuntime {
     pub fn load_file(path: &Path) -> Result<Self> {
-        let source = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read scene file {}", path.display()))?;
-        Self::load_source(&path.display().to_string(), &source)
+        Self::load_file_with_assets(path, None)
     }
 
+    pub fn load_file_with_assets(path: &Path, assets_dir: Option<&Path>) -> Result<Self> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read scene file {}", path.display()))?;
+        let scene_root = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        };
+        let registry = Arc::new(AssetRegistry::new(
+            scene_root,
+            assets_dir.map(Path::to_path_buf),
+        ));
+        Self::load_source_with_registry(&path.display().to_string(), &source, registry)
+    }
+
+    #[cfg(test)]
     pub fn load_source(name: &str, source: &str) -> Result<Self> {
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let registry = Arc::new(AssetRegistry::new(root, None));
+        Self::load_source_with_registry(name, source, registry)
+    }
+
+    pub fn load_source_with_registry(
+        name: &str,
+        source: &str,
+        registry: Arc<AssetRegistry>,
+    ) -> Result<Self> {
         let lua = Lua::new();
         register_globals(&lua)?;
         lua.sandbox(true).context("failed to enable Luau sandbox")?;
@@ -795,6 +1008,7 @@ impl SceneRuntime {
         let scene_ud = lua
             .create_userdata(LuaScene {
                 data: Rc::clone(&scene_data),
+                registry: Arc::clone(&registry),
             })
             .map_err(|e| format_luau_error(name, source, e))?;
         let scene_key = lua
@@ -883,6 +1097,7 @@ impl SceneRuntime {
             lua,
             guard,
             scene_data,
+            registry,
             scene_key,
             beat_key,
             stage_keys,
@@ -890,6 +1105,11 @@ impl SceneRuntime {
             info,
             path: name.to_string(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn registry(&self) -> Arc<AssetRegistry> {
+        Arc::clone(&self.registry)
     }
 
     pub fn shot_for_frame(&self, frame: usize) -> Result<(&ShotInfo, usize)> {
@@ -962,18 +1182,25 @@ impl SceneRuntime {
         guides: bool,
         depth_range: Option<(f32, f32)>,
         reused_tris: Vec<Triangle>,
+        reused_instances: Vec<SceneInstance>,
     ) -> Result<PreparedFrame> {
-        self.scene_data.borrow_mut().triangles = reused_tris;
+        {
+            let mut sd = self.scene_data.borrow_mut();
+            sd.triangles = reused_tris;
+            sd.instances = reused_instances;
+        }
         let (shot_info, lens_mm) = self.evaluate_frame(frame, pass)?;
         let mut sd = self.scene_data.borrow_mut();
         let uniforms = sd.build_uniforms_ext(width, height, pass, guides, depth_range)?;
         let triangles = std::mem::take(&mut sd.triangles);
+        let instances = std::mem::take(&mut sd.instances);
         Ok(PreparedFrame {
             frame_idx: frame,
             shot_num: shot_info.shot,
             lens_mm,
             uniforms,
             triangles,
+            instances,
         })
     }
 
@@ -1019,7 +1246,7 @@ impl SceneRuntime {
                     .with_context(|| {
                         format!("{}: shot {} ({}) frame {f}", self.path, s.shot, s.name)
                     })?;
-                let tris_len = sd.triangles.len();
+                let tris_len = sd.total_triangles();
                 let lens_mm = sd.lens_mm;
                 let cam_set = sd.camera_set;
                 if f == s.first {
@@ -1045,7 +1272,15 @@ impl SceneRuntime {
                     warned_empty = true;
                 }
                 if f == mid_frame {
-                    framing.push(analyze_frame_framing(s.shot, &s.name, f, &u, &sd.triangles));
+                    framing.push(analyze_frame_framing(
+                        s.shot,
+                        &s.name,
+                        f,
+                        &u,
+                        &sd.triangles,
+                        &sd.instances,
+                        &self.registry,
+                    ));
                 }
             }
 
@@ -1060,6 +1295,7 @@ impl SceneRuntime {
             });
         }
 
+        let (retained_meshes, models_loaded) = self.registry.retained_summary();
         Ok(ValidationReport {
             ok: true,
             scene: self.path.clone(),
@@ -1069,6 +1305,8 @@ impl SceneRuntime {
             wgsl_ok,
             shots: shot_reports,
             framing,
+            models_loaded,
+            retained_meshes,
             warnings,
             elapsed_ms: elapsed_start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -1417,10 +1655,11 @@ return {
             .validate(true, false, Instant::now())
             .expect("validate wave3.luau");
         assert!(rep.ok);
-        // Check no degenerate zero-area triangles were emitted by cone() / arrow().
+        // Check no degenerate zero-area triangles were emitted by cone() / arrow() / cylinder().
         rt.evaluate_frame(0, RenderPass::Guide).unwrap();
         let sd = rt.scene_data();
         assert!(!sd.triangles.is_empty());
+        assert!(!sd.instances.is_empty());
         for tri in &sd.triangles {
             let a = Vec3::from_array(tri.a);
             let b = Vec3::from_array(tri.b);
@@ -1430,6 +1669,22 @@ return {
                 area2 > 1e-6,
                 "found degenerate triangle in wave3 primitives: {tri:?}"
             );
+        }
+        let reg = rt.registry();
+        let inner = reg.read();
+        for inst in &sd.instances {
+            let start = inst.data.tri_offset as usize;
+            let end = start + inst.tri_count as usize;
+            for tri in &inner.all_triangles[start..end] {
+                let a = Vec3::from_array(tri.a);
+                let b = Vec3::from_array(tri.b);
+                let c = Vec3::from_array(tri.c);
+                let area2 = (b - a).cross(c - a).length();
+                assert!(
+                    area2 > 1e-6,
+                    "found degenerate retained triangle in wave3 primitives: {tri:?}"
+                );
+            }
         }
     }
 
@@ -1611,7 +1866,7 @@ return {
         assert!(rep.ok);
         rt.evaluate_frame(0, RenderPass::Guide).unwrap();
         let sd = rt.scene_data();
-        assert!(!sd.triangles.is_empty());
+        assert!(sd.total_triangles() > 0);
         for tri in &sd.triangles {
             let a = Vec3::from_array(tri.a);
             let b = Vec3::from_array(tri.b);
@@ -1622,5 +1877,49 @@ return {
                 "degenerate triangle in v02 primitives: {tri:?}"
             );
         }
+        let reg = rt.registry();
+        let inner = reg.read();
+        for inst in &sd.instances {
+            let start = inst.data.tri_offset as usize;
+            let end = start + inst.tri_count as usize;
+            for tri in &inner.all_triangles[start..end] {
+                let a = Vec3::from_array(tri.a);
+                let b = Vec3::from_array(tri.b);
+                let c = Vec3::from_array(tri.c);
+                let area2 = (b - a).cross(c - a).length();
+                assert!(
+                    area2 > 1e-6,
+                    "degenerate retained triangle in v02 primitives: {tri:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn model_opts_validation_and_unknown_key() {
+        let mut rt = SceneRuntime::load_source(
+            "bad_model.luau",
+            r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "bad",
+            frames = 4,
+            stage = function(scene, beat)
+                scene:model("nonexistent.glb", vec(0, 0, 0), { bogus = 1 })
+                scene:camera(vec(0, 2, 8), vec(0, 0, 0), 35)
+            end,
+        },
+    },
+}
+"#,
+        )
+        .unwrap();
+        let err = format!(
+            "{:#}",
+            rt.validate(true, false, Instant::now()).unwrap_err()
+        );
+        assert!(err.contains("unknown scene:model option"), "got: {err}");
     }
 }

@@ -1,3 +1,4 @@
+mod assets;
 mod cli;
 mod cpu_raster;
 mod gpu;
@@ -11,14 +12,17 @@ mod video;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use crossbeam_channel::bounded;
+use glam::Vec3;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::cli::{Cli, Command, DiffArgs, RenderArgs};
+use crate::assets::{AssetRegistry, GlbMeta, ModelAnchor, ModelOpts};
+use crate::cli::{Cli, Command, DiffArgs, InspectGlbArgs, RenderArgs};
 use crate::cpu_raster::CpuRasterizer;
 use crate::gpu::{
     AdapterReport, FrameTag, GpuProbe, HeadlessRenderer, probe_gpu, validate_builtin_wgsl,
@@ -27,7 +31,7 @@ use crate::inspect::{
     ContactSheetCollector, CutStripCollector, diff_pngs, write_png_rgba, write_quad_view_png,
 };
 use crate::lua_rt::{PreparedFrame, SceneRuntime};
-use crate::scene::{CameraUniforms, RenderPass, Triangle};
+use crate::scene::{CameraUniforms, RenderPass, SceneData, SceneInstance, Triangle, group};
 use crate::sha256::{sha256_bytes, sha256_file};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 use crate::video::{
@@ -95,6 +99,20 @@ struct RenderReport {
     video: Option<VideoProbeMeta>,
     pass_outputs: Vec<PassOutputReport>,
     framing: Vec<ShotFraming>,
+    retained_meshes: usize,
+    models_loaded: Vec<String>,
+    elapsed_seconds: f64,
+}
+
+#[derive(Serialize)]
+struct InspectGlbReport {
+    ok: bool,
+    sha256: String,
+    #[serde(flatten)]
+    meta: GlbMeta,
+    preview_path: Option<String>,
+    quad_view: bool,
+    adapter: Option<AdapterReport>,
     elapsed_seconds: f64,
 }
 
@@ -150,13 +168,15 @@ impl FrameRenderer {
         &mut self,
         base_uniforms: &CameraUniforms,
         triangles: &[Triangle],
+        instances: &[SceneInstance],
+        registry: &AssetRegistry,
         passes: &[RenderPass],
         guides: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let base_shadow = base_uniforms.light[3];
         match self {
             Self::Gpu(gpu) => {
-                let tri_count = gpu.upload_triangles(triangles);
+                let uploaded = gpu.upload_frame(registry, triangles, instances)?;
                 let mut results: Vec<Option<Vec<u8>>> = vec![None; passes.len()];
                 let cap = triangles_frame_bytes(base_uniforms);
                 for (pass_idx, &pass) in passes.iter().enumerate() {
@@ -170,7 +190,7 @@ impl FrameRenderer {
                     gpu.submit_pass(
                         tag,
                         &u,
-                        tri_count,
+                        &uploaded,
                         |_| Vec::with_capacity(cap),
                         |done_tag, buf| {
                             results[done_tag.pass_idx] = Some(buf);
@@ -194,7 +214,7 @@ impl FrameRenderer {
                 let mut out = Vec::with_capacity(passes.len());
                 for &pass in passes {
                     let u = uniforms_for_pass(base_uniforms, pass, base_shadow, guides);
-                    out.push(cpu.render_one(&u, triangles)?);
+                    out.push(cpu.render_one(&u, triangles, instances, registry)?);
                 }
                 Ok(out)
             }
@@ -293,8 +313,14 @@ fn run() -> Result<()> {
         Command::Doctor(args) => cmd_doctor(args.json),
         Command::List(args) => cmd_list(&args.dir, args.json),
         Command::New(args) => cmd_new(&args.name, &args.dir),
-        Command::Validate(args) => cmd_validate(&args.scene, args.all_frames, args.json),
+        Command::Validate(args) => cmd_validate(
+            &args.scene,
+            args.assets_dir.as_deref(),
+            args.all_frames,
+            args.json,
+        ),
         Command::Info(args) => cmd_info(&args.scene, args.json),
+        Command::InspectGlb(args) => cmd_inspect_glb(args),
         Command::Diff(args) => cmd_diff(args),
         Command::Render(args) => cmd_render(args),
     }
@@ -460,10 +486,15 @@ fn cmd_new(name: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_validate(scene_path: &Path, all_frames: bool, json: bool) -> Result<()> {
+fn cmd_validate(
+    scene_path: &Path,
+    assets_dir: Option<&Path>,
+    all_frames: bool,
+    json: bool,
+) -> Result<()> {
     let start = Instant::now();
     validate_builtin_wgsl()?;
-    let mut rt = SceneRuntime::load_file(scene_path)?;
+    let mut rt = SceneRuntime::load_file_with_assets(scene_path, assets_dir)?;
     let report = rt.validate(true, all_frames, start)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -515,6 +546,193 @@ fn cmd_info(scene_path: &Path, json: bool) -> Result<()> {
                 "  {:02} {}  [{:5}..{:5})  {:4}f  {:6.2}s  {}",
                 s.shot, cut_tag, s.first, s.end_exclusive, s.frames, s.start_seconds, s.name
             );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inspect_glb(args: InspectGlbArgs) -> Result<()> {
+    let started = Instant::now();
+    if args.msaa != 1 && args.msaa != 4 {
+        bail!("--msaa must be 1 or 4 (got {})", args.msaa);
+    }
+    if args.width == 0 || args.height == 0 || args.width > 4096 || args.height > 4096 {
+        bail!(
+            "invalid resolution {}x{} (expected 1..=4096)",
+            args.width,
+            args.height
+        );
+    }
+    if !args.width.is_multiple_of(2) || !args.height.is_multiple_of(2) {
+        bail!("resolution {}x{} must be even", args.width, args.height);
+    }
+    if args.quad_view && args.preview.is_none() {
+        bail!("--quad-view requires --preview <path.png>");
+    }
+    if let Some(ref preview) = args.preview {
+        check_no_overwrite(&[preview.as_path()], args.force)?;
+    }
+
+    let registry = Arc::new(AssetRegistry::for_inspect());
+    let mesh = registry.load_glb_direct(&args.model)?;
+    let sha256 = sha256_file(&args.model)?;
+    let meta = mesh
+        .meta
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("missing GLB metadata"))?;
+
+    let mut adapter_used = None;
+    let preview_path_str = if let Some(ref preview) = args.preview {
+        let dims = Vec3::from_array(meta.dimensions);
+        let max_dim = dims.x.max(dims.y).max(dims.z).max(1e-4);
+        let scale = 2.0 / max_dim;
+        let preview_h = (dims.y * scale).max(0.2);
+
+        let mut sd = SceneData::default();
+        sd.set_sky(
+            0xe8e1ce,
+            0x758596,
+            Some(Vec3::new(0.65, 0.83, 0.42)),
+            Some(60.0),
+        );
+        sd.ground(24.0, 0x8d959b, 0.0, Some(0.5))?;
+        let model_group = if args.quad_view {
+            group::LEAD
+        } else {
+            group::PROP
+        };
+        let opts = ModelOpts {
+            scale: Vec3::splat(scale),
+            anchor: ModelAnchor::BottomCenter,
+            group: Some(model_group),
+            shadows: Some(true),
+            ..Default::default()
+        };
+        sd.push_instance(
+            mesh.id,
+            mesh.tri_offset,
+            mesh.tri_count,
+            {
+                let pivot = Vec3::new(
+                    (mesh.aabb_min.x + mesh.aabb_max.x) * 0.5,
+                    mesh.aabb_min.y,
+                    (mesh.aabb_min.z + mesh.aabb_max.z) * 0.5,
+                );
+                glam::Mat4::from_scale(opts.scale) * glam::Mat4::from_translation(-pivot)
+            },
+            0x00ff_ffff,
+            model_group,
+            false,
+            true,
+        )?;
+        sd.set_camera(
+            Vec3::new(3.4, 2.1, 3.8),
+            Vec3::new(0.0, preview_h * 0.48, 0.0),
+            40.0,
+            0.0,
+        );
+        let base_u =
+            sd.build_uniforms_ext(args.width, args.height, RenderPass::Guide, false, None)?;
+        let mut renderer = FrameRenderer::open(
+            args.width,
+            args.height,
+            args.software,
+            args.cpu_raster,
+            args.msaa,
+        );
+        adapter_used = Some(renderer.adapter_info().clone());
+        if args.quad_view {
+            let quad_passes = [
+                RenderPass::Guide,
+                RenderPass::Depth,
+                RenderPass::Matte,
+                RenderPass::Wire,
+            ];
+            let bufs = renderer.render_passes_one(
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                &registry,
+                &quad_passes,
+                false,
+            )?;
+            write_quad_view_png(
+                preview,
+                args.width,
+                args.height,
+                &[
+                    ("GUIDE", &bufs[0]),
+                    ("DEPTH", &bufs[1]),
+                    ("MATTE", &bufs[2]),
+                    ("WIRE", &bufs[3]),
+                ],
+            )?;
+        } else {
+            let bufs = renderer.render_passes_one(
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                &registry,
+                &[RenderPass::Guide],
+                false,
+            )?;
+            write_png_rgba(preview, args.width, args.height, &bufs[0])?;
+        }
+        Some(preview.display().to_string())
+    } else {
+        None
+    };
+
+    let report = InspectGlbReport {
+        ok: true,
+        sha256,
+        meta,
+        preview_path: preview_path_str,
+        quad_view: args.quad_view,
+        adapter: adapter_used,
+        elapsed_seconds: started.elapsed().as_secs_f64(),
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{}  ({} B) | {} mesh(es), {} node(s), {} prim(s), {} mat(s)",
+            report.meta.path,
+            report.meta.file_size_bytes,
+            report.meta.mesh_count,
+            report.meta.node_count,
+            report.meta.primitive_count,
+            report.meta.material_count
+        );
+        println!(
+            "  geometry: {} vertices, {} triangles | normals: {}{}",
+            report.meta.vertex_count,
+            report.meta.triangle_count,
+            if report.meta.has_normals {
+                "embedded"
+            } else {
+                "none"
+            },
+            if report.meta.generated_flat_normals {
+                " (flat-generated where missing)"
+            } else {
+                ""
+            }
+        );
+        println!(
+            "  aabb:     min=[{:.3}, {:.3}, {:.3}] max=[{:.3}, {:.3}, {:.3}] dims=[{:.3}, {:.3}, {:.3}]",
+            report.meta.aabb_min[0],
+            report.meta.aabb_min[1],
+            report.meta.aabb_min[2],
+            report.meta.aabb_max[0],
+            report.meta.aabb_max[1],
+            report.meta.aabb_max[2],
+            report.meta.dimensions[0],
+            report.meta.dimensions[1],
+            report.meta.dimensions[2],
+        );
+        if let Some(ref p) = report.preview_path {
+            println!("  preview:  {p}");
         }
     }
     Ok(())
@@ -687,7 +905,13 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         );
     }
     let scene_sha256 = sha256_bytes(scene_source.as_bytes());
-    let mut rt = SceneRuntime::load_source(&scene_name, &scene_source)?;
+    let scene_root = match args.scene.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let registry = Arc::new(AssetRegistry::new(scene_root, args.assets_dir.clone()));
+    let mut rt =
+        SceneRuntime::load_source_with_registry(&scene_name, &scene_source, Arc::clone(&registry))?;
     let fps = rt.info.fps;
     let scene_stem = args
         .scene
@@ -726,6 +950,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 still_frame,
                 &base_u,
                 &rt.scene_data().triangles,
+                &rt.scene_data().instances,
+                &registry,
             )];
 
             let mut renderer =
@@ -743,6 +969,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
             let bufs = renderer.render_passes_one(
                 &base_u,
                 &rt.scene_data().triangles,
+                &rt.scene_data().instances,
+                &registry,
                 &quad_passes,
                 args.guides,
             )?;
@@ -759,6 +987,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 ],
             )?;
 
+            let (retained_meshes, models_loaded) = registry.retained_summary();
             let pass_outputs = vec![PassOutputReport {
                 pass: "quad".to_string(),
                 video_path: None,
@@ -792,6 +1021,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 video: None,
                 pass_outputs,
                 framing,
+                retained_meshes,
+                models_loaded,
                 elapsed_seconds: started.elapsed().as_secs_f64(),
             };
             emit_render_report(&report, args.json);
@@ -830,6 +1061,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
             still_frame,
             &base_u,
             &rt.scene_data().triangles,
+            &rt.scene_data().instances,
+            &registry,
         )];
 
         let mut renderer =
@@ -841,9 +1074,12 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         let bufs = renderer.render_passes_one(
             &base_u,
             &rt.scene_data().triangles,
+            &rt.scene_data().instances,
+            &registry,
             &passes,
             args.guides,
         )?;
+        let (retained_meshes, models_loaded) = registry.retained_summary();
         let mut pass_outputs = Vec::with_capacity(passes.len());
         for (i, &p) in passes.iter().enumerate() {
             write_png_rgba(&still_paths[i], width, height, &bufs[i])?;
@@ -882,6 +1118,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
             video: None,
             pass_outputs,
             framing,
+            retained_meshes,
+            models_loaded,
             elapsed_seconds: started.elapsed().as_secs_f64(),
         };
         emit_render_report(&report, args.json);
@@ -1091,9 +1329,14 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     let name = scene_name.as_str();
                     let cancel_ref = &cancel;
                     let rgba_rx = rgba_recycle_rx.clone();
+                    let reg = Arc::clone(&registry);
 
                     scope.spawn(move || {
-                        let mut worker_rt = match SceneRuntime::load_source(name, src) {
+                        let mut worker_rt = match SceneRuntime::load_source_with_registry(
+                            name,
+                            src,
+                            Arc::clone(&reg),
+                        ) {
                             Ok(r) => r,
                             Err(e) => {
                                 let _ = tx.send(Err(e));
@@ -1102,6 +1345,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                         };
                         let mut worker_cpu = CpuRasterizer::new(width, height);
                         let mut reused_tris: Vec<Triangle> = Vec::new();
+                        let mut reused_insts: Vec<SceneInstance> = Vec::new();
                         let mut i = w;
                         while i < count {
                             if cancel_ref.load(Ordering::Relaxed) {
@@ -1116,6 +1360,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                                 guides,
                                 depth_range,
                                 std::mem::take(&mut reused_tris),
+                                std::mem::take(&mut reused_insts),
                             );
                             let pf = match prepared {
                                 Ok(pf) => pf,
@@ -1131,6 +1376,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                                     frame_idx,
                                     &pf.uniforms,
                                     &pf.triangles,
+                                    &pf.instances,
+                                    &reg,
                                 )
                             });
                             let base_shadow = pf.uniforms.light[3];
@@ -1141,11 +1388,19 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                                     .try_recv()
                                     .unwrap_or_else(|_| vec![0u8; frame_bytes]);
                                 buf.resize(frame_bytes, 0);
-                                worker_cpu.render_into(&u, &pf.triangles, &mut buf);
+                                worker_cpu.render_into(
+                                    &u,
+                                    &pf.triangles,
+                                    &pf.instances,
+                                    &reg,
+                                    &mut buf,
+                                );
                                 pass_buffers.push(buf);
                             }
                             reused_tris = pf.triangles;
                             reused_tris.clear();
+                            reused_insts = pf.instances;
+                            reused_insts.clear();
 
                             let out = PreparedCpuFrame {
                                 frame_idx,
@@ -1236,6 +1491,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                         frame_idx,
                         &base_u,
                         &sd.triangles,
+                        &sd.instances,
+                        &registry,
                     ));
                 }
                 let base_shadow = base_u.light[3];
@@ -1249,7 +1506,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     };
                     let mut buf = get_buf(tag);
                     buf.resize(frame_bytes, 0);
-                    cpu.render_into(&u, &sd.triangles, &mut buf);
+                    cpu.render_into(&u, &sd.triangles, &sd.instances, &registry, &mut buf);
                     on_frame(tag, buf)?;
                 }
             }
@@ -1273,9 +1530,11 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                         frame_idx,
                         &base_u,
                         &sd.triangles,
+                        &sd.instances,
+                        &registry,
                     ));
                 }
-                let tri_count = gpu.upload_triangles(&sd.triangles);
+                let uploaded = gpu.upload_frame(&registry, &sd.triangles, &sd.instances)?;
                 let base_shadow = base_u.light[3];
                 for (pass_idx, &p) in passes.iter().enumerate() {
                     let u = uniforms_for_pass(&base_u, p, base_shadow, args.guides);
@@ -1285,7 +1544,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                         shot_num: shot_info.shot,
                         lens_mm,
                     };
-                    gpu.submit_pass(tag, &u, tri_count, &mut get_buf, &mut on_frame)?;
+                    gpu.submit_pass(tag, &u, &uploaded, &mut get_buf, &mut on_frame)?;
                 }
             }
             gpu.flush(&mut get_buf, &mut on_frame)?;
@@ -1293,6 +1552,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         FrameRenderer::Gpu(gpu) => {
             let cancel = AtomicBool::new(false);
             let (tri_recycle_tx, tri_recycle_rx) = bounded::<Vec<Triangle>>(effective_jobs * 2);
+            let (inst_recycle_tx, inst_recycle_rx) =
+                bounded::<Vec<SceneInstance>>(effective_jobs * 2);
             let guides = args.guides;
 
             let render_res: Result<()> = std::thread::scope(|scope| {
@@ -1304,9 +1565,15 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     let name = scene_name.as_str();
                     let cancel_ref = &cancel;
                     let recycle_rx = tri_recycle_rx.clone();
+                    let irecycle_rx = inst_recycle_rx.clone();
+                    let reg = Arc::clone(&registry);
 
                     scope.spawn(move || {
-                        let mut worker_rt = match SceneRuntime::load_source(name, src) {
+                        let mut worker_rt = match SceneRuntime::load_source_with_registry(
+                            name,
+                            src,
+                            Arc::clone(&reg),
+                        ) {
                             Ok(r) => r,
                             Err(e) => {
                                 let _ = tx.send(Err(e));
@@ -1320,6 +1587,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                             }
                             let frame_idx = start_frame + i;
                             let reused = recycle_rx.try_recv().unwrap_or_default();
+                            let reused_insts = irecycle_rx.try_recv().unwrap_or_default();
                             let res = worker_rt.evaluate_frame_into(
                                 frame_idx,
                                 eval_pass,
@@ -1328,6 +1596,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                                 guides,
                                 depth_range,
                                 reused,
+                                reused_insts,
                             );
                             let failed = res.is_err();
                             if tx.send(res).is_err() || failed {
@@ -1362,9 +1631,19 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                             prepared.frame_idx,
                             &prepared.uniforms,
                             &prepared.triangles,
+                            &prepared.instances,
+                            &registry,
                         ));
                     }
-                    let tri_count = gpu.upload_triangles(&prepared.triangles);
+                    let uploaded =
+                        match gpu.upload_frame(&registry, &prepared.triangles, &prepared.instances)
+                        {
+                            Ok(u) => u,
+                            Err(e) => {
+                                loop_res = Err(e);
+                                break;
+                            }
+                        };
                     let base_shadow = prepared.uniforms.light[3];
                     for (pass_idx, &p) in passes.iter().enumerate() {
                         let u = uniforms_for_pass(&prepared.uniforms, p, base_shadow, guides);
@@ -1375,7 +1654,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                             lens_mm: prepared.lens_mm,
                         };
                         if let Err(e) =
-                            gpu.submit_pass(tag, &u, tri_count, &mut get_buf, &mut on_frame)
+                            gpu.submit_pass(tag, &u, &uploaded, &mut get_buf, &mut on_frame)
                         {
                             loop_res = Err(e);
                             break;
@@ -1387,6 +1666,9 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     let mut tris = prepared.triangles;
                     tris.clear();
                     let _ = tri_recycle_tx.try_send(tris);
+                    let mut insts = prepared.instances;
+                    insts.clear();
+                    let _ = inst_recycle_tx.try_send(insts);
                 }
 
                 if loop_res.is_err() {
@@ -1448,6 +1730,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     };
 
     framing_records.sort_by_key(|f| f.shot);
+    let (retained_meshes, models_loaded) = registry.retained_summary();
 
     let report = RenderReport {
         ok: true,
@@ -1475,6 +1758,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         video: pass_outputs[0].video.clone(),
         pass_outputs,
         framing: framing_records,
+        retained_meshes,
+        models_loaded,
         elapsed_seconds: started.elapsed().as_secs_f64(),
     };
 
@@ -1546,6 +1831,8 @@ mod tests {
     fn gpu_struct_sizes_match_wgsl() {
         assert_eq!(std::mem::size_of::<Triangle>(), 48);
         assert_eq!(std::mem::size_of::<CameraUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<crate::scene::MeshTriangle>(), 64);
+        assert_eq!(std::mem::size_of::<crate::scene::InstanceData>(), 80);
     }
 
     #[test]
@@ -1566,6 +1853,7 @@ mod tests {
             "examples/starter.luau",
             "examples/alpine.luau",
             "examples/courier_run.luau",
+            "examples/glb_showcase.luau",
         ] {
             let mut rt = SceneRuntime::load_file(Path::new(path))
                 .unwrap_or_else(|e| panic!("failed loading {path}: {e}"));

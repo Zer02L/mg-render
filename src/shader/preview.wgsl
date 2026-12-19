@@ -22,16 +22,65 @@ struct Triangle {
     _pad: u32,
 };
 
+struct MeshTriangle {
+    a: vec3<f32>,
+    color: u32,
+    b: vec3<f32>,
+    na: u32,
+    c: vec3<f32>,
+    nb: u32,
+    nc: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+struct InstanceData {
+    model: mat4x4<f32>,
+    tint: u32,
+    group: u32,
+    tri_offset: u32,
+    flags: u32,
+};
+
 @group(0) @binding(0) var<uniform> u: CameraUniforms;
 @group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
 
+@group(1) @binding(0) var<storage, read> mesh_triangles: array<MeshTriangle>;
+@group(1) @binding(1) var<storage, read> instances: array<InstanceData>;
+
 struct VsOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) rgb: vec3<f32>,
+    @location(0) rgb: vec3<f32>,
     @location(1) @interpolate(flat) group: u32,
     @location(2) weights: vec3<f32>,
-    @location(3) @interpolate(flat) normal: vec3<f32>,
+    @location(3) normal: vec3<f32>,
 };
+
+fn decode_oct_normal(packed: u32) -> vec3<f32> {
+    let e = unpack2x16snorm(packed);
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    var xy = e;
+    if (z < 0.0) {
+        xy = vec2<f32>(
+            (1.0 - abs(e.y)) * select(-1.0, 1.0, e.x >= 0.0),
+            (1.0 - abs(e.x)) * select(-1.0, 1.0, e.y >= 0.0),
+        );
+    }
+    let v = vec3<f32>(xy, z);
+    let len = length(v);
+    if (len > 1e-8) {
+        return v / len;
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn cofactor3(m: mat4x4<f32>) -> mat3x3<f32> {
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    return mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+}
 
 fn unpack_color(k: u32) -> vec3<f32> {
     return vec3<f32>(
@@ -216,6 +265,105 @@ fn vs_surface(
     return out;
 }
 
+@vertex
+fn vs_instanced(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> VsOut {
+    let inst = instances[iid];
+    let local_tri = vid / 3u;
+    let corner = vid % 3u;
+    let tri = mesh_triangles[inst.tri_offset + local_tri];
+
+    var out: VsOut;
+    var w = vec3<f32>(1.0, 0.0, 0.0);
+    if (corner == 1u) {
+        w = vec3<f32>(0.0, 1.0, 0.0);
+    } else if (corner == 2u) {
+        w = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    out.weights = w;
+    out.group = inst.group;
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+
+    // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one upload.
+    if (((u.settings.w & 2u) != 0u) && (inst.group >= 2u) && (inst.group <= 10u)) {
+        out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        out.rgb = vec3<f32>(0.0);
+        return out;
+    }
+
+    let wa = (inst.model * vec4<f32>(tri.a, 1.0)).xyz;
+    let wb = (inst.model * vec4<f32>(tri.b, 1.0)).xyz;
+    let wc = (inst.model * vec4<f32>(tri.c, 1.0)).xyz;
+    var p = wa;
+    var n_packed = tri.na;
+    if (corner == 1u) {
+        p = wb;
+        n_packed = tri.nb;
+    } else if (corner == 2u) {
+        p = wc;
+        n_packed = tri.nc;
+    }
+
+    if (u.settings.y != 0u) {
+        out.group = 0u;
+        out.rgb = vec3<f32>(74.0, 73.0, 76.0);
+        let gy = u.extra.x;
+        let min_y = min(wa.y, min(wb.y, wc.y));
+        let max_y = max(wa.y, max(wb.y, wc.y));
+        let sa = cast_shadow(wa);
+        let sb = cast_shadow(wb);
+        let sc = cast_shadow(wc);
+        var reject = ((inst.flags & 2u) == 0u)
+            || (inst.group <= 1u) || (inst.group == 10u) || (inst.group == 11u) || (inst.group == 13u)
+            || (max_y > gy + 12.0) || (max_y < gy + 0.015) || (min_y < gy - 1.0);
+        reject = reject
+            || (dot(sa - u.origin.xyz, u.forward.xyz) < u.forward.w)
+            || (dot(sb - u.origin.xyz, u.forward.xyz) < u.forward.w)
+            || (dot(sc - u.origin.xyz, u.forward.xyz) < u.forward.w);
+        if (reject) {
+            out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        } else {
+            out.position = project(cast_shadow(p));
+        }
+    } else {
+        out.position = project(p);
+        var fn_vec = cross(wb - wa, wc - wa);
+        fn_vec = fn_vec / max(length(fn_vec), 1e-10);
+        if (dot(fn_vec, wa - u.origin.xyz) > 0.0) {
+            fn_vec = -fn_vec;
+        }
+        var n = fn_vec;
+        if ((tri.flags & 1u) != 0u) {
+            let vn = cofactor3(inst.model) * decode_oct_normal(n_packed);
+            let vn_len = length(vn);
+            if (vn_len > 1e-8) {
+                n = vn / vn_len;
+                if (dot(n, fn_vec) < 0.0) {
+                    n = -n;
+                }
+            }
+        }
+        out.normal = n;
+
+        let tint_ink = inst.tint >= 0x01000000u;
+        let override_col = (inst.flags & 1u) != 0u;
+        let tint_rgb = unpack_color(inst.tint);
+        var col = tint_rgb;
+        if (!override_col && !tint_ink) {
+            col = unpack_color(tri.color) * (tint_rgb / 255.0);
+        }
+        let is_ink = tint_ink || (!override_col && tri.color >= 0x01000000u);
+        if (!is_ink) {
+            let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
+            col = col * shade + vec3<f32>(3.0, 5.0, 8.0);
+        }
+        out.rgb = col;
+    }
+    return out;
+}
+
 @fragment
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
@@ -274,10 +422,11 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pass_id == 4u) {
+        let vn = v.normal / max(length(v.normal), 1e-10);
         let nv = vec3<f32>(
-            dot(v.normal, u.horizontal.xyz),
-            dot(v.normal, u.vertical.xyz),
-            -dot(v.normal, u.forward.xyz),
+            dot(vn, u.horizontal.xyz),
+            dot(vn, u.vertical.xyz),
+            -dot(vn, u.forward.xyz),
         );
         let ncol = clamp(nv * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
         return vec4<f32>(apply_guides(ncol, v.position.xy), 1.0);

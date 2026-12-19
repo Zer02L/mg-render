@@ -1,6 +1,6 @@
 # План развития `mg-render` (`v0.2` → `v1.0`)
 
-> **Статус:** `v0.2.0` выпущена — закрыты [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md) и [PLAN-V02.md](PLAN-V02.md) (мультипасс `--passes`, 4× MSAA, `normal`, `--depth-range`, процедурная сетка на земле, `--quad-view`, `diff`, телеметрия `framing`, `ease_spring`/`capsule`/`mannequin`, `--cpu-raster`, `--hw`, `--jobs`, `flake.nix`, CI с кэшем и проверкой MSRV `1.88`). Следующий крупный этап — `v0.3` (`.glb`-ассеты и GPU-инстансинг).
+> **Статус:** `v0.3.0` выпущена — закрыты [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md) и этап `v0.3` (`.glb`-ассеты с иерархией/октаэдрическими нормалями/Draco-диагностикой/песочницей, GPU-инстансинг retained-мешей с барицентрическим `wire`, `scene:model(...)`, `inspect-glb`, `--assets-dir`). Следующий крупный этап — `v0.4` (`postprod`, кастомные WGSL и граф проходов).
 
 Развитие строится поверх тонкого и предсказуемого MVP (`v0.1`), описанного в [PLAN-MVP.md](PLAN-MVP.md).
 
@@ -25,14 +25,14 @@
 ## Дорожная карта
 
 ### `v0.3` — Внешние 3D-ассеты (`.glb`) и GPU-инстансинг
-- [ ] **Загрузка `.glb` (`gltf = { version = "1", default-features = false, features = ["import", "utils", "names"] }`):** однократная загрузка геометрии в GPU-буферы с кэшированием по пути.
-- [ ] **Инстансинг:** два прохода — retained-меши (`.glb` + примитивы, сотни объектов за 1 draw call через `InstanceData`) и immediate-mode треугольники для процедурной геометрии.
-- [ ] **Нормализация под ИИ-агента:**
-  - `scene:model("car.glb", frame, { height = 1.5, anchor = "bottom_center", group = PROP, tint = ... })` — автомасштаб и посадка на землю.
-  - Команда `mg-render inspect-glb model.glb [--json]` — размеры AABB, число мешей/треугольников и превью в PNG.
-- [ ] **Обязательные инженерные ограничения для `.glb`:**
-  - **Паритет со всеми 6 пассами и `--cpu-raster`:** сохранить корректные барицентрики для `wire` (не ломать на индексированных вершинах — например, storage-buffer triangle pulling на retained-меш + `InstanceData`), плоские проекционные тени на `ground_y` и фильтрацию групп `matte`/`clean`.
-  - **Песочница и лимиты для кода ИИ:** запрет path traversal в `scene:model(...)` (разрешать пути только внутри рабочей директории сцены/ассетов), лимиты размера файла и числа вершин/треугольников, генерация flat-нормалей при отсутствии нормалей, корректный обход иерархии узлов glTF и понятная ошибка на `KHR_draco_mesh_compression` (`gltf 1.x` его не декодирует).
+- [x] **Загрузка `.glb` (`gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extensions"] }`):** однократная загрузка геометрии в GPU-буферы с кэшированием по пути (`Arc<AssetRegistry>`, `MeshTriangle` 64 B с октаэдрическими нормалями; без `import`, чтобы не тянуть лишний `image` и не допускать чтения внешних URI).
+- [x] **Инстансинг:** два прохода — retained-меши (`.glb` + примитивы `box`/`ball`/`cylinder`/`cone`, сотни объектов за 1 draw call на меш через `InstanceData` 80 B) и immediate-mode треугольники для процедурной геометрии.
+- [x] **Нормализация под ИИ-агента:**
+  - `scene:model("car.glb", frame_or_pos, { height = 1.5, anchor = "bottom_center", group = PROP, tint = ... })` — автомасштаб, посадка на землю и `--assets-dir`.
+  - Команда `mg-render inspect-glb model.glb [--preview out.png] [--quad-view] [--json]` — размеры AABB, число мешей/треугольников, статус нормалей и превью в PNG.
+- [x] **Обязательные инженерные ограничения для `.glb`:**
+  - **Паритет со всеми 6 пассами и `--cpu-raster`:** storage-buffer triangle pulling (`vs_instanced` + `InstanceData`) сохраняет корректные барицентрики для `wire` на индексированных мешах, плоские проекционные тени на `ground_y` и фильтрацию групп `matte`/`clean`.
+  - **Песочница и лимиты для кода ИИ:** запрет path traversal и symlink escape в `scene:model(...)`, лимиты размера файла/вершин/треугольников/инстансов, генерация flat-нормалей при отсутствии нормалей, обход иерархии узлов glTF (включая non-uniform/отрицательный scale) и понятная ошибка на `KHR_draco_mesh_compression`.
 
 ### `v0.4` — Постпродакшн-режим (`postprod`, кастомные WGSL и граф проходов)
 - [ ] **Двусторонний пайп:** `ffmpeg (decode → rgba)` → `upload ring (3 буфера)` → fullscreen-pass с пользовательским `.wgsl` → `readback ring (3 буфера)` → `ffmpeg (encode, -map 0:v -map 1:a? -c:a copy)`.
@@ -60,7 +60,7 @@
 | 2 | Ошибки синтаксиса Luau у LLM | Частые `!=`, 0-based массивы, забытые методы векторов | Памятка «Luau Gotchas» в `SKILL.md`, нативный `vector` + `vec()`, диагностика `file:line: message` с подсказками (при загрузке и в `stage`) |
 | 3 | «Слепота» агента к MP4 | 5–10 лишних вызовов FFmpeg на нарезку кадров | Встроенные `--still`, `--quad-view` (2×2), shot-aware `--contact-sheet` (до 16 шотов, с сохранением aspect ratio), `--cuts`, `diff` и JSON-телеметрия `framing` на чистом Rust |
 | 4 | Паддинг 256 байт в `wgpu` | `854×480×4 = 3416 B` не кратно 256 → построчный depad | `--draft` = `960×540` (`3840 B = 15×256`), финал = `1920×1080` (`7680 B = 30×256`); построчный depad только при несовпадении |
-| 5 | Простой GPU и лишние аллокации | Потеря 50–70% FPS и фрагментация памяти | Triple buffering (`RING_SIZE = 3`), per-slot `uniform_main`/`uniform_shadow` (`[Buffer; 3]`) + `FrameTag`, пулы буферов (`crossbeam-channel::bounded`) для FFmpeg и параллельного `--cpu-raster`; `tri_buffer` пока общий на 3 слота (уйдёт в retained `.glb`/инстансинг в `v0.3`) |
+| 5 | Простой GPU и лишние аллокации | Потеря 50–70% FPS и фрагментация памяти | Triple buffering (`RING_SIZE = 3`), per-slot `uniform_main`/`uniform_shadow` (`[Buffer; 3]`) + `FrameTag`, пулы буферов (`crossbeam-channel::bounded`) для FFmpeg и параллельного `--cpu-raster`, append-only retained buffer `mesh_triangles` + батчированный `instances` SSBO для `.glb` и примитивов |
 | 6 | Отсутствие GPU или FFmpeg на хосте | Нет `libvulkan.so.1` (как на NixOS) или `ffmpeg` в `PATH` | Подкоманда `doctor`, fallback на `FallbackAdapter` (`lavapipe`) и встроенный pure-Rust `--cpu-raster` (работает даже без `libvulkan.so.1` и `lavapipe`), PNG-инспекция без FFmpeg |
 | 7 | Гамма и дробные длительности MP4 | Двойная sRGB-конверсия; 1 kHz clock сдвигает клипы @ 24 fps | Целочисленные кадры, `-movie_timescale (fps*1000)`, теги `bt709`, `Rgba8Unorm`, быстрая проверка `nb_frames` через `ffprobe` |
 | 8 | Узкое горлышко пайпов в `postprod` | 1080p60 RGBA туда-обратно ≈ 1 ГБ/с по pipe + PCIe | Двойной ring-buffer (upload + readback), ping-pong текстуры в GPU для цепочек шейдеров, даунскейл в FFmpeg для `--draft`, альтернатива `ffmpeg + libplacebo` для простых 2D-фильтров |
@@ -81,7 +81,7 @@
 | CLI и формат | `clap 4.6.10`, `anyhow 1.0.105`, `serde 1.0.230`, `serde_json 1.0.157` | Строгий CLI и детерминированный `--json` для агентов |
 | Очереди и потоки | `crossbeam-channel 0.5.17` | Bounded backpressure в FFmpeg и воркерах; пул VM и `--cpu-raster` на `std::thread::scope` (без `rayon`) |
 | PNG / ресайз / HUD | `png 0.18.1` + `fast_image_resize 6.2.0` (`only_u8x4`) + `font8x8 0.3.1` | Без тяжёлого `image` (default features) и FreeType/`fontdue` |
-| 3D-ассеты (`v0.3`) | `gltf 1` (`import`, `utils`, `names`) | Стандарт для `.glb` без лишних фич |
+| 3D-ассеты (`v0.3`) | `gltf 1.4.1` (`utils`, `names`, `extensions`) | Стандарт для `.glb` без `import`/`image`/`base64`/`urlencoding` |
 
 ### Инструменты разработки и экономичной сборки
 - **Компилятор:** Rust Edition `2024`, `rust-version = "1.88"` (проверяется в CI; под `mlua 0.12.3`), локально `rustc 1.100.1`.

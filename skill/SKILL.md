@@ -13,8 +13,9 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
    ```bash
    mg-render doctor --json
    mg-render list --dir films --json
+   mg-render inspect-glb films/assets/car.glb --preview renders/car-quad.png --quad-view --json
    ```
-   `mg-render` disables MangoHud automatically on Linux and searches standard NixOS/system paths for `ffmpeg`/`ffprobe`. If no Vulkan GPU/ICD is available, it falls back to the built-in pure-Rust CPU rasterizer (`--cpu-raster`). `ffmpeg.hw_encoders` lists hardware encoders such as `h264_nvenc`.
+   `mg-render` disables MangoHud automatically on Linux and searches standard NixOS/system paths for `ffmpeg`/`ffprobe`. If no Vulkan GPU/ICD is available, it falls back to the built-in pure-Rust CPU rasterizer (`--cpu-raster`). `ffmpeg.hw_encoders` lists hardware encoders such as `h264_nvenc`. Use `inspect-glb` before referencing an external `.glb` in Luau to verify AABB size, mesh/triangle count, normal status, and Draco absence.
 
 2. **Approve the `shot-list` before writing code:**
    Read [workflow.md](references/workflow.md) and draft the shot-list table first: whole integer frames, verified frame sum (`sum(frames) == duration_s * fps`), real-world dimensions in metres, crew-realistic camera positions, scale anchors, and an explicit **Greybox Limitations** list.
@@ -26,7 +27,7 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
    Edit **only** `films/my-scene.luau` using [luau-api.md](references/luau-api.md). Assign semantic groups (`GROUND`, `SET`, `PROP`, `LEAD`, `SECOND`, `CROWD`, `FX`, `BACKDROP`) so `--pass matte` and `--pass clean` work automatically, then check timings and errors:
    ```bash
    mg-render info films/my-scene.luau --json
-   mg-render validate films/my-scene.luau --json
+   mg-render validate films/my-scene.luau [--assets-dir shared_assets] --json
    ```
    `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` for exhaustive checks) and emits framing telemetry (`framing[]`: bbox, clipping, safe-frame, `min_cam_dist`). Fix every reported `file:line: message` before rendering.
 
@@ -61,4 +62,5 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
 - Prefer `vec(x, y, z)` (or built-in `vector.create(x, y, z)`) for 3D positions/sizes.
 - Use `ink(0xff511b)` for unshaded flat colors (backdrop peaks, stripes, sun disc, gaze arrows).
 - Pass **`--force`** when intentionally replacing an existing `.mp4`, `.json`, or `.png` output.
+- In `scene:model(path, frame_or_pos, opts?)`, paths must be relative `.glb` paths inside the scene directory (or `--assets-dir`); `..`, absolute paths, symlink escapes, external URIs, and `KHR_draco_mesh_compression` are rejected.
 - Loops have a 500 ms / 500k-step budget and 64 MiB RAM limit per frame.

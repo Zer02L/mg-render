@@ -2,9 +2,9 @@
 
 **English** | [Русский](README.ru.md)
 
-Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.2.0`).
+Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.3.0`).
 
-`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 6 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) locally in a single **`7.8 MB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
+`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 6 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) locally in a single **`8.4 MB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
 
 ---
 
@@ -13,6 +13,7 @@ Headless, cross-platform 3D motion-guide renderer for AI agents — built with *
 - **Single binary, cross-platform GPU + CPU fallback:** One `wgpu` backend (`vulkan` on Linux, `metal` on macOS, `dx12` on Windows) and one shader ([preview.wgsl](src/shader/preview.wgsl)), plus a built-in pure-Rust reversed-Z software rasterizer ([cpu_raster.rs](src/cpu_raster.rs)) that activates via `--cpu-raster` or automatically when no Vulkan adapter/ICD is present.
 - **Sandboxed Luau scene scripting:** Single-file declarative + procedural scenes (`{ fps, shots }`) with native unboxed 3D `vector` math, `sandbox(true)`, `64 MiB` memory limit, `500 ms` / `500k`-step per-frame interrupt budget, NaN/Inf vertex guards, and a `2,000,000` triangle cap.
 - **6 synchronized render passes + single-upload `--passes`:** `guide` (shaded + sky + grounded shadows + optional procedural meter grid), `wire` (anti-aliased barycentric hidden-line wireframe), `depth` (optional calibrated `--depth-range near,far`), `matte` (semantic ID mask), `normal` (camera-space normals), and `clean` (empty plate with actors/props/FX hidden). `4×` MSAA applies to `guide`/`clean`/`wire`, while `depth`/`matte`/`normal` stay crisp `1×`.
+- **Binary `.glb` assets & GPU instancing:** Retained mesh buffer (`MeshTriangle`, 64 B with octahedral smooth normals) + batched per-frame `InstanceData` (80 B) draws `.glb` models and unit primitives (`box`/`ball`/`cylinder`/`cone`) in 1 draw call per unique mesh with exact barycentric `wire` parity, grounded shadows, and `--cpu-raster` parity. Use `scene:model(path, frame_or_pos, opts?)` (auto-scale via `height`/`width`/`depth`, `anchor = "bottom_center"`, strict path-traversal sandbox, optional `--assets-dir`, clear `KHR_draco_mesh_compression` error) and `mg-render inspect-glb model.glb [--preview out.png] [--quad-view] [--json]`.
 - **Agent-native visual inspection & framing telemetry:** `--still <frame> --quad-view` (2×2 PNG), shot-aware `--contact-sheet` (`--sheet-mode auto|shots|uniform`, aspect-preserving tiles), `--cuts`, `--guides`, `mg-render diff a.png b.png`, and per-shot `framing` bounds/clipping/safe-frame telemetry in JSON.
 - **Reproducible, silent MP4 pipeline:** Fast `ffprobe` verification (strictly 1 video stream, 0 audio streams, `h264`, `bt709`, exact frame count), SHA-256 hashes (`scene_sha256`, per-pass `video_sha256`), overwrite protection unless `--force`, background `ffmpeg` stderr capture, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|qsv|amf|off`) with safe fallback to `libx264`.
 - **Parallel Luau VM & CPU raster pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs (and parallel `CpuRasterizer` workers under `--cpu-raster`) with bounded backpressure and buffer recycling.
@@ -38,7 +39,7 @@ Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpe
 
 | Dimension | `mg-render` (this repo) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
 | --- | --- | --- | --- | --- |
-| **Runtime & install footprint** | Single **`7.8 MB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
+| **Runtime & install footprint** | Single **`8.4 MB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
 | **Platform / GPU backends** | Single `wgpu` backend (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Separate native Metal (macOS) & D3D11 (Windows) backends; Linux secondary | WebGL/WebGPU inside Chromium (SwiftShader software fallback can be fragile headless) | OpenGL/Vulkan (`EEVEE`) and `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
 | **Scene authoring language** | Sandboxed **Luau** (`{ fps, shots }` + procedural functions) | **C++17** compiled per scene | **JS / TypeScript** (best-known syntax for LLMs, rich ecosystem) | **Python (`bpy`)** (steep API churn across versions, stateful scene graph) |
 | **LLM authoring friction** | Low–medium (`~=` vs `!=`, 1-based arrays, `local`; mitigated by hints & docs) | Low–medium (C++ syntax familiar, but boilerplate/headers/compiler errors add churn) | Very low (native JS/TS, huge training corpus) | Medium–high (`bpy` ops/context errors, version-specific API differences) |
@@ -47,7 +48,7 @@ Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpe
 | **Built-in AI inspection & reproducibility** | Native `--still`, `--quad-view`, shot-aware `--contact-sheet`, `--cuts`, `--guides`, `diff`, JSON + `scene_sha256`/`video_sha256`, `--force` guard | Scripted via Python wrapper (`guide.py`) + pixel tests | Must be built/wired yourself (Puppeteer screenshots, `ffmpeg` piping, contact sheets) | Must be built/wired yourself (Python compositor, `ffmpeg`, contact sheets, hashing) |
 | **Control passes** | 6 built-in: `guide`, `wire`, `depth`, `matte`, `clean`, `normal` | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | Manual setup (custom materials, `EffectComposer`, render targets) | Industry-leading AOVs, Cryptomatte, Z/Mist, Normal, Clay, Freestyle |
 | **Video encoding** | Built-in pipe: `libx264` + `--hw auto\|nvenc\|vaapi\|videotoolbox\|qsv\|amf`, `bt709`, `ffprobe`-checked | Via `ffmpeg` pipeline | Separate `ffmpeg` step or slow MediaRecorder/frame-dump glue | Built-in FFmpeg output (plus external pipelines) |
-| **3D assets, PBR, rigging & sims** | Greybox primitives & procedural geometry today (`.glb` planned in `v0.3`) | Procedural C++ geometry & lightweight meshes | Strong `.glb`/`.gltf`, PBR, shaders, huge ecosystem of loaders & controls | Full DCC suite: sculpting, rigging, IK, cloth/fluid/smoke sims, Cycles photorealism |
+| **3D assets, PBR, rigging & sims** | Procedural greybox primitives + binary `.glb` assets (node hierarchy, flat/smooth normals, GPU instancing) | Procedural C++ geometry & lightweight meshes | Strong `.glb`/`.gltf`, PBR, shaders, huge ecosystem of loaders & controls | Full DCC suite: sculpting, rigging, IK, cloth/fluid/smoke sims, Cycles photorealism |
 | **Headless Linux / Docker / VPS** | Excellent (native Vulkan, `lavapipe`, or zero-dep `--cpu-raster`) | Weakest on Linux/Docker (built primarily around macOS/Windows native toolchains) | Works, but Chromium flags + shared memory + GPU passthrough are finicky | Works via `xvfb`/`egl`, heavy container image and slower cold starts |
 
 ### When to Choose Each Tool
@@ -156,8 +157,9 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render doctor [--json]` | Inspect GPU/Vulkan adapters, CPU fallback, WGSL validity, `ffmpeg`/`ffprobe`, and `hw_encoders`. |
 | `mg-render list [--dir films] [--json]` | Recursively list `.luau` scenes in sorted order. |
 | `mg-render new <name> [--dir films]` | Generate a starter `.luau` scene file. |
-| `mg-render validate <scene> [--all-frames] [--json]` | CPU-only WGSL (`naga`) + Luau validation (first/mid/last or all frames) + framing telemetry. |
+| `mg-render validate <scene> [--assets-dir <dir>] [--all-frames] [--json]` | CPU-only WGSL (`naga`) + Luau validation (first/mid/last or all frames) + framing telemetry. |
 | `mg-render info <scene> [--json]` | Print exact integer frame ranges, timestamps, and cut points. |
+| `mg-render inspect-glb <model.glb> [--preview out.png] [--quad-view] [--json]` | Print `.glb` AABB, mesh/node/triangle counts, normal status, SHA-256, and optional PNG preview. |
 | `mg-render diff <a.png> <b.png> [--out map.png] [--json]` | Compare two PNG frames with changed pixel counts, PSNR, and optional heatmap. |
 | `mg-render render <scene> [flags]` | Render MP4(s) and/or PNG inspection artifacts. |
 
@@ -173,6 +175,7 @@ Key `render` flags:
 - `--hw off|auto|nvenc|vaapi|videotoolbox|qsv|amf` (safe fallback to `libx264`)
 - `--jobs <N>` (parallel Luau VM / CPU raster workers)
 - `--software` (force fallback Vulkan adapter such as `lavapipe`) / `--cpu-raster` (pure-Rust software rasterizer)
+- `--assets-dir <dir>` (optional extra directory allowed for relative `scene:model("...")` `.glb` paths)
 - `--out <path>`, `--force`, `--json`
 
 ---
@@ -187,7 +190,8 @@ Key `render` flags:
   - [examples/starter.luau](examples/starter.luau) — 2-shot, 96-frame (`4.0 s @ 24 fps`) quick check scene.
   - [examples/alpine.luau](examples/alpine.luau) — 120-frame (`5.0 s @ 24 fps`) procedural aircraft over mountain ridges.
   - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
-- **Tests:** Run `cargo test` (`16` unit tests + `15` pixel/integration tests in [tests/pixel_regression.rs](tests/pixel_regression.rs) covering geometric centroids, grounded shadows on custom `ground_y` + procedural grid, GPU-vs-CPU parity across all 6 passes, single-run 5-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and silent MP4 `ffprobe`/SHA-256 verification).
+  - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2-shot `.glb` convoy + instanced bollards demo using [examples/assets/rover.glb](examples/assets/rover.glb).
+- **Tests:** Run `cargo test` (`24` unit tests + `20` pixel/integration tests in [tests/pixel_regression.rs](tests/pixel_regression.rs) covering geometric centroids, `.glb` loading/hierarchy/Draco/sandbox/`inspect-glb`, instanced 6-pass GPU-vs-CPU parity with smooth normals & barycentric `wire`, grounded shadows on custom `ground_y` + procedural grid, single-run 5-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and silent MP4 `ffprobe`/SHA-256 verification).
 - **Project docs:**
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & Pass 1 vs Pass 2 numbers.
   - [docs/PLAN-MVP.md](docs/PLAN-MVP.md) — completed MVP (`v0.1`).

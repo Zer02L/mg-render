@@ -1,7 +1,8 @@
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::Serialize;
 
-use crate::scene::{CameraUniforms, Triangle, group};
+use crate::assets::AssetRegistry;
+use crate::scene::{CameraUniforms, SceneInstance, Triangle, group};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GroupScreenBounds {
@@ -108,6 +109,8 @@ pub fn analyze_frame_framing(
     frame: usize,
     u: &CameraUniforms,
     tris: &[Triangle],
+    instances: &[SceneInstance],
+    registry: &AssetRegistry,
 ) -> ShotFraming {
     let origin = Vec3::new(u.origin[0], u.origin[1], u.origin[2]);
     let forward = Vec3::new(u.forward[0], u.forward[1], u.forward[2]);
@@ -162,6 +165,60 @@ pub fn analyze_frame_framing(
                 group::SECOND => second.record_point(nx, ny),
                 group::PROP => prop.record_point(nx, ny),
                 _ => {}
+            }
+        }
+    }
+
+    if !instances.is_empty() {
+        let reg = registry.read();
+        for inst in instances {
+            let g = inst.data.group;
+            let is_non_bg = g != group::GROUND && g != group::BACKDROP;
+            let has_target = matches!(g, group::LEAD | group::SECOND | group::PROP);
+            match g {
+                group::LEAD => lead.tri_count += inst.tri_count as usize,
+                group::SECOND => second.tri_count += inst.tri_count as usize,
+                group::PROP => prop.tri_count += inst.tri_count as usize,
+                _ => {}
+            }
+            if !has_target && !is_non_bg {
+                continue;
+            }
+            let mesh = &reg.meshes[inst.mesh_id.0 as usize];
+            let model = Mat4::from_cols_array_2d(&inst.data.model);
+
+            if is_non_bg && model.determinant().abs() > 1e-12 {
+                let local_cam = model.inverse().transform_point3(origin);
+                let closest_local = local_cam.clamp(mesh.aabb_min, mesh.aabb_max);
+                let closest_world = model.transform_point3(closest_local);
+                let d = closest_world - origin;
+                if d.dot(forward) >= near {
+                    min_cam_dist = min_cam_dist.min(d.length());
+                }
+            }
+
+            for &lp in &mesh.telemetry_points {
+                let wp = model.transform_point3(lp);
+                let d = wp - origin;
+                let z = d.dot(forward);
+                if z < near {
+                    continue;
+                }
+                if is_non_bg {
+                    min_cam_dist = min_cam_dist.min(d.length());
+                }
+                if !has_target {
+                    continue;
+                }
+                let inv_z = 1.0 / z;
+                let nx = (d.dot(right) * focal_px * inv_z + 0.5 + 0.5 * wf) / wf;
+                let ny = (-d.dot(up) * focal_px * inv_z + 0.5 + 0.5 * hf) / hf;
+                match g {
+                    group::LEAD => lead.record_point(nx, ny),
+                    group::SECOND => second.record_point(nx, ny),
+                    group::PROP => prop.record_point(nx, ny),
+                    _ => {}
+                }
             }
         }
     }
