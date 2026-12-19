@@ -30,7 +30,7 @@ return {
 | `beat.time` | elapsed film seconds |
 | `beat.shot_time` | elapsed shot seconds |
 | `beat.u` | normalized shot progress `0.0..=1.0` |
-| `beat.clean` | `true` during `--pass clean` |
+| `beat.clean` | `true` for standalone `--pass clean`; in multi-pass `--passes ...,clean` Luau runs once (`beat.clean = false`) and groups `2..=10` are hidden on GPU/CPU |
 
 ## Globals
 

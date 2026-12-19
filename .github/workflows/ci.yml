@@ -22,6 +22,8 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install Linux deps (lld, ffmpeg, lavapipe)
         if: runner.os == 'Linux'
         run: |
@@ -32,6 +34,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
 
+      - name: Install Windows deps (ffmpeg)
+        if: runner.os == 'Windows'
+        run: |
+          choco install ffmpeg --no-progress -y
+          ffmpeg -version
+          ffprobe -version
+
       - name: Format check
         if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -41,3 +50,17 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux linker (lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Check MSRV
+        run: cargo check --all-targets

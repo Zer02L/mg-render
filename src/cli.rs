@@ -145,7 +145,7 @@ pub struct RenderArgs {
     #[arg(long)]
     pub cuts: bool,
 
-    /// Overlay composition guides (rule of thirds, 90% safe frame, center crosshair).
+    /// Overlay composition guides (rule of thirds, 90% safe frame, center crosshair) on visual passes (guide, clean, wire).
     #[arg(long)]
     pub guides: bool,
 

@@ -49,6 +49,12 @@ impl RenderPass {
         matches!(self, Self::Clean)
     }
 
+    /// Visual passes that benefit from MSAA and composition `--guides` overlays.
+    /// Control-map passes (`depth`, `matte`, `normal`) stay crisp 1x and uncontaminated.
+    pub const fn is_visual(self) -> bool {
+        matches!(self, Self::Guide | Self::Wire | Self::Clean)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Guide => "guide",
@@ -828,7 +834,8 @@ impl SceneData {
         };
         // Anchor focal length to the long sensor edge so portrait (9:16) keeps realistic FOV.
         let focal_px = self.lens_mm * (width.max(height) as f32) / 36.0;
-        let flags = (if guides { 1 } else { 0 }) | (if pass.is_clean() { 2 } else { 0 });
+        let flags = (if guides && pass.is_visual() { 1 } else { 0 })
+            | (if pass.is_clean() { 2 } else { 0 });
         let (depth_near, depth_far) = depth_range.unwrap_or((0.0, 0.0));
 
         Ok(CameraUniforms {

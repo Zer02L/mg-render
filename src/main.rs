@@ -30,7 +30,9 @@ use crate::lua_rt::{PreparedFrame, SceneRuntime};
 use crate::scene::{CameraUniforms, RenderPass, Triangle};
 use crate::sha256::{sha256_bytes, sha256_file};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
-use crate::video::{FfmpegStatus, VideoProbeMeta, VideoWriter, probe_ffmpeg};
+use crate::video::{
+    FfmpegStatus, VideoProbeMeta, VideoWriter, probe_ffmpeg, resolve_video_encoder,
+};
 
 #[derive(Serialize)]
 struct DoctorReport {
@@ -149,6 +151,7 @@ impl FrameRenderer {
         base_uniforms: &CameraUniforms,
         triangles: &[Triangle],
         passes: &[RenderPass],
+        guides: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let base_shadow = base_uniforms.light[3];
         match self {
@@ -157,7 +160,7 @@ impl FrameRenderer {
                 let mut results: Vec<Option<Vec<u8>>> = vec![None; passes.len()];
                 let cap = triangles_frame_bytes(base_uniforms);
                 for (pass_idx, &pass) in passes.iter().enumerate() {
-                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow);
+                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow, guides);
                     let tag = FrameTag {
                         frame_idx: 0,
                         pass_idx,
@@ -190,7 +193,7 @@ impl FrameRenderer {
             Self::Cpu(cpu) => {
                 let mut out = Vec::with_capacity(passes.len());
                 for &pass in passes {
-                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow);
+                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow, guides);
                     out.push(cpu.render_one(&u, triangles)?);
                 }
                 Ok(out)
@@ -203,11 +206,16 @@ fn triangles_frame_bytes(u: &CameraUniforms) -> usize {
     (u.horizon[3] as usize) * (u.zenith[3] as usize) * 4
 }
 
-fn uniforms_for_pass(base: &CameraUniforms, pass: RenderPass, base_shadow: f32) -> CameraUniforms {
+fn uniforms_for_pass(
+    base: &CameraUniforms,
+    pass: RenderPass,
+    base_shadow: f32,
+    guides: bool,
+) -> CameraUniforms {
     let mut u = *base;
     u.settings[0] = pass.shader_id();
     u.settings[1] = 0;
-    let guides_bit = base.settings[3] & 1;
+    let guides_bit = if guides && pass.is_visual() { 1 } else { 0 };
     let clean_bit = if pass.is_clean() { 2 } else { 0 };
     u.settings[3] = guides_bit | clean_bit;
     u.light[3] = if pass == RenderPass::Guide {
@@ -668,6 +676,16 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     let scene_name = args.scene.display().to_string();
     let scene_source = std::fs::read_to_string(&args.scene)
         .with_context(|| format!("failed to read scene file {scene_name}"))?;
+    if is_multi_pass
+        && passes.contains(&RenderPass::Clean)
+        && (scene_source.contains(".clean")
+            || scene_source.contains("[\"clean\"]")
+            || scene_source.contains("['clean']"))
+    {
+        eprintln!(
+            "warning: --passes ...,clean evaluates Luau once (beat.clean=false) and filters groups 2..=10 on GPU/CPU; use standalone --pass clean if the scene branches on beat.clean"
+        );
+    }
     let scene_sha256 = sha256_bytes(scene_source.as_bytes());
     let mut rt = SceneRuntime::load_source(&scene_name, &scene_source)?;
     let fps = rt.info.fps;
@@ -722,8 +740,12 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 RenderPass::Matte,
                 RenderPass::Wire,
             ];
-            let bufs =
-                renderer.render_passes_one(&base_u, &rt.scene_data().triangles, &quad_passes)?;
+            let bufs = renderer.render_passes_one(
+                &base_u,
+                &rt.scene_data().triangles,
+                &quad_passes,
+                args.guides,
+            )?;
             let guide_label = format!("GUIDE S{:02} F{still_frame:04}", shot_info.shot);
             write_quad_view_png(
                 &out_path,
@@ -816,7 +838,12 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
         let zero_copy = renderer.is_zero_copy_readback();
         let msaa = renderer.msaa_samples();
 
-        let bufs = renderer.render_passes_one(&base_u, &rt.scene_data().triangles, &passes)?;
+        let bufs = renderer.render_passes_one(
+            &base_u,
+            &rt.scene_data().triangles,
+            &passes,
+            args.guides,
+        )?;
         let mut pass_outputs = Vec::with_capacity(passes.len());
         for (i, &p) in passes.iter().enumerate() {
             write_png_rgba(&still_paths[i], width, height, &bufs[i])?;
@@ -983,10 +1010,19 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
     });
 
     let writers: Vec<Option<VideoWriter>> = if want_video {
-        let mut ws = Vec::with_capacity(passes.len());
+        let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+        let concurrent_writers = passes.len();
+        let mut ws = Vec::with_capacity(concurrent_writers);
         for p_path in &pass_video_paths {
             ws.push(Some(VideoWriter::spawn(
-                p_path, width, height, fps, count, args.draft, args.hw,
+                p_path,
+                width,
+                height,
+                fps,
+                count,
+                args.draft,
+                &resolved_enc,
+                concurrent_writers,
             )?));
         }
         ws
@@ -1043,6 +1079,8 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
             let guides = args.guides;
             let passes_ref = &passes;
             let mid_ref = &midpoint_shots;
+            let (rgba_recycle_tx, rgba_recycle_rx) =
+                bounded::<Vec<u8>>(effective_jobs * passes.len() * 2);
 
             let render_res: Result<()> = std::thread::scope(|scope| {
                 let mut rxs = Vec::with_capacity(effective_jobs);
@@ -1052,6 +1090,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     let src = scene_source.as_str();
                     let name = scene_name.as_str();
                     let cancel_ref = &cancel;
+                    let rgba_rx = rgba_recycle_rx.clone();
 
                     scope.spawn(move || {
                         let mut worker_rt = match SceneRuntime::load_source(name, src) {
@@ -1097,8 +1136,11 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                             let base_shadow = pf.uniforms.light[3];
                             let mut pass_buffers = Vec::with_capacity(passes_ref.len());
                             for &p in passes_ref {
-                                let u = uniforms_for_pass(&pf.uniforms, p, base_shadow);
-                                let mut buf = vec![0u8; frame_bytes];
+                                let u = uniforms_for_pass(&pf.uniforms, p, base_shadow, guides);
+                                let mut buf = rgba_rx
+                                    .try_recv()
+                                    .unwrap_or_else(|_| vec![0u8; frame_bytes]);
+                                buf.resize(frame_bytes, 0);
                                 worker_cpu.render_into(&u, &pf.triangles, &mut buf);
                                 pass_buffers.push(buf);
                             }
@@ -1151,6 +1193,17 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                             loop_res = Err(e);
                             break;
                         }
+                        let recycled = {
+                            let ws = writers_cell.borrow();
+                            if let Some(Some(w)) = ws.get(pass_idx) {
+                                w.try_take_buffer()
+                            } else {
+                                local_buf_cell.borrow_mut().take()
+                            }
+                        };
+                        if let Some(buf) = recycled {
+                            let _ = rgba_recycle_tx.try_send(buf);
+                        }
                     }
                     if loop_res.is_err() {
                         break;
@@ -1187,7 +1240,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 }
                 let base_shadow = base_u.light[3];
                 for (pass_idx, &p) in passes.iter().enumerate() {
-                    let u = uniforms_for_pass(&base_u, p, base_shadow);
+                    let u = uniforms_for_pass(&base_u, p, base_shadow, args.guides);
                     let tag = FrameTag {
                         frame_idx,
                         pass_idx,
@@ -1225,7 +1278,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                 let tri_count = gpu.upload_triangles(&sd.triangles);
                 let base_shadow = base_u.light[3];
                 for (pass_idx, &p) in passes.iter().enumerate() {
-                    let u = uniforms_for_pass(&base_u, p, base_shadow);
+                    let u = uniforms_for_pass(&base_u, p, base_shadow, args.guides);
                     let tag = FrameTag {
                         frame_idx,
                         pass_idx,
@@ -1314,7 +1367,7 @@ fn cmd_render(args: RenderArgs) -> Result<()> {
                     let tri_count = gpu.upload_triangles(&prepared.triangles);
                     let base_shadow = prepared.uniforms.light[3];
                     for (pass_idx, &p) in passes.iter().enumerate() {
-                        let u = uniforms_for_pass(&prepared.uniforms, p, base_shadow);
+                        let u = uniforms_for_pass(&prepared.uniforms, p, base_shadow, guides);
                         let tag = FrameTag {
                             frame_idx: prepared.frame_idx,
                             pass_idx,

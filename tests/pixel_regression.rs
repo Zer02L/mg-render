@@ -1298,3 +1298,97 @@ fn parallel_cpu_raster_is_deterministic() {
         "--cpu-raster --jobs 1 and --jobs 4 must be byte-identical"
     );
 }
+
+#[test]
+fn guides_do_not_contaminate_control_passes() {
+    let tmp = TempDir::new("guides_iso");
+    let doc = doctor_json();
+    let mut modes = vec![("cpu", vec!["--cpu-raster"])];
+    if doc["gpu"]["available"].as_bool() == Some(true) {
+        modes.push(("gpu", backend_flags(&doc)));
+    }
+
+    for (label, flags) in modes {
+        let plain_base = tmp.path().join(format!("{label}-plain.png"));
+        let guided_base = tmp.path().join(format!("{label}-guided.png"));
+
+        let mut plain_args = vec![
+            "render",
+            "examples/starter.luau",
+            "--still",
+            "0",
+            "--width",
+            "480",
+            "--height",
+            "270",
+            "--passes",
+            "guide,depth,matte,normal",
+            "--out",
+            plain_base.to_str().unwrap(),
+        ];
+        plain_args.extend_from_slice(&flags);
+        let p_out = run_cli(&plain_args);
+        assert!(
+            p_out.status.success(),
+            "{label} plain multipass failed: {}",
+            String::from_utf8_lossy(&p_out.stderr)
+        );
+
+        let mut guided_args = vec![
+            "render",
+            "examples/starter.luau",
+            "--still",
+            "0",
+            "--width",
+            "480",
+            "--height",
+            "270",
+            "--passes",
+            "guide,depth,matte,normal",
+            "--guides",
+            "--out",
+            guided_base.to_str().unwrap(),
+        ];
+        guided_args.extend_from_slice(&flags);
+        let g_out = run_cli(&guided_args);
+        assert!(
+            g_out.status.success(),
+            "{label} guided multipass failed: {}",
+            String::from_utf8_lossy(&g_out.stderr)
+        );
+
+        let (w, h, plain_guide) = decode_png(&tmp.path().join(format!("{label}-plain-guide.png")));
+        let (_, _, guided_guide) =
+            decode_png(&tmp.path().join(format!("{label}-guided-guide.png")));
+        let cx = (w / 2) as usize;
+        let cy = (h / 2) as usize;
+        let c_idx = (cy * (w as usize) + cx) * 4;
+        let r = guided_guide[c_idx] as i32;
+        let g = guided_guide[c_idx + 1] as i32;
+        let b = guided_guide[c_idx + 2] as i32;
+        assert!(
+            r > 200 && r > g + 60 && r > b + 120,
+            "{label}: expected orange crosshair on guide at ({cx},{cy}), got ({r},{g},{b})"
+        );
+        let diff_count = plain_guide
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(guided_guide.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+            .count();
+        assert!(
+            diff_count >= 1500,
+            "{label}: --guides changed too few guide pixels ({diff_count})"
+        );
+
+        for pass in ["depth", "matte", "normal"] {
+            let (_, _, p_rgba) = decode_png(&tmp.path().join(format!("{label}-plain-{pass}.png")));
+            let (_, _, g_rgba) = decode_png(&tmp.path().join(format!("{label}-guided-{pass}.png")));
+            assert_eq!(
+                p_rgba, g_rgba,
+                "{label}: --guides must not contaminate `{pass}` pass"
+            );
+        }
+    }
+}

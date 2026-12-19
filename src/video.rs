@@ -191,7 +191,44 @@ fn has_encoder_token(encoders_stdout: &str, target: &str) -> bool {
     })
 }
 
-fn configure_encoder_args(cmd: &mut Command, enc: SelectedEncoder, draft: bool) {
+#[derive(Clone, Debug)]
+pub struct ResolvedEncoder {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    selected: SelectedEncoder,
+}
+
+pub fn resolve_video_encoder(hw: HwAccel, draft: bool) -> Result<ResolvedEncoder> {
+    let ffmpeg = find_exe("ffmpeg", "MG_RENDER_FFMPEG").ok_or_else(|| {
+        anyhow!("ffmpeg not found (set MG_RENDER_FFMPEG or use --no-video / --still)")
+    })?;
+    let ffprobe = find_exe("ffprobe", "MG_RENDER_FFPROBE").ok_or_else(|| {
+        anyhow!("ffprobe not found (set MG_RENDER_FFPROBE or use --no-video / --still)")
+    })?;
+    let selected = resolve_encoder(&ffmpeg, hw, draft);
+    Ok(ResolvedEncoder {
+        ffmpeg,
+        ffprobe,
+        selected,
+    })
+}
+
+fn libx264_threads_for_concurrent(concurrent_writers: usize) -> Option<usize> {
+    if concurrent_writers <= 1 {
+        return None;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    Some((cores / concurrent_writers).clamp(2, 4))
+}
+
+fn configure_encoder_args(
+    cmd: &mut Command,
+    enc: SelectedEncoder,
+    draft: bool,
+    libx264_threads: Option<usize>,
+) {
     match enc {
         SelectedEncoder::Libx264 => {
             cmd.args([
@@ -205,6 +242,9 @@ fn configure_encoder_args(cmd: &mut Command, enc: SelectedEncoder, draft: bool) 
                 "-crf",
                 if draft { "22" } else { "14" },
             ]);
+            if let Some(t) = libx264_threads {
+                cmd.args(["-threads", &t.to_string()]);
+            }
         }
         SelectedEncoder::Nvenc => {
             cmd.args([
@@ -320,7 +360,7 @@ fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<
         "-frames:v",
         "1",
     ]);
-    configure_encoder_args(&mut cmd, enc, draft);
+    configure_encoder_args(&mut cmd, enc, draft, None);
     cmd.args(["-f", "null", "-"]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -530,16 +570,12 @@ impl VideoWriter {
         fps: u32,
         frame_count: usize,
         draft: bool,
-        hw: HwAccel,
+        resolved: &ResolvedEncoder,
+        concurrent_writers: usize,
     ) -> Result<Self> {
-        let ffmpeg = find_exe("ffmpeg", "MG_RENDER_FFMPEG").ok_or_else(|| {
-            anyhow!("ffmpeg not found (set MG_RENDER_FFMPEG or use --no-video / --still)")
-        })?;
-        let ffprobe = find_exe("ffprobe", "MG_RENDER_FFPROBE").ok_or_else(|| {
-            anyhow!("ffprobe not found (set MG_RENDER_FFPROBE or use --no-video / --still)")
-        })?;
-
-        let selected = resolve_encoder(&ffmpeg, hw, draft);
+        let ffmpeg = &resolved.ffmpeg;
+        let ffprobe = resolved.ffprobe.clone();
+        let selected = resolved.selected;
 
         if let Some(parent) = final_path.parent()
             && !parent.as_os_str().is_empty()
@@ -559,7 +595,7 @@ impl VideoWriter {
         );
         let tmp_path = final_path.with_file_name(tmp_name);
 
-        let mut cmd = Command::new(&ffmpeg);
+        let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y"]);
         configure_hw_device_args(&mut cmd, selected);
         cmd.args([
@@ -574,7 +610,12 @@ impl VideoWriter {
             "-i",
             "pipe:0",
         ]);
-        configure_encoder_args(&mut cmd, selected, draft);
+        configure_encoder_args(
+            &mut cmd,
+            selected,
+            draft,
+            libx264_threads_for_concurrent(concurrent_writers),
+        );
         cmd.args([
             "-color_primaries",
             "bt709",
@@ -645,6 +686,10 @@ impl VideoWriter {
         self.recycle_rx
             .try_recv()
             .unwrap_or_else(|_| Vec::with_capacity(self.frame_bytes))
+    }
+
+    pub fn try_take_buffer(&self) -> Option<Vec<u8>> {
+        self.recycle_rx.try_recv().ok()
     }
 
     pub fn send_frame(&mut self, buf: Vec<u8>) -> Result<()> {
@@ -889,5 +934,13 @@ Encoders:
         assert_eq!(hw, vec!["h264_nvenc", "h264_vaapi", "h264_videotoolbox"]);
         assert!(has_encoder_token(sample, "libx264"));
         assert!(!has_encoder_token(sample, "h264_qsv"));
+    }
+
+    #[test]
+    fn libx264_threads_capped_for_concurrent_writers() {
+        assert_eq!(libx264_threads_for_concurrent(0), None);
+        assert_eq!(libx264_threads_for_concurrent(1), None);
+        let t = libx264_threads_for_concurrent(5).expect("expected thread cap");
+        assert!((2..=4).contains(&t), "unexpected cap: {t}");
     }
 }

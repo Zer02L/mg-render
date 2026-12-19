@@ -4,8 +4,8 @@ use glam::Vec3;
 use crate::gpu::AdapterReport;
 use crate::scene::{CameraUniforms, Triangle};
 
-/// Pure-Rust software rasterizer matching `src/shader/preview.wgsl` across all 5 passes
-/// (`guide`, `wire`, `depth`, `matte`, `clean`) plus optional composition `--guides`.
+/// Pure-Rust software rasterizer matching `src/shader/preview.wgsl` across all 6 passes
+/// (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) plus optional composition `--guides`.
 /// Used on GPU-less hosts or when `--cpu-raster` is requested.
 pub struct CpuRasterizer {
     width: u32,

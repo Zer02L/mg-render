@@ -18,9 +18,9 @@ Headless, cross-platform 3D motion-guide renderer for AI agents — built with *
 - **Parallel Luau VM & CPU raster pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs (and parallel `CpuRasterizer` workers under `--cpu-raster`) with bounded backpressure and buffer recycling.
 - **Zero-config NixOS/Linux UX:** Automatically sets `DISABLE_MANGOHUD=1` at startup on Linux, discovers `ffmpeg`/`ffprobe` in standard system and `/nix/store` paths, and ships [flake.nix](flake.nix) and [scripts/mg-render.sh](scripts/mg-render.sh).
 
-### Measured Performance (`v0.1.3`)
+### Measured Performance (`v0.1.3` baseline)
 
-Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.2 — full breakdown in [docs/BENCHMARK.md](docs/BENCHMARK.md):
+Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.2 — full breakdown in [docs/BENCHMARK.md](docs/BENCHMARK.md) (`v0.2.0` timings are recorded in [docs/PLAN-V02.md](docs/PLAN-V02.md)):
 
 | Workload | Result |
 | --- | --- |
@@ -38,16 +38,16 @@ Measured on NixOS (Linux 7.3.8, x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpe
 
 | Dimension | `mg-render` (this repo) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
 | --- | --- | --- | --- | --- |
-| **Runtime & install footprint** | Single **`7.6 MB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
+| **Runtime & install footprint** | Single **`7.8 MB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
 | **Platform / GPU backends** | Single `wgpu` backend (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Separate native Metal (macOS) & D3D11 (Windows) backends; Linux secondary | WebGL/WebGPU inside Chromium (SwiftShader software fallback can be fragile headless) | OpenGL/Vulkan (`EEVEE`) and `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
 | **Scene authoring language** | Sandboxed **Luau** (`{ fps, shots }` + procedural functions) | **C++17** compiled per scene | **JS / TypeScript** (best-known syntax for LLMs, rich ecosystem) | **Python (`bpy`)** (steep API churn across versions, stateful scene graph) |
 | **LLM authoring friction** | Low–medium (`~=` vs `!=`, 1-based arrays, `local`; mitigated by hints & docs) | Low–medium (C++ syntax familiar, but boilerplate/headers/compiler errors add churn) | Very low (native JS/TS, huge training corpus) | Medium–high (`bpy` ops/context errors, version-specific API differences) |
 | **Edit → inspect cycle** | **`~4 ms` validate**, **`~25 ms`–`0.4 s` still**, **`1.3 s`** 528f draft (no compile step) | Requires C++ recompile + link on every scene change | Fast reload, but Chromium startup + frame capture/IPC add latency | Slow process startup (`~1–5 s+`), `EEVEE`/`Cycles` shader compile overhead |
 | **Sandboxing for LLM code** | **Strict built-in:** `sandbox(true)`, `64 MiB` RAM, `500 ms` / `500k`-step interrupt, no I/O | **None:** arbitrary native C++ with full OS/FS/memory access (UB/segfaults/hangs) | Browser sandbox helps, though headless flags and Node glue still need care | **None:** arbitrary Python (`bpy`) with full OS/FS/network access |
-| **Built-in AI inspection & reproducibility** | Native `--still`, 3×3 `--contact-sheet`, `--cuts`, `--guides`, JSON + `scene_sha256`/`video_sha256`, `--force` guard | Scripted via Python wrapper (`guide.py`) + pixel tests | Must be built/wired yourself (Puppeteer screenshots, `ffmpeg` piping, contact sheets) | Must be built/wired yourself (Python compositor, `ffmpeg`, contact sheets, hashing) |
-| **Control passes** | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | Manual setup (custom materials, `EffectComposer`, render targets) | Industry-leading AOVs, Cryptomatte, Z/Mist, Normal, Clay, Freestyle |
-| **Video encoding** | Built-in pipe: `libx264` + `--hw auto\|nvenc\|vaapi\|videotoolbox`, `bt709`, `ffprobe`-checked | Via `ffmpeg` pipeline | Separate `ffmpeg` step or slow MediaRecorder/frame-dump glue | Built-in FFmpeg output (plus external pipelines) |
-| **3D assets, PBR, rigging & sims** | Greybox primitives & procedural geometry today (`.glb` planned in `v0.2`) | Procedural C++ geometry & lightweight meshes | Strong `.glb`/`.gltf`, PBR, shaders, huge ecosystem of loaders & controls | Full DCC suite: sculpting, rigging, IK, cloth/fluid/smoke sims, Cycles photorealism |
+| **Built-in AI inspection & reproducibility** | Native `--still`, `--quad-view`, shot-aware `--contact-sheet`, `--cuts`, `--guides`, `diff`, JSON + `scene_sha256`/`video_sha256`, `--force` guard | Scripted via Python wrapper (`guide.py`) + pixel tests | Must be built/wired yourself (Puppeteer screenshots, `ffmpeg` piping, contact sheets) | Must be built/wired yourself (Python compositor, `ffmpeg`, contact sheets, hashing) |
+| **Control passes** | 6 built-in: `guide`, `wire`, `depth`, `matte`, `clean`, `normal` | 5 built-in: `guide`, `wire`, `depth`, `matte`, `clean` | Manual setup (custom materials, `EffectComposer`, render targets) | Industry-leading AOVs, Cryptomatte, Z/Mist, Normal, Clay, Freestyle |
+| **Video encoding** | Built-in pipe: `libx264` + `--hw auto\|nvenc\|vaapi\|videotoolbox\|qsv\|amf`, `bt709`, `ffprobe`-checked | Via `ffmpeg` pipeline | Separate `ffmpeg` step or slow MediaRecorder/frame-dump glue | Built-in FFmpeg output (plus external pipelines) |
+| **3D assets, PBR, rigging & sims** | Greybox primitives & procedural geometry today (`.glb` planned in `v0.3`) | Procedural C++ geometry & lightweight meshes | Strong `.glb`/`.gltf`, PBR, shaders, huge ecosystem of loaders & controls | Full DCC suite: sculpting, rigging, IK, cloth/fluid/smoke sims, Cycles photorealism |
 | **Headless Linux / Docker / VPS** | Excellent (native Vulkan, `lavapipe`, or zero-dep `--cpu-raster`) | Weakest on Linux/Docker (built primarily around macOS/Windows native toolchains) | Works, but Chromium flags + shared memory + GPU passthrough are finicky | Works via `xvfb`/`egl`, heavy container image and slower cold starts |
 
 ### When to Choose Each Tool
@@ -104,11 +104,11 @@ mg-render validate films/chase.luau --json
 mg-render render films/chase.luau --draft --contact-sheet --cuts --guides \
   --out renders/chase-draft.mp4 --json
 
-# 5. Export final 1080p MP4 (+ control passes as needed)
-mg-render render films/chase.luau --hw auto --out renders/chase-guide.mp4 --json
-mg-render render films/chase.luau --hw auto --pass depth --out renders/chase-depth.mp4 --json
-mg-render render films/chase.luau --hw auto --pass matte --out renders/chase-matte.mp4 --json
-mg-render render films/chase.luau --hw auto --pass wire  --out renders/chase-wire.mp4  --json
+# 5. Export final 1080p MP4 (+ control passes in a single upload via --passes)
+mg-render render films/chase.luau --hw auto \
+  --passes guide,depth,matte,wire,normal \
+  --depth-range 1,40 \
+  --out renders/chase.mp4 --json
 ```
 
 Existing `.mp4`, `.json`, and `.png` outputs are protected from accidental overwrite — pass **`--force`** when intentionally replacing a take. On hosts without Vulkan/ICDs, `--cpu-raster` works explicitly (and triggers automatically if no Vulkan adapter is found).
