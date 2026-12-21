@@ -1,10 +1,14 @@
 [package]
 name = "mg-render"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Headless cross-platform 3D motion-guide renderer for AI agents (wgpu + Luau)"
 license = "MIT"
+repository = "https://github.com/Zer02L/mg-render"
+readme = "README.md"
+keywords = ["3d", "renderer", "wgpu", "luau", "video"]
+categories = ["command-line-utilities", "rendering", "multimedia::video"]
 
 [dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
@@ -49,4 +53,10 @@ incremental = true
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# Keep default `panic = "unwind"`: vendored C++ Luau (`mlua`) propagates Lua errors via
+# C++ `lua_exception` across `extern "C-unwind"`, which triggers `std::terminate()` (SIGABRT)
+# if Rust frames are compiled with `panic = "abort"`.
+
+[profile.dist]
+inherits = "release"
+lto = "thin"

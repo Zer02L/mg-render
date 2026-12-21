@@ -356,7 +356,11 @@ fn glb_sandbox_blocks_traversal_and_allows_assets_dir() {
         let s_sym = make_scene("sym.luau", "escape.glb");
         let out = run_cli(&["validate", s_sym.to_str().unwrap()]);
         assert!(!out.status.success(), "expected symlink escape blocked");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("traversal"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("traversal"),
+            "expected traversal error, got: {stderr}"
+        );
     }
 
     let s_shared = make_scene("shared.luau", "shared.glb");

@@ -1,6 +1,6 @@
 # План развития `mg-render` (`v0.2` → `v1.0`)
 
-> **Статус:** `v0.4.0` выпущена — закрыты [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md), этап `v0.3` (`.glb` + GPU-инстансинг), [PLAN-V031.md](PLAN-V031.md) (безопасность, Phong, `edge`, `OcclusionProbe`, `include()`, `GpuContext`, `validate --shader`, `schema_version: 1`, `flake.lock`) и этап `v0.4` (`postprod`, граф WGSL-шейдеров с ping-pong, двусторонний FFmpeg-пайп с копированием аудио, keyframed `--params`). Следующий этап — [PLAN-V032.md](PLAN-V032.md) (`v0.3.2`, важный опциональный — Shadow Map) / `v1.0` (`cargo-dist` и `nix flake check` в CI).
+> **Статус:** `v1.0.0` выпущена — закрыты все основные этапы дорожной карты (`v0.1`–`v1.0`): [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md), `v0.3` (`.glb` + GPU-инстансинг), [PLAN-V031.md](PLAN-V031.md) (безопасность, Phong, `edge`, `OcclusionProbe`, `include()`, `GpuContext`, `validate --shader`, `schema_version: 1`, `flake.lock`), `v0.4` (`postprod`, граф WGSL-шейдеров с ping-pong, двусторонний FFmpeg-пайп с копированием аудио, keyframed `--params`) и `v1.0` (`cargo-dist 0.34.0`, GitHub Releases + установщики/апдейтер, `flake.nix` `checks`/`apps` и CI `nix flake check`). Важный опциональный бэклог — [PLAN-V032.md](PLAN-V032.md) (`v0.3.2`, Shadow Map); `v0.5` остаётся опциональным.
 
 Развитие строится поверх тонкого и предсказуемого MVP (`v0.1`), описанного в [PLAN-MVP.md](PLAN-MVP.md).
 
@@ -50,8 +50,8 @@
 
 ### `v1.0` — Стабилизация API, воспроизводимость и дистрибуция
 - [x] **Версионированный JSON-контракт:** поле `schema_version` (`1`) в `--json` выводе (`doctor`, `validate`, `render`, `postprod`, `diff`, `info`, `list`, `inspect-glb` и JSON-ошибках).
-- [x] **Воспроизводимая Nix-сборка:** зафиксирован `flake.lock` (осталось добавить `nix flake check` / `nix build` в CI).
-- [ ] **Дистрибуция релизов:** `cargo-dist` в GitHub Releases, однострочный установщик/апдейтер.
+- [x] **Воспроизводимая Nix-сборка:** зафиксирован `flake.lock`, добавлены `apps.default`, `checks.{package,smoke}` (с `cargo test` под `ffmpeg-full` и проверкой обёрнутого бинаря) и job `nix-flake-check` в [ci.yml](../.github/workflows/ci.yml).
+- [x] **Дистрибуция релизов:** `cargo-dist` (`0.34.0`) в [dist-workspace.toml](../dist-workspace.toml), [release.yml](../.github/workflows/release.yml) и [.github/build-setup.yml](../.github/build-setup.yml) (5 таргетов, `shell` и `powershell` установщики + апдейтер, `CHANGELOG.md`, `LICENSE`).
 
 ---
 
@@ -89,5 +89,5 @@
 ### Инструменты разработки и экономичной сборки
 - **Компилятор:** Rust Edition `2024`, `rust-version = "1.88"` (проверяется в CI; под `mlua 0.12.3`), локально `rustc 1.100.1`.
 - **Линкер и параллелизм:** `lld` (`-fuse-ld=lld`) + `jobs = 4` в [config.toml](../.cargo/config.toml) — быстрая линковка и низкая нагрузка на CPU.
-- **Профили ([Cargo.toml](../Cargo.toml)):** `dev`: `debug = "line-tables-only"` (свой код), `debug = 0` и `opt-level = 2` (зависимости); `fast-release`: `inherits = "release"`, `lto = false`, `codegen-units = 16`, `incremental = true`; `release`: `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.
-- **Nix и CI:** [flake.nix](../flake.nix) (`ffmpeg-full`, `vulkan-loader`, `mesa`, `lld`); [ci.yml](../.github/workflows/ci.yml) (`Swatinem/rust-cache@v2`, `ffmpeg` на всех 3 ОС, проверка MSRV `1.88`). Опционально на будущее: `flake.lock`, `cargo-nextest`, `cargo-dist`.
+- **Профили ([Cargo.toml](../Cargo.toml)):** `dev`: `debug = "line-tables-only"` (свой код), `debug = 0` и `opt-level = 2` (зависимости); `fast-release`: `inherits = "release"`, `lto = false`, `codegen-units = 16`, `incremental = true`; `release`: `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` (без `panic = "abort"`, чтобы C++ `lua_exception` из `mlua`/Luau не вызывал `std::terminate()`).
+- **Nix и CI:** [flake.nix](../flake.nix) (`ffmpeg-full`, `vulkan-loader`, `mesa`, `lld`, `apps`, `checks`); [ci.yml](../.github/workflows/ci.yml) (`Swatinem/rust-cache@v2`, `ffmpeg` на всех 3 ОС, проверка MSRV `1.88`, `nix flake check`); релизы — `cargo-dist 0.34.0` ([dist-workspace.toml](../dist-workspace.toml), [release.yml](../.github/workflows/release.yml)). Опционально на будущее: `cargo-nextest`.

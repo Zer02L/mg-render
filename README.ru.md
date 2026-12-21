@@ -2,7 +2,7 @@
 
 [English](README.md) | **Русский**
 
-Headless, кроссплатформенный 3D motion-guide и WGSL post-production рендерер для ИИ-агентов — написан на **Rust**, **`wgpu`** и **Luau** (`v0.4.0`).
+Headless, кроссплатформенный 3D motion-guide и WGSL post-production рендерер для ИИ-агентов — написан на **Rust**, **`wgpu`** и **Luau** (`v1.0.0`).
 
 `mg-render` позволяет ИИ-агенту локально заблокировать сцену, зафиксировать траектории камеры, фокусные расстояния, точные целочисленные длительности планов, жёсткие склейки, 7 управляющих пассов (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`) и многопассовый граф WGSL-шейдеров (`postprod`) в одном бинаре размером **`8.7 MiB`** — без Python, компилятора C++ и браузера — до траты кредитов на платные модели генерации видео.
 
@@ -65,6 +65,25 @@ Headless, кроссплатформенный 3D motion-guide и WGSL post-prod
 ---
 
 ## Быстрый старт
+
+### Готовые бинарники (GitHub Releases)
+
+Установка последнего готового бинарника (с апдейтером) через `cargo-dist`:
+
+```sh
+# macOS / Linux (shell)
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Zer02L/mg-render/releases/latest/download/mg-render-installer.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/Zer02L/mg-render/releases/latest/download/mg-render-installer.ps1 | iex"
+```
+
+```bash
+# Или запуск напрямую через Nix flakes
+nix run github:Zer02L/mg-render -- doctor --json
+```
 
 ### Сборка из исходников
 
@@ -203,7 +222,9 @@ return {
   - [docs/PLAN-IMPROVEMENTS.md](docs/PLAN-IMPROVEMENTS.md) — завершённые Волны 1–3 (`v0.1.1`–`v0.1.3`).
   - [docs/PLAN-V02.md](docs/PLAN-V02.md) — завершённые улучшения `v0.2.0` (багфиксы, мультипасс, MSAA, `normal`, телеметрия, CI).
   - [docs/PLAN-V031.md](docs/PLAN-V031.md) — завершённые Волны 1–5 (`v0.3.1`: безопасность, Phong, `edge`, окклюзии, `include()`, triple-buffered SSBO, подготовка к `v0.4`).
-  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — дальнейшая дорожная карта (WGSL `postprod`, опциональный shadow map, `cargo-dist`).
+  - [docs/PLAN-V032.md](docs/PLAN-V032.md) — важный опциональный план `v0.3.2` Shadow Map (`--shadows planar|map|off`).
+  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — закрытая дорожная карта `v0.1`–`v1.0` и опциональный бэклог.
+  - [CHANGELOG.md](CHANGELOG.md) — история релизов (`v0.1.0`–`v1.0.0`).
 
 ---
 

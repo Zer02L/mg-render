@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-Headless, cross-platform 3D motion-guide & WGSL post-production renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.4.0`).
+Headless, cross-platform 3D motion-guide & WGSL post-production renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v1.0.0`).
 
 `mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, 7 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`), and custom multi-pass WGSL `postprod` shader graphs locally in a single **`8.7 MiB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
 
@@ -65,6 +65,25 @@ In short, `mg-render` occupies the **previs / motion-guide sweet spot**: far lig
 ---
 
 ## Quick Start
+
+### Prebuilt Binaries (GitHub Releases)
+
+Install the latest prebuilt binary (with updater) via `cargo-dist`:
+
+```sh
+# macOS / Linux (shell)
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Zer02L/mg-render/releases/latest/download/mg-render-installer.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/Zer02L/mg-render/releases/latest/download/mg-render-installer.ps1 | iex"
+```
+
+```bash
+# Or run directly via Nix flakes
+nix run github:Zer02L/mg-render -- doctor --json
+```
 
 ### Build from Source
 
@@ -203,7 +222,9 @@ Key `render` flags:
   - [docs/PLAN-IMPROVEMENTS.md](docs/PLAN-IMPROVEMENTS.md) — completed Waves 1–3 (`v0.1.1`–`v0.1.3`).
   - [docs/PLAN-V02.md](docs/PLAN-V02.md) — completed `v0.2.0` bugfixes, multi-pass, MSAA, `normal`, telemetry, and CI.
   - [docs/PLAN-V031.md](docs/PLAN-V031.md) — completed `v0.3.1` hardening, shading, `edge`, occlusion probe, `include()`, triple-buffered SSBO, and `v0.4` prep.
-  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — upcoming roadmap (WGSL `postprod`, optional shadow map, `cargo-dist`).
+  - [docs/PLAN-V032.md](docs/PLAN-V032.md) — important optional `v0.3.2` Shadow Map (`--shadows planar|map|off`) plan.
+  - [docs/PLAN-ROADMAP.md](docs/PLAN-ROADMAP.md) — completed `v0.1`–`v1.0` roadmap and optional backlog.
+  - [CHANGELOG.md](CHANGELOG.md) — release history (`v0.1.0`–`v1.0.0`).
 
 ---
 

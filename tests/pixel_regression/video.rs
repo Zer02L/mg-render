@@ -110,6 +110,10 @@ fn hw_nvenc_and_fallback() {
     let has_nvenc = doc["ffmpeg"]["hw_encoders"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("h264_nvenc")));
+    let has_nvidia_gpu = doc["gpu"]["selected"]["is_fallback"].as_bool() != Some(true)
+        && doc["gpu"]["selected"]["name"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("nvidia"));
 
     if has_nvenc {
         let nv_out = tmp.path().join("nvenc-1080.mp4");
@@ -118,16 +122,17 @@ fn hw_nvenc_and_fallback() {
             "examples/starter.luau",
             "--frames",
             "24",
-            "--width",
-            "1920",
-            "--height",
-            "1080",
             "--hw",
             "nvenc",
             "--out",
             nv_out.to_str().unwrap(),
             "--json",
         ];
+        if has_nvidia_gpu {
+            args.extend_from_slice(&["--width", "1920", "--height", "1080"]);
+        } else {
+            args.push("--draft");
+        }
         args.extend_from_slice(&flags);
         let out = run_cli(&args);
         assert!(
@@ -136,7 +141,17 @@ fn hw_nvenc_and_fallback() {
             String::from_utf8_lossy(&out.stderr)
         );
         let rep: Value = serde_json::from_slice(&out.stdout).expect("parse nvenc json");
-        assert_eq!(rep["encoder"].as_str(), Some("h264_nvenc"));
+        if has_nvidia_gpu {
+            assert_eq!(rep["encoder"].as_str(), Some("h264_nvenc"));
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let enc = rep["encoder"].as_str();
+            assert!(
+                enc == Some("h264_nvenc")
+                    || (enc == Some("libx264") && stderr.contains("falling back to libx264")),
+                "expected h264_nvenc or warned libx264 fallback without NVIDIA GPU, got enc={enc:?}, stderr={stderr}"
+            );
+        }
         assert_eq!(rep["video"]["codec_name"].as_str(), Some("h264"));
         assert_eq!(rep["video"]["color_space"].as_str(), Some("bt709"));
         assert_eq!(rep["video"]["nb_read_frames"].as_u64(), Some(24));

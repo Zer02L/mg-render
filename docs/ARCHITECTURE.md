@@ -27,7 +27,7 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Startup (`DISABLE_MANGOHUD=1` on Linux), module declarations, `commands::run()`, crate-level ABI/WGSL/example sanity tests. |
-| `src/cli.rs` | `clap` CLI definition for all 8 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`). |
+| `src/cli.rs` | `clap` CLI definition for all 9 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `postprod`). |
 | `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
 | `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
 | `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) with per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |
@@ -78,7 +78,9 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/commands/render/backend.rs` | `FrameRenderer` (`Gpu` or `Cpu` fallback), `uniforms_for_pass`, single-frame multi-pass helper. |
 | `src/commands/render/sink.rs` | `FrameSink` (implements `FrameConsumer` without `RefCell`), contact sheet/cut strip capture, and writer teardown. |
 | `src/commands/render/pipeline.rs` | `SequenceConfig`, single/parallel CPU and GPU render loops with extracted worker loops. |
-| `tests/pixel_regression/` | Single integration test target split into `main.rs`, `common.rs`, `cli.rs`, `passes.rs`, `parity.rs`, `guides.rs`, `shadows.rs`, `video.rs`, `glb.rs`. |
+| `tests/pixel_regression/` | Single integration test target split into `main.rs`, `common.rs`, `cli.rs`, `passes.rs`, `parity.rs`, `guides.rs`, `shadows.rs`, `video.rs`, `glb.rs`, `postprod.rs`. |
+| `dist-workspace.toml`, `.github/build-setup.yml`, `.github/workflows/release.yml` | `cargo-dist 0.34.0` release config, `x86_64` Linux `lld` setup, GitHub Releases workflow (5 targets, shell/PowerShell installers + updater). |
+| `flake.nix`, `flake.lock`, `.github/workflows/ci.yml`, `CHANGELOG.md`, `LICENSE` | Reproducible Nix packaging (`apps.default`, `checks.{package,smoke}` with `ffmpeg-full`), cross-OS + MSRV + `nix-flake-check` CI, release notes, and MIT license. |
 
 ## Critical Invariants
 
