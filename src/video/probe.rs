@@ -14,26 +14,70 @@ pub struct VideoProbeMeta {
     pub color_space: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct InputVideoMeta {
+    pub codec_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub r_frame_rate: String,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub fps: f64,
+    pub nb_frames: Option<u64>,
+    pub duration: f64,
+    pub has_audio: bool,
+}
+
 #[derive(Deserialize)]
 struct FfprobeOut {
+    #[serde(default)]
     streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    #[serde(default)]
+    duration: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct FfprobeStream {
     #[serde(default)]
     codec_type: String,
+    #[serde(default)]
     codec_name: String,
+    #[serde(default)]
     width: u32,
+    #[serde(default)]
     height: u32,
+    #[serde(default)]
     r_frame_rate: String,
     #[serde(default)]
     nb_frames: Option<String>,
     #[serde(default)]
     nb_read_frames: Option<String>,
-    duration: String,
+    #[serde(default)]
+    duration: Option<String>,
     #[serde(default)]
     color_space: String,
+}
+
+fn parse_rate(rate: &str) -> Result<(u32, u32)> {
+    let (num_s, den_s) = rate
+        .split_once('/')
+        .ok_or_else(|| anyhow!("invalid r_frame_rate {rate:?} from ffprobe"))?;
+    let num: u32 = num_s
+        .parse()
+        .with_context(|| format!("invalid frame rate numerator in {rate:?}"))?;
+    let den: u32 = den_s
+        .parse()
+        .with_context(|| format!("invalid frame rate denominator in {rate:?}"))?;
+    if num == 0 || den == 0 {
+        bail!("invalid zero frame rate {rate:?} from ffprobe");
+    }
+    Ok((num, den))
 }
 
 fn run_ffprobe_streams(ffprobe: &Path, path: &Path, count_frames: bool) -> Result<FfprobeOut> {
@@ -47,8 +91,11 @@ fn run_ffprobe_streams(ffprobe: &Path, path: &Path, count_frames: bool) -> Resul
     } else {
         "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration,color_space"
     };
-    cmd.args(["-of", "json", "-show_entries", entries])
-        .arg(path);
+    cmd.args(["-of", "json", "-show_entries", entries]);
+    if !count_frames {
+        cmd.args(["-show_entries", "format=duration"]);
+    }
+    cmd.arg(path);
     let out = cmd
         .output()
         .with_context(|| format!("failed to run ffprobe on {}", path.display()))?;
@@ -59,23 +106,93 @@ fn run_ffprobe_streams(ffprobe: &Path, path: &Path, count_frames: bool) -> Resul
     serde_json::from_slice(&out.stdout).context("failed to parse ffprobe JSON output")
 }
 
-pub(crate) fn verify_mp4(
+pub fn probe_input_video(ffprobe: &Path, path: &Path) -> Result<InputVideoMeta> {
+    if !path.is_file() {
+        bail!("input video not found: {}", path.display());
+    }
+    let parsed = run_ffprobe_streams(ffprobe, path, false)?;
+    let has_audio = parsed.streams.iter().any(|s| s.codec_type == "audio");
+    let v = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type == "video")
+        .ok_or_else(|| anyhow!("no video stream found in {}", path.display()))?;
+    if v.width == 0 || v.height == 0 {
+        bail!(
+            "invalid video dimensions {}x{} in {}",
+            v.width,
+            v.height,
+            path.display()
+        );
+    }
+    let (fps_num, fps_den) = parse_rate(&v.r_frame_rate)?;
+    let fps = fps_num as f64 / fps_den as f64;
+    let nb_frames = v.nb_frames.as_deref().and_then(|s| s.parse::<u64>().ok());
+    let stream_dur = v.duration.as_deref().and_then(|s| s.parse::<f64>().ok());
+    let fmt_dur = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok());
+    let duration = stream_dur
+        .or(fmt_dur)
+        .or_else(|| nb_frames.map(|n| n as f64 / fps))
+        .unwrap_or(0.0);
+
+    Ok(InputVideoMeta {
+        codec_name: v.codec_name.clone(),
+        width: v.width,
+        height: v.height,
+        r_frame_rate: v.r_frame_rate.clone(),
+        fps_num,
+        fps_den,
+        fps,
+        nb_frames,
+        duration,
+        has_audio,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_mp4_ext(
     ffprobe: &Path,
     path: &Path,
     width: u32,
     height: u32,
-    fps: u32,
+    expected_rate: &str,
+    fps_f64: f64,
     frame_count: usize,
+    allow_audio: bool,
 ) -> Result<VideoProbeMeta> {
     // Fast header-based verification first; fall back to full `-count_frames` only if `nb_frames` is absent.
     let mut parsed = run_ffprobe_streams(ffprobe, path, false)?;
-    if parsed.streams.len() != 1 || parsed.streams[0].codec_type != "video" {
-        bail!(
-            "expected exactly 1 silent video stream (0 audio) in MP4, found {} stream(s)",
-            parsed.streams.len()
-        );
-    }
-    let header_frames = parsed.streams[0]
+    let check_stream_counts = |streams: &[FfprobeStream]| -> Result<usize> {
+        let video_count = streams.iter().filter(|s| s.codec_type == "video").count();
+        let audio_count = streams.iter().filter(|s| s.codec_type == "audio").count();
+        let other_count = streams
+            .iter()
+            .filter(|s| s.codec_type != "video" && s.codec_type != "audio")
+            .count();
+        if allow_audio {
+            if video_count != 1 || audio_count > 1 || other_count > 0 {
+                bail!(
+                    "expected 1 video stream and 0..=1 audio stream in MP4, found video={video_count} audio={audio_count} other={other_count}"
+                );
+            }
+        } else if streams.len() != 1 || video_count != 1 {
+            bail!(
+                "expected exactly 1 silent video stream (0 audio) in MP4, found {} stream(s)",
+                streams.len()
+            );
+        }
+        streams
+            .iter()
+            .position(|s| s.codec_type == "video")
+            .ok_or_else(|| anyhow!("missing video stream in MP4"))
+    };
+
+    let mut v_idx = check_stream_counts(&parsed.streams)?;
+    let header_frames = parsed.streams[v_idx]
         .nb_frames
         .as_deref()
         .and_then(|v| v.parse::<u64>().ok());
@@ -83,13 +200,8 @@ pub(crate) fn verify_mp4(
         Some(n) => n,
         None => {
             parsed = run_ffprobe_streams(ffprobe, path, true)?;
-            if parsed.streams.len() != 1 || parsed.streams[0].codec_type != "video" {
-                bail!(
-                    "expected exactly 1 silent video stream (0 audio) in MP4, found {} stream(s)",
-                    parsed.streams.len()
-                );
-            }
-            parsed.streams[0]
+            v_idx = check_stream_counts(&parsed.streams)?;
+            parsed.streams[v_idx]
                 .nb_read_frames
                 .as_deref()
                 .ok_or_else(|| anyhow!("missing nb_read_frames from ffprobe"))?
@@ -97,13 +209,15 @@ pub(crate) fn verify_mp4(
                 .context("invalid nb_read_frames from ffprobe")?
         }
     };
-    let s = &parsed.streams[0];
+    let s = &parsed.streams[v_idx];
     let duration: f64 = s
         .duration
+        .as_deref()
+        .ok_or_else(|| anyhow!("missing video duration from ffprobe"))?
         .parse()
         .context("invalid duration from ffprobe")?;
-    let expected_rate = format!("{fps}/1");
-    let expected_dur = frame_count as f64 / fps as f64;
+    let expected_dur = frame_count as f64 / fps_f64.max(1e-6);
+    let dur_tol = if allow_audio { 0.05 } else { 0.002 };
 
     if s.codec_name != "h264"
         || s.width != width
@@ -111,7 +225,7 @@ pub(crate) fn verify_mp4(
         || s.r_frame_rate != expected_rate
         || nb_read_frames != frame_count as u64
         || s.color_space != "bt709"
-        || (duration - expected_dur).abs() > 0.001
+        || (duration - expected_dur).abs() > dur_tol
     {
         bail!(
             "ffprobe verification mismatch: got codec={} {}x{} rate={} frames={} dur={:.4} cs={}, \

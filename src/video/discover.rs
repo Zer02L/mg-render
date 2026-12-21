@@ -198,13 +198,18 @@ pub struct ResolvedEncoder {
     pub(crate) selected: SelectedEncoder,
 }
 
-pub fn resolve_video_encoder(hw: HwAccel, draft: bool) -> Result<ResolvedEncoder> {
+pub fn find_ffmpeg_ffprobe() -> Result<(PathBuf, PathBuf)> {
     let ffmpeg = find_exe("ffmpeg", "MG_RENDER_FFMPEG").ok_or_else(|| {
         anyhow!("ffmpeg not found (set MG_RENDER_FFMPEG or use --no-video / --still)")
     })?;
     let ffprobe = find_exe("ffprobe", "MG_RENDER_FFPROBE").ok_or_else(|| {
         anyhow!("ffprobe not found (set MG_RENDER_FFPROBE or use --no-video / --still)")
     })?;
+    Ok((ffmpeg, ffprobe))
+}
+
+pub fn resolve_video_encoder(hw: HwAccel, draft: bool) -> Result<ResolvedEncoder> {
+    let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
     let selected = resolve_encoder(&ffmpeg, hw, draft);
     Ok(ResolvedEncoder {
         ffmpeg,
@@ -223,18 +228,23 @@ pub(crate) fn libx264_threads_for_concurrent(concurrent_writers: usize) -> Optio
     Some((cores / concurrent_writers).clamp(2, 4))
 }
 
-pub(crate) fn configure_encoder_args(
+pub(crate) fn configure_encoder_args_ext(
     cmd: &mut Command,
     enc: SelectedEncoder,
     draft: bool,
     libx264_threads: Option<usize>,
+    include_an: bool,
 ) {
     match enc {
         SelectedEncoder::Libx264 => {
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-                "-an",
+            ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -250,7 +260,11 @@ pub(crate) fn configure_encoder_args(
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-                "-an",
+            ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
@@ -265,18 +279,21 @@ pub(crate) fn configure_encoder_args(
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=nv12,hwupload",
-                "-an",
-                "-c:v",
-                "h264_vaapi",
-                "-qp",
-                if draft { "24" } else { "16" },
             ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args(["-c:v", "h264_vaapi", "-qp", if draft { "24" } else { "16" }]);
         }
         SelectedEncoder::Videotoolbox => {
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-                "-an",
+            ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
                 "-c:v",
                 "h264_videotoolbox",
                 "-q:v",
@@ -287,7 +304,11 @@ pub(crate) fn configure_encoder_args(
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
-                "-an",
+            ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
                 "-c:v",
                 "h264_qsv",
                 "-preset",
@@ -300,7 +321,11 @@ pub(crate) fn configure_encoder_args(
             cmd.args([
                 "-vf",
                 "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
-                "-an",
+            ]);
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
                 "-c:v",
                 "h264_amf",
                 "-quality",
@@ -314,6 +339,15 @@ pub(crate) fn configure_encoder_args(
             ]);
         }
     }
+}
+
+pub(crate) fn configure_encoder_args(
+    cmd: &mut Command,
+    enc: SelectedEncoder,
+    draft: bool,
+    libx264_threads: Option<usize>,
+) {
+    configure_encoder_args_ext(cmd, enc, draft, libx264_threads, true);
 }
 
 fn find_vaapi_device() -> Option<String> {

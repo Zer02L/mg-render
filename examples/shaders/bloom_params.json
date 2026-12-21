@@ -1,0 +1,9 @@
+{
+  "params0": {
+    "easing": "smoothstep",
+    "keyframes": [
+      { "frame": 0, "value": [0.0, 0.35, 2.5, 0.0] },
+      { "frame": 12, "value": [2.0, 0.35, 2.5, 0.0] }
+    ]
+  }
+}

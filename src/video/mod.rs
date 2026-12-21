@@ -2,11 +2,15 @@
 
 mod discover;
 mod probe;
+mod reader;
 mod writer;
 
-pub use discover::{FfmpegStatus, HwAccel, probe_ffmpeg, resolve_video_encoder};
-pub use probe::VideoProbeMeta;
-pub use writer::{VideoConfig, VideoWriter};
+pub use discover::{
+    FfmpegStatus, HwAccel, find_ffmpeg_ffprobe, probe_ffmpeg, resolve_video_encoder,
+};
+pub use probe::{VideoProbeMeta, probe_input_video};
+pub use reader::{VideoReader, VideoReaderConfig, decode_single_frame};
+pub use writer::{AudioPassthrough, VideoConfig, VideoWriter};
 
 #[cfg(test)]
 mod tests {

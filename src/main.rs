@@ -5,6 +5,7 @@ mod cpu_raster;
 mod gpu;
 mod inspect;
 mod lua_rt;
+mod postprod;
 mod scene;
 mod sha256;
 mod telemetry;
@@ -98,6 +99,15 @@ mod tests {
                 "{path} warnings: {:?}",
                 rep.warnings
             );
+        }
+        for shader in [
+            "examples/shaders/grade.wgsl",
+            "examples/shaders/blur_h.wgsl",
+            "examples/shaders/blur_v.wgsl",
+            "examples/shaders/bloom_composite.wgsl",
+        ] {
+            crate::gpu::validate_postprod_shader(Path::new(shader))
+                .unwrap_or_else(|e| panic!("failed validating {shader}: {e}"));
         }
     }
 }

@@ -165,9 +165,11 @@ fn spawn_video_writers(
         width,
         height,
         fps,
+        fps_rate: None,
         frame_count,
         draft: args.draft,
         concurrent_writers,
+        audio_source: None,
     };
     let mut writers = Vec::with_capacity(concurrent_writers);
     for p_path in pass_video_paths {

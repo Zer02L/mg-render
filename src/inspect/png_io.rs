@@ -90,7 +90,7 @@ pub fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     })
 }
 
-pub(crate) fn resize_rgba(
+pub fn resize_rgba(
     resizer: &mut Resizer,
     src_w: u32,
     src_h: u32,

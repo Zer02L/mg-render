@@ -1,6 +1,6 @@
 # План развития `mg-render` (`v0.2` → `v1.0`)
 
-> **Статус:** `v0.3.0` выпущена — закрыты [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md) и этап `v0.3` (`.glb`-ассеты с иерархией/октаэдрическими нормалями/Draco-диагностикой/песочницей, GPU-инстансинг retained-мешей с барицентрическим `wire`, `scene:model(...)`, `inspect-glb`, `--assets-dir`). Следующий крупный этап — `v0.4` (`postprod`, кастомные WGSL и граф проходов).
+> **Статус:** `v0.4.0` выпущена — закрыты [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md), этап `v0.3` (`.glb` + GPU-инстансинг), [PLAN-V031.md](PLAN-V031.md) (безопасность, Phong, `edge`, `OcclusionProbe`, `include()`, `GpuContext`, `validate --shader`, `schema_version: 1`, `flake.lock`) и этап `v0.4` (`postprod`, граф WGSL-шейдеров с ping-pong, двусторонний FFmpeg-пайп с копированием аудио, keyframed `--params`). Следующий этап — [PLAN-V032.md](PLAN-V032.md) (`v0.3.2`, важный опциональный — Shadow Map) / `v1.0` (`cargo-dist` и `nix flake check` в CI).
 
 Развитие строится поверх тонкого и предсказуемого MVP (`v0.1`), описанного в [PLAN-MVP.md](PLAN-MVP.md).
 
@@ -34,20 +34,23 @@
   - **Паритет со всеми 6 пассами и `--cpu-raster`:** storage-buffer triangle pulling (`vs_instanced` + `InstanceData`) сохраняет корректные барицентрики для `wire` на индексированных мешах, плоские проекционные тени на `ground_y` и фильтрацию групп `matte`/`clean`.
   - **Песочница и лимиты для кода ИИ:** запрет path traversal и symlink escape в `scene:model(...)`, лимиты размера файла/вершин/треугольников/инстансов, генерация flat-нормалей при отсутствии нормалей, обход иерархии узлов glTF (включая non-uniform/отрицательный scale) и понятная ошибка на `KHR_draco_mesh_compression`.
 
+### `v0.3.2` (важный опциональный) — Настоящие тени через Shadow Map (`--shadows planar|map|off`)
+- [ ] **Детальный план вынесен в [PLAN-V032.md](PLAN-V032.md):** ортогональный depth-pass (`2048×2048` `Depth32Float` + `2×2` PCF на GPU, `512×512` на `--cpu-raster`), texel snapping без мерцания, тени на `SET`/`PROP` (мосты, платформы, крыши) и самозатенение при сохранении быстрого `planar` по умолчанию и `0` новых зависимостей.
+
 ### `v0.4` — Постпродакшн-режим (`postprod`, кастомные WGSL и граф проходов)
-- [ ] **Двусторонний пайп:** `ffmpeg (decode → rgba)` → `upload ring (3 буфера)` → fullscreen-pass с пользовательским `.wgsl` → `readback ring (3 буфера)` → `ffmpeg (encode, -map 0:v -map 1:a? -c:a copy)`.
-- [ ] **Граф постпродакшн-шейдеров:** цепочка из 2–3 WGSL-проходов (например, `blur_h` → `blur_v` → `composite`) с ping-pong текстурами в памяти GPU без повторных пайпов (проектируется сразу в ядре `postprod`, а не отдельной переделкой в `v1.0`).
-- [ ] **Uniform-блок и keyframed-параметры:** `resolution`, `time`, `frame_index`, `fps`, `duration` + пользовательские параметры из `--params params.json` (пороги масок, координаты трекинга, кривые).
-- [ ] **Валидация WGSL через `naga`:** `mg-render validate --shader fx.wgsl` — проверка синтаксиса, типов **и контракта ABI** (`@group(0)` bindings: текстура, сэмплер, uniform-блок и entry point через `module.global_variables` / `entry_points`) за `< 10 мс` без запуска GPU, ошибки `fx.wgsl:line:col: message`.
-- [ ] **Быстрый подбор параметров:** `mg-render postprod in.mp4 --shader fx.wgsl --still 120` (и `--contact-sheet`).
-- [ ] **Цветовая корректность:** входной поток декодируется в `Rgba8Unorm`; в стандартной WGSL-библиотеке добавляются `srgb_to_linear` / `linear_to_srgb`.
+- [x] **Двусторонний пайп:** `ffmpeg (decode → rgba)` → `orig_texs` upload ring (3 буфера) → fullscreen-pass с пользовательским `.wgsl` → `readback ring (3 буфера)` → `ffmpeg (encode, -map 0:v:0 -map 1:a? -c:a copy, -t <video_dur>)`.
+- [x] **Граф постпродакшн-шейдеров:** цепочка до 8 WGSL-проходов (например, `blur_h` → `blur_v` → `bloom_composite` с опциональным `@binding(3) orig_tex`) через ping-pong текстуры в памяти GPU без повторных пайпов.
+- [x] **Uniform-блок и keyframed-параметры:** `PostUniforms` (`160 B`: `resolution`, `time`, `params0..params7`) + статические и keyframed кривые из `--params params.json` (`linear`, `step`, `smoothstep`, `ease_in_out`).
+- [x] **Валидация WGSL через `naga`:** `mg-render validate --shader fx.wgsl` — проверка синтаксиса, типов, контракта ABI (`@group(0)` bindings `0..2` + опц. `3`, entry point `fs_main -> vec4<f32>`) и запрет storage textures / atomics со сдвигом строк ошибок `fx.wgsl:line:col: message`.
+- [x] **Быстрый подбор параметров:** `mg-render postprod in.mp4 --shader fx.wgsl --still 120`, `--draft` (даунскейл длинной стороны до `960 px` в декодере `ffmpeg`), `--contact-sheet` и PNG→PNG без `ffmpeg`.
+- [x] **Цветовая корректность:** входной поток декодируется в `Rgba8Unorm`; в `POSTPROD_WGSL_PRELUDE` добавлены `srgb_to_linear`, `linear_to_srgb`, `luma` и `hash21`.
 
 ### `v0.5` (опционально) — Текстуры, базовый PBR и glTF-анимации
 - [ ] **Опциональные текстуры / базовый PBR и glTF-анимации**, если превиз перерастёт в полуфинальный рендер.
 
 ### `v1.0` — Стабилизация API, воспроизводимость и дистрибуция
-- [ ] **Версионированный JSON-контракт:** поле `schema_version` в `--json` выводе (`doctor`, `validate`, `render`, `diff`, `info`, `list`), чтобы скилы и внешние агенты не ломались при эволюции полей.
-- [ ] **Воспроизводимая Nix-сборка:** зафиксировать `flake.lock` и добавить `nix flake check` / `nix build` в CI (пока проверяется только `nix-instantiate --parse`).
+- [x] **Версионированный JSON-контракт:** поле `schema_version` (`1`) в `--json` выводе (`doctor`, `validate`, `render`, `postprod`, `diff`, `info`, `list`, `inspect-glb` и JSON-ошибках).
+- [x] **Воспроизводимая Nix-сборка:** зафиксирован `flake.lock` (осталось добавить `nix flake check` / `nix build` в CI).
 - [ ] **Дистрибуция релизов:** `cargo-dist` в GitHub Releases, однострочный установщик/апдейтер.
 
 ---

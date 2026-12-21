@@ -54,6 +54,18 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
 
    Stop before any paid cloud video generation. Prepare lookdev prompts and the 7-section `[GOAL] / [REFERENCES] / [CONTINUITY] / [TIMED SHOTS] / [VISUAL STYLE] / [AUDIO] / [EXCLUSIONS]` handoff prompt from [workflow.md](references/workflow.md), and report MP4 paths, hashes, shot timings, GPU/CPU adapter, encoder, and export time.
 
+## Custom WGSL Post-Production (`postprod`)
+
+Validate and chain `1..=8` fragment shaders over an MP4 (audio preserved unless `--no-audio`) or PNG input using GPU ping-pong textures:
+```bash
+mg-render validate --shader examples/shaders/grade.wgsl --json
+mg-render postprod renders/my-scene.mp4 \
+  --shader examples/shaders/blur_h.wgsl,examples/shaders/blur_v.wgsl,examples/shaders/bloom_composite.wgsl \
+  --params examples/shaders/bloom_params.json \
+  --draft --contact-sheet --out renders/my-scene-bloom.mp4 --json
+```
+Shader contract (`POSTPROD_WGSL_PRELUDE` provides `PostUniforms` 160 B, `srgb_to_linear`, `linear_to_srgb`, `luma`, `hash21`): `@group(0) @binding(0)` `PostUniforms`, `@binding(1)` `texture_2d<f32>` (previous pass or input), `@binding(2)` `sampler`, optional `@binding(3)` `orig_tex: texture_2d<f32>`, entry point `@fragment fn fs_main(...) -> @location(0) vec4<f32>`. Use `--still <frame>` for fast single-frame tuning.
+
 ## Luau Gotchas for LLMs
 
 - Inequality is **`~=`**, NOT `!=`.

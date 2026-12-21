@@ -6,19 +6,28 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
 use super::discover::{
-    ResolvedEncoder, configure_encoder_args, configure_hw_device_args,
+    ResolvedEncoder, configure_encoder_args_ext, configure_hw_device_args,
     libx264_threads_for_concurrent,
 };
-use super::probe::{VideoProbeMeta, verify_mp4};
+use super::probe::{VideoProbeMeta, verify_mp4_ext};
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
+pub struct AudioPassthrough {
+    pub source_path: PathBuf,
+    pub start_sec: Option<f64>,
+    pub duration_sec: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct VideoConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub fps_rate: Option<String>,
     pub frame_count: usize,
     pub draft: bool,
     pub concurrent_writers: usize,
+    pub audio_source: Option<AudioPassthrough>,
 }
 
 pub struct VideoWriter {
@@ -32,7 +41,9 @@ pub struct VideoWriter {
     ffprobe_path: PathBuf,
     width: u32,
     height: u32,
-    fps: u32,
+    fps_rate: String,
+    fps_f64: f64,
+    allow_audio: bool,
     frame_count: usize,
     frame_bytes: usize,
     encoder: &'static str,
@@ -58,7 +69,7 @@ impl Drop for VideoWriter {
     }
 }
 
-fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
+pub(super) fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
     std::thread::spawn(move || {
         const CAP: usize = 64 * 1024;
         let mut captured = Vec::new();
@@ -102,6 +113,17 @@ impl VideoWriter {
         );
         let tmp_path = final_path.with_file_name(tmp_name);
 
+        let fps_rate = cfg
+            .fps_rate
+            .clone()
+            .unwrap_or_else(|| format!("{}/1", cfg.fps));
+        let (rate_num, rate_den) = fps_rate
+            .split_once('/')
+            .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+            .unwrap_or((cfg.fps.max(1), 1));
+        let fps_f64 = rate_num as f64 / rate_den.max(1) as f64;
+        let allow_audio = cfg.audio_source.is_some();
+
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y"]);
         configure_hw_device_args(&mut cmd, selected);
@@ -109,7 +131,7 @@ impl VideoWriter {
             "-f",
             "rawvideo",
             "-framerate",
-            &cfg.fps.to_string(),
+            &fps_rate,
             "-pixel_format",
             "rgba",
             "-video_size",
@@ -117,12 +139,29 @@ impl VideoWriter {
             "-i",
             "pipe:0",
         ]);
-        configure_encoder_args(
+        if let Some(ref audio) = cfg.audio_source {
+            if let Some(ss) = audio.start_sec
+                && ss > 0.0
+            {
+                cmd.args(["-ss", &format!("{ss:.6}")]);
+            }
+            if let Some(dur) = audio.duration_sec
+                && dur > 0.0
+            {
+                cmd.args(["-t", &format!("{dur:.6}")]);
+            }
+            cmd.arg("-i").arg(&audio.source_path);
+        }
+        configure_encoder_args_ext(
             &mut cmd,
             selected,
             cfg.draft,
             libx264_threads_for_concurrent(cfg.concurrent_writers),
+            !allow_audio,
         );
+        if allow_audio {
+            cmd.args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+        }
         cmd.args([
             "-color_primaries",
             "bt709",
@@ -133,7 +172,7 @@ impl VideoWriter {
             "-movflags",
             "+faststart",
         ]);
-        if !(cfg.frame_count * 1000).is_multiple_of(cfg.fps as usize) {
+        if rate_den == 1 && !(cfg.frame_count * 1000).is_multiple_of(cfg.fps.max(1) as usize) {
             cmd.args(["-movie_timescale", &(cfg.fps * 1000).to_string()]);
         }
         cmd.arg(&tmp_path);
@@ -177,7 +216,9 @@ impl VideoWriter {
             ffprobe_path: ffprobe,
             width: cfg.width,
             height: cfg.height,
-            fps: cfg.fps,
+            fps_rate,
+            fps_f64,
+            allow_audio,
             frame_count: cfg.frame_count,
             frame_bytes,
             encoder: selected.as_str(),
@@ -275,13 +316,15 @@ impl VideoWriter {
         }
         worker_res?;
 
-        let meta = verify_mp4(
+        let meta = verify_mp4_ext(
             &self.ffprobe_path,
             &self.tmp_path,
             self.width,
             self.height,
-            self.fps,
+            &self.fps_rate,
+            self.fps_f64,
             self.frame_count,
+            self.allow_audio,
         )
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&self.tmp_path);

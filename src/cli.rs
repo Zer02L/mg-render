@@ -36,6 +36,8 @@ pub enum Command {
     Diff(DiffArgs),
     /// Render a scene to MP4 and/or PNG inspection outputs (--still, --quad-view, --contact-sheet, --cuts).
     Render(RenderArgs),
+    /// Run a custom WGSL shader pass graph over a video or PNG image (with audio passthrough).
+    Postprod(PostprodArgs),
 }
 
 impl Command {
@@ -49,6 +51,7 @@ impl Command {
             Self::InspectGlb(a) => a.json,
             Self::Diff(a) => a.json,
             Self::Render(a) => a.json,
+            Self::Postprod(a) => a.json,
         }
     }
 }
@@ -253,6 +256,74 @@ pub struct RenderArgs {
     /// Output file path (.mp4 for video, .png for --still).
     #[arg(long)]
     pub out: Option<PathBuf>,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PostprodArgs {
+    /// Input video file (e.g. .mp4) or single .png image.
+    pub input: PathBuf,
+
+    /// One or more custom WGSL fragment shaders applied in sequence (repeat --shader or comma-separate, max 8).
+    #[arg(long = "shader", required = true, value_delimiter = ',')]
+    pub shaders: Vec<PathBuf>,
+
+    /// Optional JSON file with static or keyframed `params0..params7` uniforms.
+    #[arg(long)]
+    pub params: Option<PathBuf>,
+
+    /// Draft preview: downscale long edge to 960px (preserving aspect), fast encode, auto contact sheet.
+    #[arg(long)]
+    pub draft: bool,
+
+    #[arg(long)]
+    pub width: Option<u32>,
+
+    #[arg(long)]
+    pub height: Option<u32>,
+
+    /// First frame index (0-based) for video input.
+    #[arg(long)]
+    pub start: Option<usize>,
+
+    /// Number of frames to process for video input.
+    #[arg(long)]
+    pub frames: Option<usize>,
+
+    /// Process a single frame from a video input and save as PNG.
+    #[arg(long)]
+    pub still: Option<usize>,
+
+    /// Write a uniform PNG contact sheet with HUD timecodes (enabled automatically with --draft).
+    #[arg(long)]
+    pub contact_sheet: bool,
+
+    /// Skip MP4 encoding (PNG-only inspection).
+    #[arg(long)]
+    pub no_video: bool,
+
+    /// Strip audio instead of copying the input audio stream.
+    #[arg(long)]
+    pub no_audio: bool,
+
+    /// Hardware H.264 encoder selection (with safe fallback to libx264).
+    #[arg(long, value_enum, default_value_t = HwAccel::Off)]
+    pub hw: HwAccel,
+
+    /// Force software/fallback Vulkan adapter (e.g. lavapipe).
+    #[arg(long)]
+    pub software: bool,
+
+    /// Output file path (.mp4 for video, .png for PNG input or --still).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Allow overwriting existing output files.
+    #[arg(long)]
+    pub force: bool,
 
     /// Print machine-readable JSON summary to stdout.
     #[arg(long)]

@@ -80,3 +80,16 @@ Measured with `cargo build --release` (thin LTO, stripped, `0` new Cargo depende
 | `glb_showcase.luau --draft --contact-sheet` (`96f`) | **`0.73 s`** | `retained=4` meshes, GPU instancing, `libx264`, `zero_copy=true` |
 | `courier_run.luau --draft --contact-sheet --cuts --guides` (`528f`) | **`1.19 s`** | MSAA `4×`, `4×3` shot-aware sheet, 10-cut strip, `zero_copy=true` |
 | `starter.luau --draft --frames 24 --passes guide,depth,matte,wire,normal,edge` | **`0.51 s`** | 6 synchronized MP4s (parallel `VideoWriter::finish`; faster than `v0.2.0` 5-pass `0.67 s`) |
+
+---
+
+## 5. `v0.4.0` `postprod` Benchmarks (RTX 3060 Vulkan + FFmpeg 9.0.1)
+
+Measured with `cargo build --release` (thin LTO, stripped, `0` new Cargo dependencies, `960×540`, `96` frames, `libx264`, `zero_copy=true`):
+
+| Metric | `v0.4.0` | Notes |
+| --- | ---: | --- |
+| Release binary size | **`8.7 MiB`** (`9,108,720 B`) | Only `+185 KB` over `v0.3.1` for full `postprod` graph + FFmpeg reader + audio copy |
+| `render starter.luau --draft` (`96f`, baseline source) | **`0.433 s`** (**`221.5 fps`**) | MSAA `4×`, `960×540` |
+| `postprod --shader grade.wgsl --draft` (`96f`, 1 pass) | **`0.615 s`** (**`156.0 fps`**) | Decode → GPU WGSL → encode + sheet + `ffprobe` + SHA-256 |
+| `postprod blur_h,blur_v,bloom_composite --params bloom_params.json --draft` (`96f`, 3 passes) | **`0.641 s`** (**`149.9 fps`**) | Ping-pong GPU bloom + `@binding(3) orig_tex` + keyframes (`+26 ms` vs 1 pass) |

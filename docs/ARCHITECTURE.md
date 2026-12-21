@@ -47,7 +47,9 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/lua_rt/tests.rs` | Unit tests for Luau sandboxing, hints, math edge cases, NaN guards, mid-shot errors, primitives, and model option validation. |
 | `src/gpu/mod.rs` | Re-exports for the headless `wgpu` backend. |
 | `src/gpu/context.rs` | Shared `GpuContext` (adapter selection, device/queue, adapter limits capped at `512 MiB`) reusable by `HeadlessRenderer` and upcoming `postprod`. |
-| `src/gpu/shader_abi.rs` | `validate --shader fx.wgsl` validator via `naga` (`PostUniforms` 160 B prelude with user-relative line numbers, `@group(0)` ABI checks, storage-texture/atomic rejection). |
+| `src/gpu/shader_abi.rs` | `PostUniforms` (`160 B`), `POSTPROD_VS_WGSL`, `POSTPROD_WGSL_PRELUDE`, and `load_and_validate_postprod_shader` / `validate_postprod_shader` (`@group(0)` `0..2` + optional `3=orig_tex`, `fs_main -> vec4<f32>`, storage-texture/atomic rejection, user-relative line numbers). |
+| `src/gpu/postprod.rs` | Multi-pass GPU `PostprodRenderer` (`1..=8` fullscreen WGSL passes, ping-pong `Rgba8Unorm` targets, triple-buffered `orig_texs` + `ReadbackRing`, separate 3- and 4-binding layouts). |
+| `src/postprod/` | Keyframed `PostParams` parser/evaluator (`params0..params7`, static scalar/vec4 or `linear`/`step`/`smoothstep`/`ease_in_out` keyframes in `time` or `frame`). |
 | `src/gpu/probe.rs` | `PREVIEW_WGSL` + `EDGE_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
 | `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), `edge` pipeline/bind-group helpers, target textures, bind group builders. |
 | `src/gpu/batch.rs` | `InstanceBatcher` (already-sorted fast path, counting sort, fallback sort, shared run emitter) and `grow_storage_buffer`. |
@@ -64,11 +66,13 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/inspect/sheets.rs` | `SheetMode`, `write_quad_view_png`, `ContactSheetCollector` (binary-search target lookup), `CutStripCollector`. |
 | `src/video/mod.rs` | Re-exports and encoder-parsing / thread-cap unit tests. |
 | `src/video/discover.rs` | `HwAccel`, `ffmpeg`/`ffprobe` discovery (incl. `/nix/store`), VAAPI device lookup, encoder flags, 1-frame HW probing and fallback. |
-| `src/video/writer.rs` | `VideoConfig`, `VideoWriter` (piped stdin writer thread, buffer recycling, bounded stderr capture, safe `Drop` cleanup). |
-| `src/video/probe.rs` | `VideoProbeMeta` and fast header-first `ffprobe` validation (1 video stream, 0 audio, `h264`, `bt709`, exact frame count). |
+| `src/video/reader.rs` | Streaming `VideoReader` (FFmpeg raw RGBA decoder with bounded 3-buffer recycle channel, `select=gte(n\,start)`, optional lanczos scale, safe `Drop`) and exact `decode_single_frame`. |
+| `src/video/writer.rs` | `VideoConfig` (incl. `fps_rate`, `AudioPassthrough`), `VideoWriter` (piped stdin writer thread, optional audio passthrough via `-map 0:v:0 -map 1:a? -c:a copy` + input-1 `-t` cap, buffer recycling, bounded stderr capture, safe `Drop`). |
+| `src/video/probe.rs` | `InputVideoMeta`, `probe_input_video`, `VideoProbeMeta`, and `verify_mp4_ext` (strict video stream checks + optional audio stream allowance). |
 | `src/commands/mod.rs` | CLI dispatch and shared validation/path helpers (`validate_msaa`, `validate_resolution`, `check_no_overwrite`, `sidecar_path`, `resolve_jobs`). |
 | `src/commands/basic.rs` | `doctor`, `list`, `new`, `validate`, `info`, `diff`. |
 | `src/commands/inspect_glb.rs` | `inspect-glb` metadata inspection and optional single/quad-view preview PNG. |
+| `src/commands/postprod.rs` | `postprod` orchestration for PNG→PNG, video `--still`, and streaming video→video shader graphs (audio passthrough, `--draft` downscale, contact sheet, atomic manifest). |
 | `src/commands/render/mod.rs` | `render` orchestration, shot planning, path resolution, writer spawning, manifest writing, reporting. |
 | `src/commands/render/still.rs` | `StillRequest` and `run_still_mode` (single-frame still and 2×2 quad-view rendering). |
 | `src/commands/render/backend.rs` | `FrameRenderer` (`Gpu` or `Cpu` fallback), `uniforms_for_pass`, single-frame multi-pass helper. |

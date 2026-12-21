@@ -2,9 +2,9 @@
 
 **English** | [Русский](README.ru.md)
 
-Headless, cross-platform 3D motion-guide renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.3.1`).
+Headless, cross-platform 3D motion-guide & WGSL post-production renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v0.4.0`).
 
-`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, and 7 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`) locally in a single **`8.5 MiB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
+`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, 7 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`), and custom multi-pass WGSL `postprod` shader graphs locally in a single **`8.7 MiB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
 
 ---
 
@@ -15,22 +15,25 @@ Headless, cross-platform 3D motion-guide renderer for AI agents — built with *
 - **7 synchronized render passes + single-upload `--passes`:** `guide` (per-fragment Phong shading + sky + ground-tinted shadows + optional procedural meter grid), `wire` (anti-aliased barycentric hidden-line wireframe), `depth` (optional calibrated `--depth-range near,far`), `matte` (semantic ID mask), `normal` (camera-space smooth normals), `edge` (silhouette & crease lineart via 3×3 Sobel on `depth`/`normal`/`matte`, no flat-face diagonals), and `clean` (empty plate with actors/props/FX hidden). `4×` MSAA applies to `guide`/`clean`/`wire`, while `depth`/`matte`/`normal`/`edge` stay crisp `1×`.
 - **Binary `.glb` assets & GPU instancing:** Retained mesh buffer (`MeshTriangle`, 64 B with octahedral smooth normals) + triple-buffered per-frame `InstanceData` (80 B) draws `.glb` models and unit primitives (`box`/`ball`/`cylinder`/`cone`, with smooth analytical normals on curved sides) in 1 draw call per unique mesh with exact barycentric `wire` parity, grounded shadows, emissive `INK_FLAG`, embedded PNG average color fallback, DAG/index DoS limits, and `--cpu-raster` parity. Use `scene:model(path, frame_or_pos, opts?)`, sandboxed read-only `include("shared/props.luau")`, and `mg-render inspect-glb model.glb [--preview out.png] [--quad-view] [--json]`.
 - **Agent-native visual inspection & occlusion telemetry:** `--still <frame> --quad-view` (2×2 PNG), shot-aware `--contact-sheet` (`--sheet-mode auto|shots|uniform`, aspect-preserving tiles), `--cuts`, `--guides`, `mg-render diff a.png b.png`, `validate --width/--height/--jobs/--shader`, `suggested_depth_range`, `first/mid/last` framing checks, `160×90` CPU occlusion probe (`screen_coverage_percent`, `occluded_percent`), and `schema_version: 1` on all `--json` outputs (including errors).
-- **Reproducible, atomic silent MP4 pipeline:** Fast `ffprobe` verification (strictly 1 video stream, 0 audio streams, `h264`, `bt709`, exact frame count), parallel `VideoWriter::finish`, atomic temp-file/rename PNG & JSON writes, SHA-256 hashes (`scene_sha256`, per-pass `video_sha256`), overwrite protection unless `--force`, background `ffmpeg` stderr capture, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|qsv|amf|off`) with safe fallback to `libx264`.
+- **Multi-pass WGSL `postprod` pipeline:** Run `1..=8` custom fragment shaders (`blur_h` → `blur_v` → `bloom_composite` with optional `@binding(3) orig_tex`) via GPU ping-pong textures, bidirectional FFmpeg pipe with audio stream passthrough (`--no-audio` to strip), static or keyframed `--params params.json`, `--draft` downscale, `--still <N>`, `--contact-sheet`, PNG→PNG mode without `ffmpeg`, and `validate --shader fx.wgsl` (`naga` ABI + safety checks).
+- **Reproducible, atomic silent MP4 pipeline:** Fast `ffprobe` verification (strictly 1 video stream, 0 audio streams for `render`, optional copied audio for `postprod`, `h264`, `bt709`, exact frame count), parallel `VideoWriter::finish`, atomic temp-file/rename PNG & JSON writes, SHA-256 hashes (`scene_sha256`, per-pass `video_sha256`), overwrite protection unless `--force`, background `ffmpeg` stderr capture, and hardware encoding (`--hw auto|nvenc|vaapi|videotoolbox|qsv|amf|off`) with safe fallback to `libx264`.
 - **Parallel Luau VM & CPU raster pool:** `--jobs N` (auto `2..=4` for 30+ frames) evaluates frames deterministically across independent `mlua::Lua` VMs (and parallel `CpuRasterizer` workers under `--cpu-raster`) with bounded backpressure and buffer recycling.
 - **Zero-config NixOS/Linux UX:** Automatically sets `DISABLE_MANGOHUD=1` at startup on Linux, discovers `ffmpeg`/`ffprobe` in standard system and `/nix/store` paths, and ships [flake.nix](flake.nix) and [scripts/mg-render.sh](scripts/mg-render.sh).
 
-### Measured Performance (`v0.3.1`)
+### Measured Performance (`v0.3.1`–`v0.4.0`)
 
 Measured on NixOS (x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.1 — full breakdown in [docs/BENCHMARK.md](docs/BENCHMARK.md) and [docs/PLAN-V031.md](docs/PLAN-V031.md):
 
 | Workload | Result |
 | --- | --- |
-| Release binary size (thin LTO, stripped) | **`8.5 MiB`** (`8,923,376 B`) |
+| Release binary size (thin LTO, stripped, `v0.4.0`) | **`8.7 MiB`** (`9,108,720 B`) |
 | `validate --json` (11 shots, occlusion probe, `suggested_depth_range`) | **`19.37 ms`** |
 | `validate --all-frames` (528f) | `48.10 ms` (`--jobs 1`) → **`18.60 ms`** (`--jobs 4`, **`2.59×`**) |
 | `glb_showcase.luau --draft --contact-sheet` (96f, `.glb` + instancing) | **`0.73 s`** |
 | `courier_run.luau --draft --contact-sheet --cuts --guides` (528f, MSAA 4×) | **`1.19 s`** |
 | `starter.luau --draft --frames 24` (6 passes incl. `edge`, parallel finish) | **`0.51 s`** |
+| `postprod --shader grade.wgsl --draft` (96f, `960×540`, 1 pass) | **`0.615 s`** (**`156.0 fps`**) |
+| `postprod` 3-pass bloom graph + keyframes `--draft` (96f, `960×540`) | **`0.641 s`** (**`149.9 fps`**) |
 
 ---
 
@@ -38,7 +41,7 @@ Measured on NixOS (x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.1 — f
 
 | Dimension | `mg-render` (this repo) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
 | --- | --- | --- | --- | --- |
-| **Runtime & install footprint** | Single **`8.5 MiB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
+| **Runtime & install footprint** | Single **`8.7 MiB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
 | **Platform / GPU backends** | Single `wgpu` backend (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Separate native Metal (macOS) & D3D11 (Windows) backends; Linux secondary | WebGL/WebGPU inside Chromium (SwiftShader software fallback can be fragile headless) | OpenGL/Vulkan (`EEVEE`) and `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
 | **Scene authoring language** | Sandboxed **Luau** (`{ fps, shots }` + procedural functions) | **C++17** compiled per scene | **JS / TypeScript** (best-known syntax for LLMs, rich ecosystem) | **Python (`bpy`)** (steep API churn across versions, stateful scene graph) |
 | **LLM authoring friction** | Low–medium (`~=` vs `!=`, 1-based arrays, `local`; mitigated by hints & docs) | Low–medium (C++ syntax familiar, but boilerplate/headers/compiler errors add churn) | Very low (native JS/TS, huge training corpus) | Medium–high (`bpy` ops/context errors, version-specific API differences) |
@@ -161,6 +164,7 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render inspect-glb <model.glb> [--preview out.png] [--quad-view] [--json]` | Print `.glb` AABB, mesh/node/triangle counts, normal status, SHA-256, and optional PNG preview. |
 | `mg-render diff <a.png> <b.png> [--out map.png] [--json]` | Compare two PNG frames with changed pixel counts, PSNR, and optional heatmap. |
 | `mg-render render <scene> [flags]` | Render MP4(s) and/or PNG inspection artifacts. |
+| `mg-render postprod <input> --shader <fx.wgsl> [...]` | Apply `1..=8` custom WGSL post-processing passes over video (with audio passthrough) or PNG input, with keyframed `--params`, `--draft`, `--still`, and `--contact-sheet`. |
 
 Key `render` flags:
 - `--draft` (`960×540`, zero-copy 256 B row alignment, fast encode, auto contact sheet)
@@ -190,7 +194,8 @@ Key `render` flags:
   - [examples/alpine.luau](examples/alpine.luau) — 120-frame (`5.0 s @ 24 fps`) procedural aircraft over mountain ridges.
   - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2-shot `.glb` convoy + instanced bollards demo using [examples/assets/rover.glb](examples/assets/rover.glb).
-- **Tests:** Run `cargo test` (`37` unit tests + `25` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and silent MP4 `ffprobe`/SHA-256 verification).
+  - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-pass ping-pong bloom graph (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`), and keyframed `bloom_params.json`.
+- **Tests:** Run `cargo test` (`39` unit tests + `27` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, `PostParams` keyframes, `postprod` PNG/3-pass bloom/audio passthrough/`--no-audio`/`--still`, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and MP4 `ffprobe`/SHA-256 verification).
 - **Project docs:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, dataflow diagram, GPU/CPU invariants, and extension recipes.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & `v0.3.1` numbers.

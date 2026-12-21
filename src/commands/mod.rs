@@ -2,6 +2,7 @@
 
 mod basic;
 mod inspect_glb;
+mod postprod;
 mod render;
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +21,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::InspectGlb(args) => inspect_glb::cmd_inspect_glb(args),
         Command::Diff(args) => basic::cmd_diff(args),
         Command::Render(args) => render::cmd_render(args),
+        Command::Postprod(args) => postprod::cmd_postprod(args),
     }
 }
 

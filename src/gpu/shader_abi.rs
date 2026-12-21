@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, bail};
-use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
+use bytemuck::{Pod, Zeroable};
+use naga::{
+    AddressSpace, ImageClass, ImageDimension, Scalar, ScalarKind, ShaderStage, TypeInner,
+    VectorSize,
+};
 use serde::Serialize;
 use std::path::Path;
 
@@ -7,6 +11,27 @@ use crate::cli::SCHEMA_VERSION;
 
 pub const MAX_POSTPROD_SHADER_BYTES: u64 = 512 * 1024;
 pub const POST_UNIFORMS_SIZE: u32 = 160;
+
+/// GPU-aligned uniform block matching `POSTPROD_WGSL_PRELUDE`'s `PostUniforms` (160 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct PostUniforms {
+    pub resolution: [f32; 4], // width, height, 1/width, 1/height
+    pub time: [f32; 4],       // time_s, frame_idx, fps, duration_s
+    pub params: [[f32; 4]; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<PostUniforms>() == POST_UNIFORMS_SIZE as usize);
+
+/// Shared fullscreen-triangle vertex shader for `postprod` pipelines.
+/// Kept in a separate module so user fragment shaders never collide with entry points.
+pub const POSTPROD_VS_WGSL: &str = r#"@vertex
+fn vs_post(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 3.0, i == 2u);
+    let y = select(-1.0, 3.0, i == 1u);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+"#;
 
 /// Standard prelude prepended to user `postprod` WGSL shaders before `naga` validation.
 /// Keep trailing newline so line-number subtraction matches user file lines 1-to-1.
@@ -55,6 +80,7 @@ pub struct ShaderValidationReport {
     pub entry_point: String,
     pub uniform_bytes: u32,
     pub bindings_checked: usize,
+    pub uses_orig_tex: bool,
     pub elapsed_ms: f64,
 }
 
@@ -77,8 +103,22 @@ fn format_user_wgsl_error(
     format!("{path_str}: {message}")
 }
 
-/// Validate a user `postprod` WGSL shader file against syntax, types, safety rules, and ABI.
-pub fn validate_postprod_shader(path: &Path) -> Result<ShaderValidationReport> {
+fn is_sampled_tex_2d_f32(ty: &TypeInner) -> bool {
+    matches!(
+        ty,
+        TypeInner::Image {
+            dim: ImageDimension::D2,
+            arrayed: false,
+            class: ImageClass::Sampled {
+                kind: ScalarKind::Float,
+                multi: false,
+            },
+        }
+    )
+}
+
+/// Read, validate, and return `(combined_wgsl_with_prelude, report)` for a user `postprod` shader.
+pub fn load_and_validate_postprod_shader(path: &Path) -> Result<(String, ShaderValidationReport)> {
     let started = std::time::Instant::now();
     let path_str = path.display().to_string();
     let meta = std::fs::metadata(path)
@@ -94,7 +134,14 @@ pub fn validate_postprod_shader(path: &Path) -> Result<ShaderValidationReport> {
     }
     let user_src = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read shader file {path_str}"))?;
-    validate_postprod_shader_source(&path_str, &user_src, started)
+    let report = validate_postprod_shader_source(&path_str, &user_src, started)?;
+    let combined = format!("{POSTPROD_WGSL_PRELUDE}{user_src}");
+    Ok((combined, report))
+}
+
+/// Validate a user `postprod` WGSL shader file against syntax, types, safety rules, and ABI.
+pub fn validate_postprod_shader(path: &Path) -> Result<ShaderValidationReport> {
+    load_and_validate_postprod_shader(path).map(|(_, rep)| rep)
 }
 
 pub fn validate_postprod_shader_source(
@@ -137,24 +184,45 @@ pub fn validate_postprod_shader_source(
         }
     }
 
-    let has_fs_main = module
+    let ep = module
         .entry_points
         .iter()
-        .any(|ep| ep.stage == ShaderStage::Fragment && ep.name == "fs_main");
-    if !has_fs_main {
-        bail!("{path_str}: missing required `@fragment fn fs_main(...)` entry point");
+        .find(|ep| ep.stage == ShaderStage::Fragment && ep.name == "fs_main")
+        .ok_or_else(|| {
+            anyhow::anyhow!("{path_str}: missing required `@fragment fn fs_main(...)` entry point")
+        })?;
+
+    let valid_return = match ep.function.result.as_ref() {
+        Some(res) => matches!(
+            module.types[res.ty].inner,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::F32,
+            }
+        ),
+        None => false,
+    };
+    if !valid_return {
+        bail!(
+            "{path_str}: `@fragment fn fs_main(...)` must return `vec4<f32>` (with `@location(0)`)"
+        );
     }
 
     let mut found_uniform: Option<u32> = None;
     let mut found_tex = false;
     let mut found_sampler = false;
+    let mut found_orig_tex = false;
 
     for (_, gv) in module.global_variables.iter() {
         let Some(ref binding) = gv.binding else {
             continue;
         };
         if binding.group != 0 {
-            continue;
+            bail!(
+                "{path_str}: only `@group(0)` bindings are allowed in postprod shaders (found `@group({}) @binding({})`)",
+                binding.group,
+                binding.binding
+            );
         }
         let ty = &module.types[gv.ty];
         match binding.binding {
@@ -178,18 +246,7 @@ pub fn validate_postprod_shader_source(
                 found_uniform = Some(span);
             }
             1 => {
-                let ok = matches!(
-                    ty.inner,
-                    TypeInner::Image {
-                        dim: ImageDimension::D2,
-                        arrayed: false,
-                        class: ImageClass::Sampled {
-                            kind: ScalarKind::Float,
-                            multi: false,
-                        },
-                    }
-                );
-                if !ok {
+                if !is_sampled_tex_2d_f32(&ty.inner) {
                     bail!("{path_str}: `@group(0) @binding(1)` must be `texture_2d<f32>`");
                 }
                 found_tex = true;
@@ -201,7 +258,19 @@ pub fn validate_postprod_shader_source(
                 }
                 found_sampler = true;
             }
-            _ => {}
+            3 => {
+                if !is_sampled_tex_2d_f32(&ty.inner) {
+                    bail!(
+                        "{path_str}: optional `@group(0) @binding(3)` (`orig_tex`) must be `texture_2d<f32>`"
+                    );
+                }
+                found_orig_tex = true;
+            }
+            other => {
+                bail!(
+                    "{path_str}: unsupported `@group(0) @binding({other})` in postprod shader (allowed: 0=PostUniforms, 1=src_tex, 2=sampler, optional 3=orig_tex)"
+                );
+            }
         }
     }
 
@@ -223,7 +292,8 @@ pub fn validate_postprod_shader_source(
         shader: path_str.to_string(),
         entry_point: "fs_main".to_string(),
         uniform_bytes,
-        bindings_checked: 3,
+        bindings_checked: if found_orig_tex { 4 } else { 3 },
+        uses_orig_tex: found_orig_tex,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -246,12 +316,31 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
     #[test]
-    fn validates_good_postprod_shader() {
+    fn validates_good_postprod_shader_and_optional_orig_tex() {
         let rep = validate_postprod_shader_source("fx.wgsl", VALID_FX, std::time::Instant::now())
             .unwrap();
         assert!(rep.ok);
         assert_eq!(rep.uniform_bytes, 160);
         assert_eq!(rep.entry_point, "fs_main");
+        assert_eq!(rep.bindings_checked, 3);
+        assert!(!rep.uses_orig_tex);
+
+        let composite = r#"@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+@group(0) @binding(3) var orig_tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy * u.resolution.zw;
+    return textureSample(orig_tex, src_samp, uv) + textureSample(src_tex, src_samp, uv) * u.params0.x;
+}
+"#;
+        let rep2 =
+            validate_postprod_shader_source("comp.wgsl", composite, std::time::Instant::now())
+                .unwrap();
+        assert!(rep2.uses_orig_tex);
+        assert_eq!(rep2.bindings_checked, 4);
     }
 
     #[test]
@@ -267,7 +356,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     #[test]
-    fn rejects_missing_abi_and_unsafe_features() {
+    fn rejects_missing_abi_bad_bindings_return_type_and_unsafe_features() {
         let no_entry = r#"@group(0) @binding(0) var<uniform> u: PostUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_samp: sampler;
@@ -277,6 +366,36 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 .unwrap_err()
                 .to_string()
                 .contains("fs_main")
+        );
+
+        let bad_ret = r#"@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+@fragment fn fs_main() -> @location(0) vec3<f32> { return u.resolution.xyz; }
+"#;
+        assert!(
+            validate_postprod_shader_source("fx.wgsl", bad_ret, std::time::Instant::now())
+                .unwrap_err()
+                .to_string()
+                .contains("vec4<f32>")
+        );
+
+        let bad_group =
+            format!("{VALID_FX}\n@group(1) @binding(0) var extra_tex: texture_2d<f32>;\n");
+        assert!(
+            validate_postprod_shader_source("fx.wgsl", &bad_group, std::time::Instant::now())
+                .unwrap_err()
+                .to_string()
+                .contains("@group(0)")
+        );
+
+        let bad_binding =
+            format!("{VALID_FX}\n@group(0) @binding(4) var extra_tex: texture_2d<f32>;\n");
+        assert!(
+            validate_postprod_shader_source("fx.wgsl", &bad_binding, std::time::Instant::now())
+                .unwrap_err()
+                .to_string()
+                .contains("@binding(4)")
         );
 
         let storage_tex = format!(

@@ -4,5 +4,6 @@ mod glb;
 mod guides;
 mod parity;
 mod passes;
+mod postprod;
 mod shadows;
 mod video;
