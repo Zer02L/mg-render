@@ -1,0 +1,456 @@
+pub(crate) mod backend;
+mod pipeline;
+mod sink;
+mod still;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::assets::AssetRegistry;
+use crate::cli::RenderArgs;
+use crate::gpu::AdapterReport;
+use crate::inspect::{ContactSheetCollector, CutStripCollector};
+use crate::lua_rt::SceneRuntime;
+use crate::scene::RenderPass;
+use crate::sha256::sha256_bytes;
+use crate::telemetry::ShotFraming;
+use crate::video::{VideoConfig, VideoProbeMeta, VideoWriter, resolve_video_encoder};
+
+use super::{
+    check_no_overwrite, derive_pass_path, parse_depth_range, resolve_jobs, resolve_passes,
+    sidecar_path, validate_msaa, validate_resolution,
+};
+use backend::FrameRenderer;
+use pipeline::{SequenceConfig, run_sequence};
+use sink::FrameSink;
+use still::{StillRequest, run_still_mode};
+
+#[derive(Serialize)]
+pub(crate) struct PassOutputReport {
+    pub(crate) pass: String,
+    pub(crate) video_path: Option<String>,
+    pub(crate) video_sha256: Option<String>,
+    pub(crate) still_path: Option<String>,
+    pub(crate) video: Option<VideoProbeMeta>,
+}
+
+#[derive(Serialize)]
+pub(super) struct RenderReport {
+    ok: bool,
+    scene: String,
+    scene_sha256: String,
+    pass: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    start_frame: usize,
+    frame_count: usize,
+    jobs: usize,
+    msaa: u32,
+    guides: bool,
+    depth_range: Option<[f32; 2]>,
+    zero_copy_readback: bool,
+    encoder: Option<String>,
+    adapter: AdapterReport,
+    video_path: Option<String>,
+    video_sha256: Option<String>,
+    still_path: Option<String>,
+    contact_sheet_path: Option<String>,
+    cuts_path: Option<String>,
+    manifest_path: Option<String>,
+    video: Option<VideoProbeMeta>,
+    pass_outputs: Vec<PassOutputReport>,
+    framing: Vec<ShotFraming>,
+    retained_meshes: usize,
+    models_loaded: Vec<String>,
+    elapsed_seconds: f64,
+}
+
+struct RenderPaths {
+    pass_video_paths: Vec<PathBuf>,
+    sheet_out_path: PathBuf,
+    cuts_out_path: PathBuf,
+    manifest_path: PathBuf,
+}
+
+struct ShotPlan {
+    cuts_all: Vec<(usize, usize, usize, usize)>,
+    shots_in_range: Vec<(usize, usize)>,
+    midpoint_shots: HashMap<usize, (usize, String)>,
+}
+
+fn resolve_render_paths(
+    args: &RenderArgs,
+    scene_stem: &str,
+    passes: &[RenderPass],
+    is_multi_pass: bool,
+    range_suffix: &str,
+) -> RenderPaths {
+    let base_out = args.out.clone().unwrap_or_else(|| {
+        let draft_tag = if args.draft { "-draft" } else { "" };
+        let pass_tag = if is_multi_pass {
+            "multi"
+        } else {
+            passes[0].as_str()
+        };
+        PathBuf::from("renders").join(format!(
+            "{scene_stem}-{pass_tag}{range_suffix}{draft_tag}.mp4"
+        ))
+    });
+    let pass_video_paths = passes
+        .iter()
+        .map(|&p| derive_pass_path(&base_out, p, is_multi_pass))
+        .collect();
+    RenderPaths {
+        sheet_out_path: sidecar_path(&base_out, "sheet.png"),
+        cuts_out_path: sidecar_path(&base_out, "cuts.png"),
+        manifest_path: sidecar_path(&base_out, "json"),
+        pass_video_paths,
+    }
+}
+
+fn plan_shots(rt: &SceneRuntime, start_frame: usize, end_frame: usize) -> ShotPlan {
+    let cuts_all = rt
+        .info
+        .shots
+        .iter()
+        .filter(|s| s.cut_in)
+        .map(|s| (s.first - 1, s.shot - 1, s.first, s.shot))
+        .collect();
+    let shots_in_range = rt
+        .info
+        .shots
+        .iter()
+        .filter(|s| s.end_exclusive > start_frame && s.first < end_frame)
+        .map(|s| (s.first, s.end_exclusive))
+        .collect();
+
+    let mut midpoint_shots: HashMap<usize, (usize, String)> = HashMap::new();
+    for s in &rt.info.shots {
+        let lo = s.first.max(start_frame);
+        let hi = s.end_exclusive.min(end_frame);
+        if lo < hi {
+            let ideal_mid = s.first + s.frames / 2;
+            let pick = ideal_mid.clamp(lo, hi - 1);
+            midpoint_shots.insert(pick, (s.shot, s.name.clone()));
+        }
+    }
+
+    ShotPlan {
+        cuts_all,
+        shots_in_range,
+        midpoint_shots,
+    }
+}
+
+fn spawn_video_writers(
+    args: &RenderArgs,
+    pass_video_paths: &[PathBuf],
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_count: usize,
+) -> Result<Vec<Option<VideoWriter>>> {
+    if args.no_video {
+        return Ok((0..pass_video_paths.len()).map(|_| None).collect());
+    }
+    let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+    let concurrent_writers = pass_video_paths.len();
+    let video_cfg = VideoConfig {
+        width,
+        height,
+        fps,
+        frame_count,
+        draft: args.draft,
+        concurrent_writers,
+    };
+    let mut writers = Vec::with_capacity(concurrent_writers);
+    for p_path in pass_video_paths {
+        writers.push(Some(VideoWriter::spawn(p_path, &video_cfg, &resolved_enc)?));
+    }
+    Ok(writers)
+}
+
+fn write_manifest(manifest_path: &Path, report: &RenderReport) -> Result<()> {
+    if let Some(parent) = manifest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(manifest_path, serde_json::to_string_pretty(report)?)?;
+    Ok(())
+}
+
+pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
+    let started = Instant::now();
+    validate_msaa(args.msaa)?;
+    let depth_range = parse_depth_range(args.depth_range.as_deref())?;
+    let depth_range_json = depth_range.map(|(n, f)| [n, f]);
+    if args.quad_view && args.still.is_none() {
+        bail!("--quad-view requires --still <frame>");
+    }
+
+    let passes = resolve_passes(args.pass, args.passes.clone());
+    let is_multi_pass = passes.len() > 1;
+    let solo_clean = !is_multi_pass && passes[0].is_clean();
+
+    let scene_name = args.scene.display().to_string();
+    let scene_source = std::fs::read_to_string(&args.scene)
+        .with_context(|| format!("failed to read scene file {scene_name}"))?;
+    if is_multi_pass
+        && passes.contains(&RenderPass::Clean)
+        && (scene_source.contains(".clean")
+            || scene_source.contains("[\"clean\"]")
+            || scene_source.contains("['clean']"))
+    {
+        eprintln!(
+            "warning: --passes ...,clean evaluates Luau once (beat.clean=false) and filters groups 2..=10 on GPU/CPU; use standalone --pass clean if the scene branches on beat.clean"
+        );
+    }
+    let scene_sha256 = sha256_bytes(scene_source.as_bytes());
+    let scene_root = match args.scene.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let registry = Arc::new(AssetRegistry::new(scene_root, args.assets_dir.clone()));
+    let mut rt =
+        SceneRuntime::load_source_with_registry(&scene_name, &scene_source, Arc::clone(&registry))?;
+    let fps = rt.info.fps;
+    let scene_stem = args
+        .scene
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene");
+
+    let width = args.width.unwrap_or(if args.draft { 960 } else { 1920 });
+    let height = args.height.unwrap_or(if args.draft { 540 } else { 1080 });
+    validate_resolution(width, height, true)?;
+
+    if let Some(still_frame) = args.still {
+        return run_still_mode(
+            &StillRequest {
+                args: &args,
+                scene_stem,
+                scene_sha256,
+                still_frame,
+                width,
+                height,
+                passes: &passes,
+                is_multi_pass,
+                solo_clean,
+                depth_range,
+                started,
+            },
+            &mut rt,
+            &registry,
+        );
+    }
+
+    let (start_frame, count, range_suffix) = resolve_frame_range(&args, &rt)?;
+    let effective_jobs = resolve_jobs(args.jobs, count)?;
+    let paths = resolve_render_paths(&args, scene_stem, &passes, is_multi_pass, &range_suffix);
+    let shot_plan = plan_shots(&rt, start_frame, start_frame + count);
+
+    let want_sheet = args.contact_sheet || args.draft;
+    let cut_strip = args
+        .cuts
+        .then(|| CutStripCollector::new(start_frame, count, &shot_plan.cuts_all, width, height));
+    let will_write_cuts = cut_strip.as_ref().is_some_and(CutStripCollector::has_cuts);
+
+    // Check overwrite protection BEFORE launching renderer or ffmpeg.
+    let mut guarded_paths: Vec<&Path> = vec![paths.manifest_path.as_path()];
+    if !args.no_video {
+        for p in &paths.pass_video_paths {
+            guarded_paths.push(p.as_path());
+        }
+    }
+    if want_sheet {
+        guarded_paths.push(paths.sheet_out_path.as_path());
+    }
+    if will_write_cuts {
+        guarded_paths.push(paths.cuts_out_path.as_path());
+    }
+    check_no_overwrite(&guarded_paths, args.force)?;
+
+    let mut renderer =
+        FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
+    let adapter = renderer.adapter_info().clone();
+    let zero_copy = renderer.is_zero_copy_readback();
+    let msaa = renderer.msaa_samples();
+
+    let sheet = want_sheet.then(|| {
+        ContactSheetCollector::new(
+            start_frame,
+            count,
+            &shot_plan.shots_in_range,
+            args.sheet_mode,
+            width,
+            height,
+        )
+    });
+    let writers = spawn_video_writers(&args, &paths.pass_video_paths, width, height, fps, count)?;
+    let encoder_used = writers
+        .first()
+        .and_then(|w| w.as_ref())
+        .map(|w| w.encoder().to_string());
+
+    let eval_pass = if solo_clean {
+        RenderPass::Clean
+    } else {
+        RenderPass::Guide
+    };
+    let frame_bytes = (width as usize) * (height as usize) * 4;
+    let mut framing_records: Vec<ShotFraming> = Vec::with_capacity(shot_plan.midpoint_shots.len());
+    let mut sink = FrameSink::new(writers, sheet, cut_strip, frame_bytes, fps);
+
+    let seq_cfg = SequenceConfig {
+        scene_name: &scene_name,
+        scene_source: &scene_source,
+        registry: &registry,
+        midpoint_shots: &shot_plan.midpoint_shots,
+        passes: &passes,
+        eval_pass,
+        width,
+        height,
+        start_frame,
+        count,
+        effective_jobs,
+        guides: args.guides,
+        depth_range,
+    };
+    run_sequence(
+        &mut renderer,
+        &mut rt,
+        &mut sink,
+        &seq_cfg,
+        &mut framing_records,
+    )?;
+
+    let (pass_outputs, sheet_path, cuts_path) = sink.finish(
+        &passes,
+        &paths.pass_video_paths,
+        &paths.sheet_out_path,
+        &paths.cuts_out_path,
+    )?;
+
+    framing_records.sort_by_key(|f| f.shot);
+    let (retained_meshes, models_loaded) = registry.retained_summary();
+
+    let report = RenderReport {
+        ok: true,
+        scene: rt.path,
+        scene_sha256,
+        pass: pass_outputs[0].pass.clone(),
+        width,
+        height,
+        fps,
+        start_frame,
+        frame_count: count,
+        jobs: effective_jobs,
+        msaa,
+        guides: args.guides,
+        depth_range: depth_range_json,
+        zero_copy_readback: zero_copy,
+        encoder: encoder_used,
+        adapter,
+        video_path: pass_outputs[0].video_path.clone(),
+        video_sha256: pass_outputs[0].video_sha256.clone(),
+        still_path: None,
+        contact_sheet_path: sheet_path.as_ref().map(|p| p.display().to_string()),
+        cuts_path: cuts_path.as_ref().map(|p| p.display().to_string()),
+        manifest_path: Some(paths.manifest_path.display().to_string()),
+        video: pass_outputs[0].video.clone(),
+        pass_outputs,
+        framing: framing_records,
+        retained_meshes,
+        models_loaded,
+        elapsed_seconds: started.elapsed().as_secs_f64(),
+    };
+
+    write_manifest(&paths.manifest_path, &report)?;
+    emit_render_report(&report, args.json);
+    Ok(())
+}
+
+fn resolve_frame_range(args: &RenderArgs, rt: &SceneRuntime) -> Result<(usize, usize, String)> {
+    if let Some(shot_num) = args.shot {
+        if args.start.is_some() || args.frames.is_some() {
+            bail!("specify either --shot or --start/--frames, not both");
+        }
+        if shot_num == 0 || shot_num > rt.info.shots.len() {
+            bail!("--shot {shot_num} out of range 1..={}", rt.info.shots.len());
+        }
+        let s = &rt.info.shots[shot_num - 1];
+        Ok((s.first, s.frames, format!("-shot{shot_num:02}")))
+    } else {
+        let start = args.start.unwrap_or(0);
+        if start >= rt.info.total_frames {
+            bail!(
+                "--start {start} outside film range 0..{}",
+                rt.info.total_frames
+            );
+        }
+        let remaining = rt.info.total_frames - start;
+        let count = args.frames.unwrap_or(remaining);
+        if count == 0 || count > remaining {
+            bail!("--frames {count} outside remaining range 1..={remaining}");
+        }
+        let sfx = if start == 0 && count == rt.info.total_frames {
+            String::new()
+        } else {
+            format!("-f{start}-{}", start + count - 1)
+        };
+        Ok((start, count, sfx))
+    }
+}
+
+pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
+    if json {
+        if let Ok(s) = serde_json::to_string_pretty(report) {
+            println!("{s}");
+        }
+        return;
+    }
+    println!(
+        "{} | {}x{} {} | {} frame(s) | jobs={} | msaa={} | {:.2}s | zero_copy={}",
+        report.adapter.name,
+        report.width,
+        report.height,
+        report.pass,
+        report.frame_count,
+        report.jobs,
+        report.msaa,
+        report.elapsed_seconds,
+        report.zero_copy_readback
+    );
+    if let Some(ref enc) = report.encoder {
+        println!("  enc:   {enc}");
+    }
+    if report.pass_outputs.len() > 1 {
+        for po in &report.pass_outputs {
+            if let Some(ref p) = po.video_path {
+                println!("  video [{}]: {p}", po.pass);
+            }
+            if let Some(ref p) = po.still_path {
+                println!("  still [{}]: {p}", po.pass);
+            }
+        }
+    } else {
+        if let Some(ref p) = report.video_path {
+            println!("  video: {p}");
+        }
+        if let Some(ref p) = report.still_path {
+            println!("  still: {p}");
+        }
+    }
+    if let Some(ref p) = report.contact_sheet_path {
+        println!("  sheet: {p}");
+    }
+    if let Some(ref p) = report.cuts_path {
+        println!("  cuts:  {p}");
+    }
+}

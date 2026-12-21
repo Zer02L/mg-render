@@ -82,6 +82,31 @@ fn cofactor3(m: mat4x4<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
 }
 
+fn is_hidden_in_clean(group: u32) -> bool {
+    return ((u.settings.w & 2u) != 0u) && (group >= 2u) && (group <= 10u);
+}
+
+fn should_reject_shadow_tri(group: u32, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> bool {
+    let gy = u.extra.x;
+    let min_y = min(a.y, min(b.y, c.y));
+    let max_y = max(a.y, max(b.y, c.y));
+    let sa = cast_shadow(a);
+    let sb = cast_shadow(b);
+    let sc = cast_shadow(c);
+    var reject = (group <= 1u) || (group == 10u) || (group == 11u) || (group == 13u)
+        || (max_y > gy + 12.0) || (max_y < gy + 0.015) || (min_y < gy - 1.0);
+    reject = reject
+        || (dot(sa - u.origin.xyz, u.forward.xyz) < u.forward.w)
+        || (dot(sb - u.origin.xyz, u.forward.xyz) < u.forward.w)
+        || (dot(sc - u.origin.xyz, u.forward.xyz) < u.forward.w);
+    return reject;
+}
+
+fn apply_lighting(col: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
+    return col * shade + vec3<f32>(3.0, 5.0, 8.0);
+}
+
 fn unpack_color(k: u32) -> vec3<f32> {
     return vec3<f32>(
         f32((k >> 16u) & 255u),
@@ -221,7 +246,7 @@ fn vs_surface(
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one geometry upload.
-    if (((u.settings.w & 2u) != 0u) && (tri.group >= 2u) && (tri.group <= 10u)) {
+    if (is_hidden_in_clean(tri.group)) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         out.rgb = vec3<f32>(0.0);
         return out;
@@ -230,19 +255,7 @@ fn vs_surface(
     if (u.settings.y != 0u) {
         out.group = 0u;
         out.rgb = vec3<f32>(74.0, 73.0, 76.0);
-        let gy = u.extra.x;
-        let min_y = min(tri.a.y, min(tri.b.y, tri.c.y));
-        let max_y = max(tri.a.y, max(tri.b.y, tri.c.y));
-        let sa = cast_shadow(tri.a);
-        let sb = cast_shadow(tri.b);
-        let sc = cast_shadow(tri.c);
-        var reject = (tri.group <= 1u) || (tri.group == 10u) || (tri.group == 11u) || (tri.group == 13u)
-            || (max_y > gy + 12.0) || (max_y < gy + 0.015) || (min_y < gy - 1.0);
-        reject = reject
-            || (dot(sa - u.origin.xyz, u.forward.xyz) < u.forward.w)
-            || (dot(sb - u.origin.xyz, u.forward.xyz) < u.forward.w)
-            || (dot(sc - u.origin.xyz, u.forward.xyz) < u.forward.w);
-        if (reject) {
+        if (should_reject_shadow_tri(tri.group, tri.a, tri.b, tri.c)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
             out.position = project(cast_shadow(p));
@@ -257,8 +270,7 @@ fn vs_surface(
         out.normal = n;
         var col = unpack_color(tri.color);
         if (tri.color < 0x01000000u) {
-            let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
-            col = col * shade + vec3<f32>(3.0, 5.0, 8.0);
+            col = apply_lighting(col, n);
         }
         out.rgb = col;
     }
@@ -287,7 +299,7 @@ fn vs_instanced(
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one upload.
-    if (((u.settings.w & 2u) != 0u) && (inst.group >= 2u) && (inst.group <= 10u)) {
+    if (is_hidden_in_clean(inst.group)) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         out.rgb = vec3<f32>(0.0);
         return out;
@@ -309,20 +321,7 @@ fn vs_instanced(
     if (u.settings.y != 0u) {
         out.group = 0u;
         out.rgb = vec3<f32>(74.0, 73.0, 76.0);
-        let gy = u.extra.x;
-        let min_y = min(wa.y, min(wb.y, wc.y));
-        let max_y = max(wa.y, max(wb.y, wc.y));
-        let sa = cast_shadow(wa);
-        let sb = cast_shadow(wb);
-        let sc = cast_shadow(wc);
-        var reject = ((inst.flags & 2u) == 0u)
-            || (inst.group <= 1u) || (inst.group == 10u) || (inst.group == 11u) || (inst.group == 13u)
-            || (max_y > gy + 12.0) || (max_y < gy + 0.015) || (min_y < gy - 1.0);
-        reject = reject
-            || (dot(sa - u.origin.xyz, u.forward.xyz) < u.forward.w)
-            || (dot(sb - u.origin.xyz, u.forward.xyz) < u.forward.w)
-            || (dot(sc - u.origin.xyz, u.forward.xyz) < u.forward.w);
-        if (reject) {
+        if (((inst.flags & 2u) == 0u) || should_reject_shadow_tri(inst.group, wa, wb, wc)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
             out.position = project(cast_shadow(p));
@@ -356,8 +355,7 @@ fn vs_instanced(
         }
         let is_ink = tint_ink || (!override_col && tri.color >= 0x01000000u);
         if (!is_ink) {
-            let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
-            col = col * shade + vec3<f32>(3.0, 5.0, 8.0);
+            col = apply_lighting(col, n);
         }
         out.rgb = col;
     }
@@ -367,25 +365,11 @@ fn vs_instanced(
 @fragment
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
-    // Evaluate screen-space derivatives in uniform control flow for ground grid and wireframe.
-    let size = vec2<f32>(u.horizon.w, u.zenith.w);
-    let pix = v.position.xy - 0.5 - 0.5 * size;
-    let wp = u.origin.xyz
-        + u.forward.xyz * z
-        + u.horizontal.xyz * (pix.x * z / u.horizontal.w)
-        - u.vertical.xyz * (pix.y * z / u.horizontal.w);
-    let grid_fw = max(fwidth(wp.xz), vec2<f32>(1e-5));
-    let wire_fw = max(fwidth(v.weights), vec3<f32>(1e-6));
-
-    var haze = z / (z + u.vertical.w);
-    haze = haze * haze * (2.0 - haze);
-    if (v.group == 0u) {
-        haze = clamp(1.7 * haze, 0.0, 1.0);
-    }
-
     let pass_id = u.settings.x;
+
     if (pass_id == 1u) {
-        // Screen-space anti-aliased wireframe with hidden-line removal.
+        // Uniform control flow: fwidth only runs for the wireframe pass.
+        let wire_fw = max(fwidth(v.weights), vec3<f32>(1e-6));
         let w = v.weights / wire_fw;
         let d = min(w.x, min(w.y, w.z));
         let actor = (v.group >= 2u) && (v.group <= 9u);
@@ -433,9 +417,24 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     var surf_rgb = v.rgb;
-    if (u.settings.y == 0u && v.group == 0u && u.extra.y > 0.0) {
-        let g = ground_grid_factor(wp.xz, grid_fw, u.extra.y);
-        surf_rgb = mix(surf_rgb, surf_rgb * 0.62, g);
+    if (u.settings.y == 0u && u.extra.y > 0.0) {
+        // Compute derivatives in uniform control flow before branching on non-uniform `v.group`.
+        let size = vec2<f32>(u.horizon.w, u.zenith.w);
+        let pix = v.position.xy - 0.5 - 0.5 * size;
+        let wp = u.origin.xyz
+            + u.forward.xyz * z
+            + u.horizontal.xyz * (pix.x * z / u.horizontal.w)
+            - u.vertical.xyz * (pix.y * z / u.horizontal.w);
+        let grid_fw = max(fwidth(wp.xz), vec2<f32>(1e-5));
+        if (v.group == 0u) {
+            let g = ground_grid_factor(wp.xz, grid_fw, u.extra.y);
+            surf_rgb = mix(surf_rgb, surf_rgb * 0.62, g);
+        }
+    }
+    var haze = z / (z + u.vertical.w);
+    haze = haze * haze * (2.0 - haze);
+    if (v.group == 0u) {
+        haze = clamp(1.7 * haze, 0.0, 1.0);
     }
     let final_rgb = clamp(floor(mix(surf_rgb, u.horizon.rgb, haze)) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(apply_guides(final_rgb, v.position.xy), 1.0);

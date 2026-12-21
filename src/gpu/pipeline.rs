@@ -1,0 +1,255 @@
+use std::num::NonZeroU64;
+
+use crate::scene::{CameraUniforms, InstanceData, MeshTriangle, Triangle};
+
+pub(crate) struct PipelineSet {
+    pub(crate) sky: wgpu::RenderPipeline,
+    pub(crate) surface: wgpu::RenderPipeline,
+    pub(crate) instanced: wgpu::RenderPipeline,
+}
+
+pub(crate) struct PipelineSpec<'a> {
+    pub(crate) pipeline_layout: &'a wgpu::PipelineLayout,
+    pub(crate) instanced_pl: &'a wgpu::PipelineLayout,
+    pub(crate) shader: &'a wgpu::ShaderModule,
+    pub(crate) color_format: wgpu::TextureFormat,
+    pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) sample_count: u32,
+    pub(crate) tag: &'a str,
+}
+
+struct SinglePipelineArgs<'a> {
+    label: String,
+    layout: &'a wgpu::PipelineLayout,
+    shader: &'a wgpu::ShaderModule,
+    vs_entry: &'a str,
+    fs_entry: &'a str,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+    sample_count: u32,
+}
+
+fn build_pipeline(device: &wgpu::Device, args: SinglePipelineArgs<'_>) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&args.label),
+        layout: Some(args.layout),
+        vertex: wgpu::VertexState {
+            module: args.shader,
+            entry_point: Some(args.vs_entry),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: args.shader,
+            entry_point: Some(args.fs_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: args.color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: args.depth_format,
+            depth_write_enabled: Some(args.depth_write),
+            depth_compare: Some(args.depth_compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: args.sample_count,
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn create_pipelines(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> PipelineSet {
+    let sky = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("sky-pipeline-{}", spec.tag),
+            layout: spec.pipeline_layout,
+            shader: spec.shader,
+            vs_entry: "vs_sky",
+            fs_entry: "fs_sky",
+            color_format: spec.color_format,
+            depth_format: spec.depth_format,
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            sample_count: spec.sample_count,
+        },
+    );
+    let surface = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("surface-pipeline-{}", spec.tag),
+            layout: spec.pipeline_layout,
+            shader: spec.shader,
+            vs_entry: "vs_surface",
+            fs_entry: "fs_surface",
+            color_format: spec.color_format,
+            depth_format: spec.depth_format,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            sample_count: spec.sample_count,
+        },
+    );
+    let instanced = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("instanced-pipeline-{}", spec.tag),
+            layout: spec.instanced_pl,
+            shader: spec.shader,
+            vs_entry: "vs_instanced",
+            fs_entry: "fs_surface",
+            color_format: spec.color_format,
+            depth_format: spec.depth_format,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            sample_count: spec.sample_count,
+        },
+    );
+    PipelineSet {
+        sky,
+        surface,
+        instanced,
+    }
+}
+
+pub(crate) fn create_bind_group_layouts(
+    device: &wgpu::Device,
+) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+    let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<CameraUniforms>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<Triangle>() as u64),
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let instanced_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("instanced-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<MeshTriangle>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<InstanceData>() as u64),
+                },
+                count: None,
+            },
+        ],
+    });
+
+    (scene_bgl, instanced_bgl)
+}
+
+pub(crate) fn create_target_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+pub(crate) fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    tri_buf: &wgpu::Buffer,
+    label: &str,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: tri_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+pub(crate) fn make_instanced_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    mesh_tri_buf: &wgpu::Buffer,
+    instance_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("bg-instanced"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: mesh_tri_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: instance_buf.as_entire_binding(),
+            },
+        ],
+    })
+}

@@ -1,0 +1,110 @@
+# `mg-render` Architecture
+
+This document maps the refactored module layout, core dataflow, GPU/shader invariants, and extension recipes for `mg-render`.
+
+## High-Level Dataflow
+
+```mermaid
+flowchart LR
+    Luau["Luau Scene (.luau)"] --> RT["lua_rt::SceneRuntime\n(sandboxed mlua VM)"]
+    RT -->|"LocalAssetCache\n(per-VM handle cache)"| Assets["assets::AssetRegistry\n(retained meshes + .glb)"]
+    RT --> Scene["scene::SceneData\n(Triangle + SceneInstance)"]
+    Scene --> Telemetry["telemetry::analyze_frame_framing"]
+    Scene --> GPU["gpu::HeadlessRenderer\n(wgpu Vulkan/Metal/DX12)"]
+    Scene --> CPU["cpu_raster::CpuRasterizer\n(pure-Rust reversed-Z)"]
+    Assets --> GPU
+    Assets --> CPU
+    GPU -->|"FrameConsumer\n(triple-buffered FIFO)"| Sink["commands::render::sink::FrameSink"]
+    CPU --> Sink
+    Sink --> Video["video::VideoWriter\n(ffmpeg + ffprobe)"]
+    Sink --> Inspect["inspect\n(PNG / sheet / cuts / quad)"]
+```
+
+## Module Map
+
+The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, keeping dead-code checks strict and build units minimal.
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | Startup (`DISABLE_MANGOHUD=1` on Linux), module declarations, `commands::run()`, crate-level ABI/WGSL/example sanity tests. |
+| `src/cli.rs` | `clap` CLI definition for all 8 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`). |
+| `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
+| `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
+| `src/shader/preview.wgsl` | Unified 6-pass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) with shared clean-filter/shadow/lighting helpers and uniform-flow `fwidth`. |
+| `src/scene/mod.rs` | `SceneData` state, `push_instance`, shared `push_mesh_instance` (anchor & auto-scale), camera/sky setup, and `CameraUniforms` builder. |
+| `src/scene/types.rs` | Semantic `group` IDs, buffer caps, `MeshId`, GPU-aligned structs (`Triangle`, `MeshTriangle`, `InstanceData`, `CameraUniforms`), `RenderPass`, octahedral normal codec, `cofactor_mat3`, and typed primitive parameter structs. |
+| `src/scene/math.rs` | `Frame`, `look_at_basis`, `rx`/`ry`/`rz`, color/noise helpers, `smoothstep`, `ease_in_out`, `ease_spring`, `aabb_corners`. |
+| `src/scene/primitives.rs` | `tri`, `quad`, `box_prim`, `ball`, `tube`, `cylinder`, `cone`, `model`, `arrow`, `beam`, `capsule` (stack-allocated rings), `mannequin`, `ground`. |
+| `src/assets/mod.rs` | `AssetRegistry`, `LocalAssetCache` (per-VM lock-free cache), `MeshHandle`, `ModelAnchor`, `ModelOpts`, `GlbMeta`, path-traversal sandbox. |
+| `src/assets/primitives.rs` | Retained unit primitive builders (`box`, `sphere`, `cylinder`, `cone`), AABB, and telemetry point sampling. |
+| `src/assets/glb.rs` | Binary `.glb` parser (node hierarchy, flat/smooth normals, strips/fans, vertex colors, `KHR_draco_mesh_compression` rejection, base64 data URIs), split into attribute reading, triangle emission, and triangulation helpers. |
+| `src/assets/glb_tests.rs` | Unit tests for octahedral normal round-trip, smooth/flat GLB loading, negative-scale hierarchy, Draco/external URI rejection, symlink sandbox, and anchor math. |
+| `src/lua_rt/mod.rs` | `SceneRuntime`, `GuardState`, `EvalFrameConfig`, `PreparedFrame`, binary-search `shot_for_frame`, `evaluate_frame`, `validate`, error hints. |
+| `src/lua_rt/convert.rs` | `LuaBasis`, `LuaFrame`, value converters, dual-arity `split_frame_pos_args`, `parse_model_opts`. |
+| `src/lua_rt/bindings.rs` | All `scene:*` Luau method bindings forwarding into `SceneData` using typed spec structs. |
+| `src/lua_rt/stdlib.rs` | Luau globals (`GROUND`..`BACKDROP`, `vec`, `rx`/`ry`/`rz`, `frame`, easing curves, `look_at`, `catmull_rom`, `cam_orbit`, `cam_dolly`, `cam_handheld`). |
+| `src/lua_rt/tests.rs` | Unit tests for Luau sandboxing, hints, math edge cases, NaN guards, mid-shot errors, primitives, and model option validation. |
+| `src/gpu/mod.rs` | Re-exports for the headless `wgpu` backend. |
+| `src/gpu/probe.rs` | `PREVIEW_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
+| `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), target textures, bind group builders. |
+| `src/gpu/batch.rs` | `InstanceBatcher` (already-sorted fast path, counting sort, fallback sort, shared run emitter) and `grow_storage_buffer`. |
+| `src/gpu/readback.rs` | `FrameConsumer`, `FrameTag`, `RING_SIZE`, row-alignment helpers, and triple-buffered FIFO `ReadbackRing`. |
+| `src/gpu/renderer.rs` | `HeadlessRenderer`, adapter selection, MSAA/target/buffer setup helpers, retained mesh sync, and `submit_pass`/`flush`. |
+| `src/cpu_raster/mod.rs` | `CpuRasterizer`, solid/row-constant sky fill, shadow dispatch, conservative AABB frustum culling for instances. |
+| `src/cpu_raster/raster.rs` | `FrameContext`, near-plane Sutherland-Hodgman clipping, triangle setup, and pass dispatch. |
+| `src/cpu_raster/passes.rs` | Tight monomorphic per-pass raster loops (`matte`, `depth`, `normal`, `wire`, `guide`). |
+| `src/cpu_raster/shading.rs` | Ground shadows, procedural meter grid, matte palette, lighting, wire colors, camera-space normal packing, O(W+H) `apply_guides` with reference test. |
+| `src/inspect/mod.rs` | Public re-exports for PNG inspection helpers. |
+| `src/inspect/png_io.rs` | PNG decoding/encoding, aspect-preserving `tile_dimensions`, `fast_image_resize` helper. |
+| `src/inspect/hud.rs` | `font8x8` HUD badge drawing, tile blitting, canvas fill. |
+| `src/inspect/diff.rs` | Pixel diff stats and optional heatmap generation (branchless stats-only fast path). |
+| `src/inspect/sheets.rs` | `SheetMode`, `write_quad_view_png`, `ContactSheetCollector` (binary-search target lookup), `CutStripCollector`. |
+| `src/video/mod.rs` | Re-exports and encoder-parsing / thread-cap unit tests. |
+| `src/video/discover.rs` | `HwAccel`, `ffmpeg`/`ffprobe` discovery (incl. `/nix/store`), VAAPI device lookup, encoder flags, 1-frame HW probing and fallback. |
+| `src/video/writer.rs` | `VideoConfig`, `VideoWriter` (piped stdin writer thread, buffer recycling, bounded stderr capture, safe `Drop` cleanup). |
+| `src/video/probe.rs` | `VideoProbeMeta` and fast header-first `ffprobe` validation (1 video stream, 0 audio, `h264`, `bt709`, exact frame count). |
+| `src/commands/mod.rs` | CLI dispatch and shared validation/path helpers (`validate_msaa`, `validate_resolution`, `check_no_overwrite`, `sidecar_path`, `resolve_jobs`). |
+| `src/commands/basic.rs` | `doctor`, `list`, `new`, `validate`, `info`, `diff`. |
+| `src/commands/inspect_glb.rs` | `inspect-glb` metadata inspection and optional single/quad-view preview PNG. |
+| `src/commands/render/mod.rs` | `render` orchestration, shot planning, path resolution, writer spawning, manifest writing, reporting. |
+| `src/commands/render/still.rs` | `StillRequest` and `run_still_mode` (single-frame still and 2×2 quad-view rendering). |
+| `src/commands/render/backend.rs` | `FrameRenderer` (`Gpu` or `Cpu` fallback), `uniforms_for_pass`, single-frame multi-pass helper. |
+| `src/commands/render/sink.rs` | `FrameSink` (implements `FrameConsumer` without `RefCell`), contact sheet/cut strip capture, and writer teardown. |
+| `src/commands/render/pipeline.rs` | `SequenceConfig`, single/parallel CPU and GPU render loops with extracted worker loops. |
+| `tests/pixel_regression/` | Single integration test target split into `main.rs`, `common.rs`, `cli.rs`, `passes.rs`, `parity.rs`, `guides.rs`, `shadows.rs`, `video.rs`, `glb.rs`. |
+
+## Critical Invariants
+
+1. **GPU ABI sizes (compile-time asserted in `src/scene/types.rs` and tested in `src/main.rs`):**
+   - `Triangle`: `48 B`
+   - `MeshTriangle`: `64 B`
+   - `InstanceData`: `80 B`
+   - `CameraUniforms`: `144 B`
+   Keep `src/shader/preview.wgsl` struct layouts in lockstep with `src/scene/types.rs`.
+2. **Reversed-Z depth:** Depth buffer clears to `0.0`, compares with `GreaterEqual` (GPU) / `>=` (CPU), and `near` plane maps to `1.0`. Depth attachment uses `StoreOp::Discard`.
+3. **WGSL uniformity for `fwidth`:** `fwidth(v.weights)` runs inside uniform `if (pass_id == 1u)`. `fwidth(wp.xz)` runs inside uniform `if (u.settings.y == 0u && u.extra.y > 0.0)` **before** branching on non-uniform `v.group == 0u`.
+4. **Visual vs. control passes:** `guide`, `clean`, and `wire` (`RenderPass::is_visual()`) receive MSAA (`--msaa 4`) and `--guides`. Control passes (`depth`, `matte`, `normal`) always stay `1×` and uncontaminated by overlays.
+5. **GPU ↔ CPU parity:** `src/cpu_raster/` mirrors `src/shader/preview.wgsl` across all 6 passes, shadows, procedural grid, smooth octahedral normals, barycentric wireframe, and `--guides` (verified by `passes::gpu_vs_cpu_parity_all_passes` and `glb::glb_six_passes_shadows_wire_and_cpu_gpu_parity`).
+6. **Sandboxing:** Luau runs with `sandbox(true)`, `64 MiB` memory limit, and `500 ms` / `500k` step budget. `.glb` paths must be relative with `.glb` extension and canonicalize inside the scene directory or `--assets-dir` (symlinks escaping the root are blocked).
+7. **MSRV & CI:** Edition `2024`, MSRV Rust `1.88`. Every change must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Keep cross-platform `#[cfg(target_os = ...)]` / `#[cfg(unix)]` / `#[cfg(windows)]` guards intact.
+
+## How to Extend
+
+### Adding a New Primitive
+1. Add a typed spec struct (if needed) in `src/scene/types.rs` and the builder method on `SceneData` in `src/scene/primitives.rs` (reuse `push_unit_primitive` for instanced unit meshes).
+2. Add the unit mesh builder variant in `src/assets/primitives.rs` if it uses `PrimitiveKey`.
+3. Register the `scene:<name>` method in `src/lua_rt/bindings.rs` using `split_frame_pos_args`.
+4. Add a unit test in `src/lua_rt/tests.rs` verifying zero degenerate triangles and update `skill/references/luau-api.md`.
+
+### Adding a New CLI Subcommand
+1. Add the variant and args struct in `src/cli.rs`.
+2. Implement the handler in `src/commands/` (reusing `validate_msaa`, `validate_resolution`, and `check_no_overwrite`).
+3. Wire it in `commands::run()` in `src/commands/mod.rs`.
+4. Add an integration test under `tests/pixel_regression/`.
+
+### Running Verification Checks
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

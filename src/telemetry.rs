@@ -49,6 +49,7 @@ impl GroupAccum {
         }
     }
 
+    #[inline]
     fn record_point(&mut self, nx: f32, ny: f32) {
         self.any_in_front = true;
         if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
@@ -98,6 +99,97 @@ impl GroupAccum {
     }
 }
 
+struct FramingAccums {
+    lead: GroupAccum,
+    second: GroupAccum,
+    prop: GroupAccum,
+    min_cam_dist_sq: f32,
+}
+
+impl FramingAccums {
+    fn new() -> Self {
+        Self {
+            lead: GroupAccum::new(),
+            second: GroupAccum::new(),
+            prop: GroupAccum::new(),
+            min_cam_dist_sq: f32::INFINITY,
+        }
+    }
+
+    #[inline]
+    fn add_tris(&mut self, g: u32, count: usize) {
+        match g {
+            group::LEAD => self.lead.tri_count += count,
+            group::SECOND => self.second.tri_count += count,
+            group::PROP => self.prop.tri_count += count,
+            _ => {}
+        }
+    }
+}
+
+struct CameraProjector {
+    origin: Vec3,
+    forward: Vec3,
+    near: f32,
+    right: Vec3,
+    up: Vec3,
+    focal_px: f32,
+    wf: f32,
+    hf: f32,
+    inv_wf: f32,
+    inv_hf: f32,
+}
+
+impl CameraProjector {
+    fn from_uniforms(u: &CameraUniforms) -> Self {
+        let wf = u.horizon[3].max(1.0);
+        let hf = u.zenith[3].max(1.0);
+        Self {
+            origin: Vec3::new(u.origin[0], u.origin[1], u.origin[2]),
+            forward: Vec3::new(u.forward[0], u.forward[1], u.forward[2]),
+            near: u.forward[3],
+            right: Vec3::new(u.horizontal[0], u.horizontal[1], u.horizontal[2]),
+            up: Vec3::new(u.vertical[0], u.vertical[1], u.vertical[2]),
+            focal_px: u.horizontal[3],
+            wf,
+            hf,
+            inv_wf: 1.0 / wf,
+            inv_hf: 1.0 / hf,
+        }
+    }
+
+    #[inline]
+    fn record_world_point(
+        &self,
+        v: Vec3,
+        g: u32,
+        is_non_bg: bool,
+        has_target: bool,
+        accums: &mut FramingAccums,
+    ) {
+        let d = v - self.origin;
+        let z = d.dot(self.forward);
+        if z < self.near {
+            return;
+        }
+        if is_non_bg {
+            accums.min_cam_dist_sq = accums.min_cam_dist_sq.min(d.length_squared());
+        }
+        if !has_target {
+            return;
+        }
+        let inv_z = 1.0 / z;
+        let nx = (d.dot(self.right) * self.focal_px * inv_z + 0.5 + 0.5 * self.wf) * self.inv_wf;
+        let ny = (-d.dot(self.up) * self.focal_px * inv_z + 0.5 + 0.5 * self.hf) * self.inv_hf;
+        match g {
+            group::LEAD => accums.lead.record_point(nx, ny),
+            group::SECOND => accums.second.record_point(nx, ny),
+            group::PROP => accums.prop.record_point(nx, ny),
+            _ => {}
+        }
+    }
+}
+
 #[inline]
 fn round3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
@@ -112,60 +204,23 @@ pub fn analyze_frame_framing(
     instances: &[SceneInstance],
     registry: &AssetRegistry,
 ) -> ShotFraming {
-    let origin = Vec3::new(u.origin[0], u.origin[1], u.origin[2]);
-    let forward = Vec3::new(u.forward[0], u.forward[1], u.forward[2]);
-    let near = u.forward[3];
-    let right = Vec3::new(u.horizontal[0], u.horizontal[1], u.horizontal[2]);
-    let focal_px = u.horizontal[3];
-    let up = Vec3::new(u.vertical[0], u.vertical[1], u.vertical[2]);
-    let wf = u.horizon[3].max(1.0);
-    let hf = u.zenith[3].max(1.0);
-
-    let mut lead = GroupAccum::new();
-    let mut second = GroupAccum::new();
-    let mut prop = GroupAccum::new();
-    let mut min_cam_dist = f32::INFINITY;
+    let proj = CameraProjector::from_uniforms(u);
+    let mut accums = FramingAccums::new();
 
     for tri in tris {
         let g = tri.group;
         let is_non_bg = g != group::GROUND && g != group::BACKDROP;
         let has_target = matches!(g, group::LEAD | group::SECOND | group::PROP);
-        match g {
-            group::LEAD => lead.tri_count += 1,
-            group::SECOND => second.tri_count += 1,
-            group::PROP => prop.tri_count += 1,
-            _ => {}
-        }
+        accums.add_tris(g, 1);
         if !has_target && !is_non_bg {
             continue;
         }
-
-        let verts = [
+        for v in [
             Vec3::from_array(tri.a),
             Vec3::from_array(tri.b),
             Vec3::from_array(tri.c),
-        ];
-        for v in verts {
-            let d = v - origin;
-            let z = d.dot(forward);
-            if z < near {
-                continue;
-            }
-            if is_non_bg {
-                min_cam_dist = min_cam_dist.min(d.length());
-            }
-            if !has_target {
-                continue;
-            }
-            let inv_z = 1.0 / z;
-            let nx = (d.dot(right) * focal_px * inv_z + 0.5 + 0.5 * wf) / wf;
-            let ny = (-d.dot(up) * focal_px * inv_z + 0.5 + 0.5 * hf) / hf;
-            match g {
-                group::LEAD => lead.record_point(nx, ny),
-                group::SECOND => second.record_point(nx, ny),
-                group::PROP => prop.record_point(nx, ny),
-                _ => {}
-            }
+        ] {
+            proj.record_world_point(v, g, is_non_bg, has_target, &mut accums);
         }
     }
 
@@ -175,12 +230,7 @@ pub fn analyze_frame_framing(
             let g = inst.data.group;
             let is_non_bg = g != group::GROUND && g != group::BACKDROP;
             let has_target = matches!(g, group::LEAD | group::SECOND | group::PROP);
-            match g {
-                group::LEAD => lead.tri_count += inst.tri_count as usize,
-                group::SECOND => second.tri_count += inst.tri_count as usize,
-                group::PROP => prop.tri_count += inst.tri_count as usize,
-                _ => {}
-            }
+            accums.add_tris(g, inst.tri_count as usize);
             if !has_target && !is_non_bg {
                 continue;
             }
@@ -188,45 +238,29 @@ pub fn analyze_frame_framing(
             let model = Mat4::from_cols_array_2d(&inst.data.model);
 
             if is_non_bg && model.determinant().abs() > 1e-12 {
-                let local_cam = model.inverse().transform_point3(origin);
+                let local_cam = model.inverse().transform_point3(proj.origin);
                 let closest_local = local_cam.clamp(mesh.aabb_min, mesh.aabb_max);
                 let closest_world = model.transform_point3(closest_local);
-                let d = closest_world - origin;
-                if d.dot(forward) >= near {
-                    min_cam_dist = min_cam_dist.min(d.length());
+                let d = closest_world - proj.origin;
+                if d.dot(proj.forward) >= proj.near {
+                    accums.min_cam_dist_sq = accums.min_cam_dist_sq.min(d.length_squared());
                 }
             }
 
             for &lp in &mesh.telemetry_points {
                 let wp = model.transform_point3(lp);
-                let d = wp - origin;
-                let z = d.dot(forward);
-                if z < near {
-                    continue;
-                }
-                if is_non_bg {
-                    min_cam_dist = min_cam_dist.min(d.length());
-                }
-                if !has_target {
-                    continue;
-                }
-                let inv_z = 1.0 / z;
-                let nx = (d.dot(right) * focal_px * inv_z + 0.5 + 0.5 * wf) / wf;
-                let ny = (-d.dot(up) * focal_px * inv_z + 0.5 + 0.5 * hf) / hf;
-                match g {
-                    group::LEAD => lead.record_point(nx, ny),
-                    group::SECOND => second.record_point(nx, ny),
-                    group::PROP => prop.record_point(nx, ny),
-                    _ => {}
-                }
+                proj.record_world_point(wp, g, is_non_bg, has_target, &mut accums);
             }
         }
     }
 
-    let lead_b = lead.finish();
-    let second_b = second.finish();
-    let prop_b = prop.finish();
-    let min_dist = min_cam_dist.is_finite().then(|| round3(min_cam_dist));
+    let lead_b = accums.lead.finish();
+    let second_b = accums.second.finish();
+    let prop_b = accums.prop.finish();
+    let min_dist = accums
+        .min_cam_dist_sq
+        .is_finite()
+        .then(|| round3(accums.min_cam_dist_sq.sqrt()));
 
     let mut notes = Vec::new();
     if let Some(ref b) = lead_b {
