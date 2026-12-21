@@ -239,9 +239,13 @@ impl VideoWriter {
         Ok(())
     }
 
+    pub fn close_stdin(&mut self) {
+        drop(self.tx.take());
+    }
+
     pub fn finish(mut self) -> Result<VideoProbeMeta> {
         self.finished = true;
-        drop(self.tx.take());
+        self.close_stdin();
         let worker_res = self
             .worker
             .take()

@@ -46,6 +46,7 @@ pub(crate) fn run_sequence(
     framing_records: &mut Vec<ShotFraming>,
 ) -> Result<()> {
     match renderer {
+        FrameRenderer::CpuParallel(_) => run_cpu_parallel(sink, cfg, framing_records),
         FrameRenderer::Cpu(_) if cfg.effective_jobs > 1 => {
             run_cpu_parallel(sink, cfg, framing_records)
         }

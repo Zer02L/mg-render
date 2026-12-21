@@ -102,7 +102,7 @@ fn guides_do_not_contaminate_control_passes() {
             "--height",
             "270",
             "--passes",
-            "guide,depth,matte,normal",
+            "guide,depth,matte,normal,edge",
             "--out",
             plain_base.to_str().unwrap(),
         ];
@@ -124,7 +124,7 @@ fn guides_do_not_contaminate_control_passes() {
             "--height",
             "270",
             "--passes",
-            "guide,depth,matte,normal",
+            "guide,depth,matte,normal,edge",
             "--guides",
             "--out",
             guided_base.to_str().unwrap(),
@@ -162,7 +162,7 @@ fn guides_do_not_contaminate_control_passes() {
             "{label}: --guides changed too few guide pixels ({diff_count})"
         );
 
-        for pass in ["depth", "matte", "normal"] {
+        for pass in ["depth", "matte", "normal", "edge"] {
             let (_, _, p_rgba) = decode_png(&tmp.path().join(format!("{label}-plain-{pass}.png")));
             let (_, _, g_rgba) = decode_png(&tmp.path().join(format!("{label}-guided-{pass}.png")));
             assert_eq!(

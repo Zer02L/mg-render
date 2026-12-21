@@ -2,6 +2,7 @@ use glam::{Mat4, Vec3};
 use serde::Serialize;
 
 use crate::assets::AssetRegistry;
+use crate::cpu_raster::rasterize_group_ids;
 use crate::scene::{CameraUniforms, SceneInstance, Triangle, group};
 
 #[derive(Clone, Debug, Serialize)]
@@ -12,6 +13,10 @@ pub struct GroupScreenBounds {
     /// Normalized screen bounding box `[min_x, min_y, max_x, max_y]` in `0.0..=1.0` (clamped).
     pub bbox_norm: Option<[f32; 4]>,
     pub tri_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_coverage_percent: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occluded_percent: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -72,6 +77,8 @@ impl GroupAccum {
                 outside_safe_frame: false,
                 bbox_norm: None,
                 tri_count: self.tri_count,
+                screen_coverage_percent: None,
+                occluded_percent: None,
             });
         }
         let overlaps_screen =
@@ -95,6 +102,8 @@ impl GroupAccum {
             outside_safe_frame,
             bbox_norm,
             tri_count: self.tri_count,
+            screen_coverage_percent: None,
+            occluded_percent: None,
         })
     }
 }
@@ -104,6 +113,8 @@ struct FramingAccums {
     second: GroupAccum,
     prop: GroupAccum,
     min_cam_dist_sq: f32,
+    min_z: f32,
+    max_z: f32,
 }
 
 impl FramingAccums {
@@ -113,6 +124,8 @@ impl FramingAccums {
             second: GroupAccum::new(),
             prop: GroupAccum::new(),
             min_cam_dist_sq: f32::INFINITY,
+            min_z: f32::INFINITY,
+            max_z: f32::NEG_INFINITY,
         }
     }
 
@@ -174,6 +187,8 @@ impl CameraProjector {
         }
         if is_non_bg {
             accums.min_cam_dist_sq = accums.min_cam_dist_sq.min(d.length_squared());
+            accums.min_z = accums.min_z.min(z);
+            accums.max_z = accums.max_z.max(z);
         }
         if !has_target {
             return;
@@ -204,6 +219,18 @@ pub fn analyze_frame_framing(
     instances: &[SceneInstance],
     registry: &AssetRegistry,
 ) -> ShotFraming {
+    analyze_frame_framing_with_depth(shot, name, frame, u, tris, instances, registry).0
+}
+
+pub fn analyze_frame_framing_with_depth(
+    shot: usize,
+    name: &str,
+    frame: usize,
+    u: &CameraUniforms,
+    tris: &[Triangle],
+    instances: &[SceneInstance],
+    registry: &AssetRegistry,
+) -> (ShotFraming, Option<(f32, f32)>) {
     let proj = CameraProjector::from_uniforms(u);
     let mut accums = FramingAccums::new();
 
@@ -242,8 +269,11 @@ pub fn analyze_frame_framing(
                 let closest_local = local_cam.clamp(mesh.aabb_min, mesh.aabb_max);
                 let closest_world = model.transform_point3(closest_local);
                 let d = closest_world - proj.origin;
-                if d.dot(proj.forward) >= proj.near {
+                let z = d.dot(proj.forward);
+                if z >= proj.near {
                     accums.min_cam_dist_sq = accums.min_cam_dist_sq.min(d.length_squared());
+                    accums.min_z = accums.min_z.min(z);
+                    accums.max_z = accums.max_z.max(z);
                 }
             }
 
@@ -254,8 +284,8 @@ pub fn analyze_frame_framing(
         }
     }
 
-    let lead_b = accums.lead.finish();
-    let second_b = accums.second.finish();
+    let mut lead_b = accums.lead.finish();
+    let mut second_b = accums.second.finish();
     let prop_b = accums.prop.finish();
     let min_dist = accums
         .min_cam_dist_sq
@@ -263,6 +293,84 @@ pub fn analyze_frame_framing(
         .then(|| round3(accums.min_cam_dist_sq.sqrt()));
 
     let mut notes = Vec::new();
+    let probe_lead = lead_b.as_ref().is_some_and(|b| b.visible);
+    let probe_second = second_b.as_ref().is_some_and(|b| b.visible);
+    if probe_lead || probe_second {
+        let long_edge = 160.0_f32;
+        let (pw, ph) = if proj.wf >= proj.hf {
+            (
+                160u32,
+                ((proj.hf * long_edge / proj.wf).round() as u32).max(16),
+            )
+        } else {
+            (
+                ((proj.wf * long_edge / proj.hf).round() as u32).max(16),
+                160u32,
+            )
+        };
+        let mut probe_u = *u;
+        probe_u.horizontal[3] =
+            u.horizontal[3] * (pw.max(ph) as f32) / proj.wf.max(proj.hf).max(1.0);
+        probe_u.horizon[3] = pw as f32;
+        probe_u.zenith[3] = ph as f32;
+        let total_px = (pw as usize) * (ph as usize);
+        let mut zbuf_all = vec![0.0_f32; total_px];
+        let mut ids_all = vec![u8::MAX; total_px];
+        let mut zbuf_actor = vec![0.0_f32; total_px];
+        let mut ids_actor = vec![u8::MAX; total_px];
+
+        rasterize_group_ids(
+            pw,
+            ph,
+            &probe_u,
+            tris,
+            instances,
+            registry,
+            None,
+            &mut zbuf_all,
+            &mut ids_all,
+        );
+
+        let mut measure =
+            |bounds: &mut Option<GroupScreenBounds>, gid: u32, label: &str, occ_thresh: f32| {
+                if !bounds.as_ref().is_some_and(|b| b.visible) {
+                    return;
+                }
+                rasterize_group_ids(
+                    pw,
+                    ph,
+                    &probe_u,
+                    tris,
+                    instances,
+                    registry,
+                    Some(gid),
+                    &mut zbuf_actor,
+                    &mut ids_actor,
+                );
+                let target = gid.min(254) as u8;
+                let unoccluded = ids_actor.iter().filter(|&&id| id == target).count();
+                let visible = ids_all.iter().filter(|&&id| id == target).count();
+                let cov = round3(visible as f32 * 100.0 / total_px.max(1) as f32);
+                if let Some(b) = bounds.as_mut() {
+                    b.screen_coverage_percent = Some(cov);
+                    if unoccluded > 0 {
+                        let occ = round3(
+                            (unoccluded.saturating_sub(visible) as f32 * 100.0 / unoccluded as f32)
+                                .clamp(0.0, 100.0),
+                        );
+                        b.occluded_percent = Some(occ);
+                        if unoccluded >= 10 && occ >= occ_thresh {
+                            notes.push(format!(
+                                "{label} {occ:.0}% occluded by foreground geometry on frame {frame}"
+                            ));
+                        }
+                    }
+                }
+            };
+        measure(&mut lead_b, group::LEAD, "LEAD", 50.0);
+        measure(&mut second_b, group::SECOND, "SECOND", 70.0);
+    }
+
     if let Some(ref b) = lead_b {
         if !b.visible {
             notes.push("LEAD not visible in frame".to_string());
@@ -283,14 +391,21 @@ pub fn analyze_frame_framing(
         notes.push(format!("camera very close to geometry ({d:.2}m < 0.25m)"));
     }
 
-    ShotFraming {
-        shot,
-        name: name.to_string(),
-        sample_frame: frame,
-        lead: lead_b,
-        second: second_b,
-        prop: prop_b,
-        min_cam_dist: min_dist,
-        notes,
-    }
+    let depth_bounds =
+        (accums.min_z.is_finite() && accums.max_z.is_finite() && accums.max_z >= accums.min_z)
+            .then_some((accums.min_z, accums.max_z));
+
+    (
+        ShotFraming {
+            shot,
+            name: name.to_string(),
+            sample_frame: frame,
+            lead: lead_b,
+            second: second_b,
+            prop: prop_b,
+            min_cam_dist: min_dist,
+            notes,
+        },
+        depth_bounds,
+    )
 }

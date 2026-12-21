@@ -8,6 +8,18 @@ use crate::scene::{CameraUniforms, RenderPass, SceneInstance, Triangle};
 pub(crate) enum FrameRenderer {
     Gpu(Box<HeadlessRenderer>),
     Cpu(CpuRasterizer),
+    CpuParallel(AdapterReport),
+}
+
+fn cpu_adapter_report() -> AdapterReport {
+    AdapterReport {
+        name: "mg-render CPU Rasterizer".to_string(),
+        backend: "CpuRaster".to_string(),
+        device_type: "Cpu".to_string(),
+        driver: "built-in".to_string(),
+        driver_info: "pure-rust-software".to_string(),
+        is_fallback: true,
+    }
 }
 
 struct VecFrameCollector {
@@ -34,8 +46,33 @@ impl FrameRenderer {
         force_cpu_raster: bool,
         requested_msaa: u32,
     ) -> Self {
+        Self::open_with_jobs(
+            width,
+            height,
+            force_software,
+            force_cpu_raster,
+            requested_msaa,
+            1,
+        )
+    }
+
+    pub(crate) fn open_with_jobs(
+        width: u32,
+        height: u32,
+        force_software: bool,
+        force_cpu_raster: bool,
+        requested_msaa: u32,
+        jobs: usize,
+    ) -> Self {
+        let make_cpu = || {
+            if jobs > 1 {
+                Self::CpuParallel(cpu_adapter_report())
+            } else {
+                Self::Cpu(CpuRasterizer::new(width, height))
+            }
+        };
         if force_cpu_raster {
-            return Self::Cpu(CpuRasterizer::new(width, height));
+            return make_cpu();
         }
         match HeadlessRenderer::new(width, height, force_software, requested_msaa) {
             Ok(gpu) => Self::Gpu(Box::new(gpu)),
@@ -43,7 +80,7 @@ impl FrameRenderer {
                 eprintln!(
                     "warning: no Vulkan adapter available ({err:#}); falling back to built-in CPU rasterizer"
                 );
-                Self::Cpu(CpuRasterizer::new(width, height))
+                make_cpu()
             }
         }
     }
@@ -52,6 +89,7 @@ impl FrameRenderer {
         match self {
             Self::Gpu(r) => r.adapter_info(),
             Self::Cpu(r) => r.adapter_info(),
+            Self::CpuParallel(info) => info,
         }
     }
 
@@ -59,13 +97,14 @@ impl FrameRenderer {
         match self {
             Self::Gpu(r) => r.is_zero_copy_readback(),
             Self::Cpu(r) => r.is_zero_copy_readback(),
+            Self::CpuParallel(_) => true,
         }
     }
 
     pub(crate) fn msaa_samples(&self) -> u32 {
         match self {
             Self::Gpu(r) => r.msaa_samples(),
-            Self::Cpu(_) => 1,
+            Self::Cpu(_) | Self::CpuParallel(_) => 1,
         }
     }
 
@@ -104,6 +143,18 @@ impl FrameRenderer {
                     .collect()
             }
             Self::Cpu(cpu) => {
+                let mut out = Vec::with_capacity(passes.len());
+                for &pass in passes {
+                    let u = uniforms_for_pass(base_uniforms, pass, base_shadow, guides);
+                    out.push(cpu.render_one(&u, triangles, instances, registry)?);
+                }
+                Ok(out)
+            }
+            Self::CpuParallel(_) => {
+                let mut cpu = CpuRasterizer::new(
+                    base_uniforms.horizon[3] as u32,
+                    base_uniforms.zenith[3] as u32,
+                );
                 let mut out = Vec::with_capacity(passes.len());
                 for &pass in passes {
                     let u = uniforms_for_pass(base_uniforms, pass, base_shadow, guides);

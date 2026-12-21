@@ -1,6 +1,6 @@
 ---
 name: mg-render
-description: Create, validate, visually inspect, and render silent 3D motion-guide videos (guide, wire, depth, matte, clean, normal) using the headless `mg-render` Rust/wgpu/Luau engine before spending AI video generation credits.
+description: Create, validate, visually inspect, and render silent 3D motion-guide videos (guide, wire, depth, matte, clean, normal, edge) using the headless `mg-render` Rust/wgpu/Luau engine before spending AI video generation credits.
 ---
 
 # `mg-render` AI Motion-Guide Skill
@@ -27,9 +27,10 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
    Edit **only** `films/my-scene.luau` using [luau-api.md](references/luau-api.md). Assign semantic groups (`GROUND`, `SET`, `PROP`, `LEAD`, `SECOND`, `CROWD`, `FX`, `BACKDROP`) so `--pass matte` and `--pass clean` work automatically, then check timings and errors:
    ```bash
    mg-render info films/my-scene.luau --json
-   mg-render validate films/my-scene.luau [--assets-dir shared_assets] --json
+   mg-render validate films/my-scene.luau [--width 1080 --height 1920] [--assets-dir shared_assets] [--all-frames --jobs 4] [--json]
+   mg-render validate --shader fx.wgsl --json
    ```
-   `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` for exhaustive checks) and emits framing telemetry (`framing[]`: bbox, clipping, safe-frame, `min_cam_dist`). Fix every reported `file:line: message` before rendering.
+   `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` with optional `--jobs N` for exhaustive checks), accepts `--width`/`--height` (or scene-level `width`/`height` fields), emits `suggested_depth_range`, `framing[]` (bbox, clipping, safe-frame, `min_cam_dist`, plus `160×90` CPU occlusion probe `screen_coverage_percent` / `occluded_percent`), and validates custom `postprod` WGSL shaders via `--shader`. All `--json` responses (including errors) include `schema_version: 1`. Fix every reported `file:line: message` before rendering.
 
 4. **Draft visual review & "change one thing at a time" iteration:**
    ```bash
@@ -45,11 +46,11 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
 5. **Final 1080p export & video-model handoff:**
    ```bash
    mg-render render films/my-scene.luau --hw auto \
-     --passes guide,depth,matte,wire,normal \
+     --passes guide,depth,matte,wire,normal,edge \
      --depth-range 1,40 \
      --out renders/my-scene.mp4 --json
    ```
-   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, and `normal` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, and the actual `encoder` used.
+   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, `normal`, and `edge` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `schema_version`, `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, and the actual `encoder` used.
 
    Stop before any paid cloud video generation. Prepare lookdev prompts and the 7-section `[GOAL] / [REFERENCES] / [CONTINUITY] / [TIMED SHOTS] / [VISUAL STYLE] / [AUDIO] / [EXCLUSIONS]` handoff prompt from [workflow.md](references/workflow.md), and report MP4 paths, hashes, shot timings, GPU/CPU adapter, encoder, and export time.
 
@@ -62,5 +63,5 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
 - Prefer `vec(x, y, z)` (or built-in `vector.create(x, y, z)`) for 3D positions/sizes.
 - Use `ink(0xff511b)` for unshaded flat colors (backdrop peaks, stripes, sun disc, gaze arrows).
 - Pass **`--force`** when intentionally replacing an existing `.mp4`, `.json`, or `.png` output.
-- In `scene:model(path, frame_or_pos, opts?)`, paths must be relative `.glb` paths inside the scene directory (or `--assets-dir`); `..`, absolute paths, symlink escapes, external URIs, and `KHR_draco_mesh_compression` are rejected.
+- In `scene:model(path, frame_or_pos, opts?)` and `include("shared/props.luau")`, paths must be relative `.glb` / `.luau` paths inside the scene directory (or `--assets-dir`); `..`, absolute paths, symlink escapes, external URIs, and `KHR_draco_mesh_compression` are rejected. Included modules are cached per VM, depth-limited (`<= 8`), cycle-checked, and recursively frozen read-only.
 - Loops have a 500 ms / 500k-step budget and 64 MiB RAM limit per frame.

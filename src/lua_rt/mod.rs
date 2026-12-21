@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mlua::{Function, Lua, RegistryKey, Table, Value, VmState};
 use serde::Serialize;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use std::time::Instant;
 
 use crate::assets::{AssetRegistry, LocalAssetCache};
 use crate::scene::{CameraUniforms, RenderPass, SceneData, SceneInstance, Triangle};
-use crate::telemetry::{ShotFraming, analyze_frame_framing};
+use crate::telemetry::{ShotFraming, analyze_frame_framing_with_depth};
 
 use bindings::LuaScene;
 use stdlib::register_globals;
@@ -26,6 +27,101 @@ use stdlib::register_globals;
 const LUAU_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const FRAME_TIME_BUDGET_US: u64 = 500_000;
 const FRAME_INTERRUPT_BUDGET: u64 = 500_000;
+const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_INCLUDE_FILE_BYTES: u64 = 1024 * 1024;
+
+struct IncludeState {
+    registry: Arc<AssetRegistry>,
+    cache: HashMap<PathBuf, RegistryKey>,
+    active_stack: Vec<PathBuf>,
+}
+
+struct IncludePopGuard {
+    state: Rc<RefCell<IncludeState>>,
+}
+
+impl Drop for IncludePopGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().active_stack.pop();
+    }
+}
+
+fn freeze_value_tables(val: &Value, visited: &mut HashSet<usize>) -> mlua::Result<()> {
+    if let Value::Table(tbl) = val {
+        let ptr = tbl.to_pointer() as usize;
+        if !visited.insert(ptr) {
+            return Ok(());
+        }
+        for pair in tbl.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            freeze_value_tables(&k, visited)?;
+            freeze_value_tables(&v, visited)?;
+        }
+        tbl.set_readonly(true);
+    }
+    Ok(())
+}
+
+fn register_include(lua: &Lua, registry: Arc<AssetRegistry>) -> Result<()> {
+    let state = Rc::new(RefCell::new(IncludeState {
+        registry,
+        cache: HashMap::new(),
+        active_stack: Vec::new(),
+    }));
+    let include_fn = lua.create_function(move |lua, rel_path: String| {
+        let canon = {
+            let st = state.borrow();
+            let canon = st
+                .registry
+                .resolve_sandboxed_luau_path(&rel_path)
+                .map_err(|e| mlua::Error::runtime(e.to_string()))?;
+            if st.active_stack.contains(&canon) {
+                return Err(mlua::Error::runtime(format!(
+                    "include: cyclic include detected for {rel_path:?}"
+                )));
+            }
+            if let Some(key) = st.cache.get(&canon) {
+                let val: Value = lua.registry_value(key)?;
+                return Ok(val);
+            }
+            if st.active_stack.len() >= MAX_INCLUDE_DEPTH {
+                return Err(mlua::Error::runtime(format!(
+                    "include: depth limit exceeded (MAX_INCLUDE_DEPTH={MAX_INCLUDE_DEPTH})"
+                )));
+            }
+            canon
+        };
+
+        let meta = std::fs::metadata(&canon)
+            .map_err(|e| mlua::Error::runtime(format!("include {rel_path:?}: {e}")))?;
+        if meta.len() > MAX_INCLUDE_FILE_BYTES {
+            return Err(mlua::Error::runtime(format!(
+                "include {rel_path:?}: file size ({} B) exceeds MAX_INCLUDE_FILE_BYTES ({MAX_INCLUDE_FILE_BYTES})",
+                meta.len()
+            )));
+        }
+        let src = std::fs::read_to_string(&canon)
+            .map_err(|e| mlua::Error::runtime(format!("include {rel_path:?}: {e}")))?;
+
+        state.borrow_mut().active_stack.push(canon.clone());
+        let _pop = IncludePopGuard {
+            state: Rc::clone(&state),
+        };
+
+        let val: Value = lua
+            .load(&src)
+            .set_name(&rel_path)
+            .eval()
+            .map_err(|e| mlua::Error::runtime(format_luau_error(&rel_path, &src, e).to_string()))?;
+        let mut visited = HashSet::new();
+        freeze_value_tables(&val, &mut visited)?;
+        let key = lua.create_registry_value(val.clone())?;
+        state.borrow_mut().cache.insert(canon, key);
+        Ok(val)
+    })?;
+    lua.globals().set("include", include_fn)?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ShotInfo {
@@ -44,6 +140,10 @@ pub struct FilmInfo {
     pub fps: u32,
     pub total_frames: usize,
     pub duration_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
     pub shots: Vec<ShotInfo>,
 }
 
@@ -60,18 +160,46 @@ pub struct ShotValidation {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ValidationReport {
+    pub schema_version: u32,
     pub ok: bool,
     pub scene: String,
     pub fps: u32,
+    pub width: u32,
+    pub height: u32,
     pub total_frames: usize,
     pub duration_seconds: f64,
     pub wgsl_ok: bool,
+    pub suggested_depth_range: Option<[f32; 2]>,
     pub shots: Vec<ShotValidation>,
     pub framing: Vec<ShotFraming>,
     pub models_loaded: Vec<String>,
     pub retained_meshes: usize,
     pub warnings: Vec<String>,
     pub elapsed_ms: f64,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct ValidateConfig {
+    pub wgsl_ok: bool,
+    pub all_frames: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub jobs: Option<usize>,
+    pub elapsed_start: Instant,
+}
+
+impl ValidateConfig {
+    #[cfg(test)]
+    pub fn new(wgsl_ok: bool, all_frames: bool, elapsed_start: Instant) -> Self {
+        Self {
+            wgsl_ok,
+            all_frames,
+            width: None,
+            height: None,
+            jobs: None,
+            elapsed_start,
+        }
+    }
 }
 
 /// Parameters for `SceneRuntime::evaluate_frame_into`.
@@ -182,6 +310,7 @@ impl SceneRuntime {
     ) -> Result<Self> {
         let lua = Lua::new();
         register_globals(&lua)?;
+        register_include(&lua, Arc::clone(&registry))?;
         lua.sandbox(true).context("failed to enable Luau sandbox")?;
         lua.set_memory_limit(LUAU_MEMORY_LIMIT_BYTES)
             .context("failed to set Luau memory limit")?;
@@ -217,6 +346,16 @@ impl SceneRuntime {
             bail!("{name}: `fps` must be in 1..=240 (got {fps_raw})");
         }
         let fps = fps_raw as u32;
+
+        let parse_opt_dim = |field: &str| -> Result<Option<u32>> {
+            match root.get::<Option<i64>>(field)? {
+                None => Ok(None),
+                Some(v) if (1..=4096).contains(&v) => Ok(Some(v as u32)),
+                Some(v) => bail!("{name}: `{field}` must be in 1..=4096 (got {v})"),
+            }
+        };
+        let scene_width = parse_opt_dim("width")?;
+        let scene_height = parse_opt_dim("height")?;
 
         let shots_tbl: Table = root
             .get("shots")
@@ -272,6 +411,8 @@ impl SceneRuntime {
             fps,
             total_frames: cursor,
             duration_seconds: cursor as f64 / fps as f64,
+            width: scene_width,
+            height: scene_height,
             shots,
         };
 
@@ -394,21 +535,43 @@ impl SceneRuntime {
         })
     }
 
-    pub fn validate(
-        &mut self,
-        wgsl_ok: bool,
-        all_frames: bool,
-        elapsed_start: Instant,
-    ) -> Result<ValidationReport> {
+    pub fn validate(&mut self, cfg: ValidateConfig) -> Result<ValidationReport> {
+        let width = cfg.width.or(self.info.width).unwrap_or(1920);
+        let height = cfg.height.or(self.info.height).unwrap_or(1080);
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            bail!("invalid validation resolution {width}x{height} (expected 1..=4096)");
+        }
+
+        let effective_jobs = if cfg.all_frames {
+            match cfg.jobs {
+                Some(0) => bail!("--jobs must be >= 1"),
+                Some(j) => j.clamp(1, 32).min(self.info.total_frames.max(1)),
+                None if self.info.total_frames >= 30 => std::thread::available_parallelism()
+                    .map(|v| v.get())
+                    .unwrap_or(2)
+                    .clamp(2, 4)
+                    .min(self.info.total_frames),
+                None => 1,
+            }
+        } else {
+            1
+        };
+
+        if cfg.all_frames && effective_jobs > 1 {
+            return self.validate_all_frames_parallel(width, height, effective_jobs, cfg);
+        }
+
         let mut shot_reports = Vec::with_capacity(self.info.shots.len());
         let mut framing = Vec::with_capacity(self.info.shots.len());
         let mut warnings = Vec::new();
+        let mut depth_min = f32::INFINITY;
+        let mut depth_max = f32::NEG_INFINITY;
         let shots = self.info.shots.clone();
 
         for s in &shots {
             let mid_frame = s.first + s.frames / 2;
             let last_frame = s.end_exclusive - 1;
-            let check_frames: Vec<usize> = if all_frames {
+            let check_frames: Vec<usize> = if cfg.all_frames {
                 (s.first..s.end_exclusive).collect()
             } else {
                 let mut v = vec![s.first];
@@ -427,12 +590,14 @@ impl SceneRuntime {
             let mut last_lens = 35.0_f32;
             let mut warned_no_cam = false;
             let mut warned_empty = false;
+            let mut mid_framing: Option<ShotFraming> = None;
+            let mut extra_notes: Vec<String> = Vec::new();
 
             for &f in &check_frames {
                 self.evaluate_frame(f, RenderPass::Guide)?;
                 let sd = self.scene_data.borrow();
                 let u = sd
-                    .build_uniforms(1920, 1080, RenderPass::Guide)
+                    .build_uniforms(width, height, RenderPass::Guide)
                     .with_context(|| {
                         format!("{}: shot {} ({}) frame {f}", self.path, s.shot, s.name)
                     })?;
@@ -461,8 +626,8 @@ impl SceneRuntime {
                     ));
                     warned_empty = true;
                 }
-                if f == mid_frame {
-                    framing.push(analyze_frame_framing(
+                if f == mid_frame || f == s.first || f == last_frame {
+                    let (fr, db) = analyze_frame_framing_with_depth(
                         s.shot,
                         &s.name,
                         f,
@@ -470,8 +635,33 @@ impl SceneRuntime {
                         &sd.triangles,
                         &sd.instances,
                         &self.registry,
-                    ));
+                    );
+                    if let Some((mn, mx)) = db {
+                        depth_min = depth_min.min(mn);
+                        depth_max = depth_max.max(mx);
+                    }
+                    if f == mid_frame {
+                        mid_framing = Some(fr);
+                    } else {
+                        let edge_label = if f == s.first { "first" } else { "last" };
+                        if let Some(ref b) = fr.lead {
+                            if !b.visible {
+                                extra_notes.push(format!(
+                                    "LEAD not visible on {edge_label} frame (F{f:04})"
+                                ));
+                            } else if b.clipped {
+                                extra_notes.push(format!(
+                                    "LEAD clipped at frame edge on {edge_label} frame (F{f:04})"
+                                ));
+                            }
+                        }
+                    }
                 }
+            }
+
+            if let Some(mut fr) = mid_framing {
+                fr.notes.extend(extra_notes);
+                framing.push(fr);
             }
 
             shot_reports.push(ShotValidation {
@@ -485,20 +675,222 @@ impl SceneRuntime {
             });
         }
 
+        let suggested_depth_range =
+            (depth_min.is_finite() && depth_max.is_finite() && depth_max >= depth_min).then(|| {
+                let near = ((depth_min * 0.85).max(0.1) * 10.0).floor() / 10.0;
+                let far = ((depth_max * 1.15).max(depth_min + 1.0) * 10.0).ceil() / 10.0;
+                [near, far]
+            });
+
         let (retained_meshes, models_loaded) = self.registry.retained_summary();
         Ok(ValidationReport {
+            schema_version: crate::cli::SCHEMA_VERSION,
             ok: true,
             scene: self.path.clone(),
             fps: self.info.fps,
+            width,
+            height,
             total_frames: self.info.total_frames,
             duration_seconds: self.info.duration_seconds,
-            wgsl_ok,
+            wgsl_ok: cfg.wgsl_ok,
+            suggested_depth_range,
             shots: shot_reports,
             framing,
             models_loaded,
             retained_meshes,
             warnings,
-            elapsed_ms: elapsed_start.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms: cfg.elapsed_start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn validate_all_frames_parallel(
+        &self,
+        width: u32,
+        height: u32,
+        jobs: usize,
+        cfg: ValidateConfig,
+    ) -> Result<ValidationReport> {
+        type FramingHit = (usize, usize, ShotFraming, Option<(f32, f32)>);
+        #[derive(Default)]
+        struct WorkerResult {
+            frame_stats: Vec<(usize, usize, usize, f32, bool)>,
+            framing_hits: Vec<FramingHit>,
+        }
+        let shots = &self.info.shots;
+        let total = self.info.total_frames;
+        let scene_name = &self.path;
+        let scene_source = &self.source;
+        let reg = &self.registry;
+
+        let worker_results: Vec<WorkerResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..jobs)
+                .map(|worker_id| {
+                    let reg_c = Arc::clone(reg);
+                    scope.spawn(move || -> Result<WorkerResult> {
+                        let mut wrt = SceneRuntime::load_source_with_registry(
+                            scene_name,
+                            scene_source,
+                            reg_c,
+                        )?;
+                        let mut res = WorkerResult::default();
+                        let mut f = worker_id;
+                        while f < total {
+                            let (shot_num, lens_mm) = wrt.evaluate_frame(f, RenderPass::Guide)?;
+                            let s = &shots[shot_num - 1];
+                            let mid_frame = s.first + s.frames / 2;
+                            let last_frame = s.end_exclusive - 1;
+                            let sd = wrt.scene_data.borrow();
+                            let u = sd
+                                .build_uniforms(width, height, RenderPass::Guide)
+                                .with_context(|| {
+                                    format!("{scene_name}: shot {} ({}) frame {f}", s.shot, s.name)
+                                })?;
+                            let tris_len = sd.total_triangles();
+                            let cam_set = sd.camera_set;
+                            res.frame_stats
+                                .push((f, shot_num, tris_len, lens_mm, cam_set));
+                            if f == mid_frame || f == s.first || f == last_frame {
+                                let (fr, db) = analyze_frame_framing_with_depth(
+                                    s.shot,
+                                    &s.name,
+                                    f,
+                                    &u,
+                                    &sd.triangles,
+                                    &sd.instances,
+                                    &wrt.registry,
+                                );
+                                res.framing_hits.push((shot_num, f, fr, db));
+                            }
+                            f += jobs;
+                        }
+                        Ok(res)
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(
+                    h.join()
+                        .map_err(|_| anyhow!("validation worker thread panicked"))??,
+                );
+            }
+            Ok::<_, anyhow::Error>(out)
+        })?;
+
+        let mut all_stats = Vec::with_capacity(total);
+        let mut all_framing = Vec::with_capacity(shots.len() * 3);
+        for wr in worker_results {
+            all_stats.extend(wr.frame_stats);
+            all_framing.extend(wr.framing_hits);
+        }
+        all_stats.sort_by_key(|x| x.0);
+        all_framing.sort_by_key(|x| (x.0, x.1));
+
+        let mut warnings = Vec::new();
+        let mut shot_reports = Vec::with_capacity(shots.len());
+        let mut depth_min = f32::INFINITY;
+        let mut depth_max = f32::NEG_INFINITY;
+        let mut framing = Vec::with_capacity(shots.len());
+
+        for s in shots {
+            let last_frame = s.end_exclusive - 1;
+            let mid_frame = s.first + s.frames / 2;
+            let mut first_tris = 0usize;
+            let mut first_lens = 35.0_f32;
+            let mut last_tris = 0usize;
+            let mut last_lens = 35.0_f32;
+            let mut warned_no_cam = false;
+            let mut warned_empty = false;
+
+            for &(f, _, tris_len, lens_mm, cam_set) in &all_stats[s.first..s.end_exclusive] {
+                if f == s.first {
+                    first_tris = tris_len;
+                    first_lens = lens_mm;
+                }
+                if f == last_frame {
+                    last_tris = tris_len;
+                    last_lens = lens_mm;
+                }
+                if !cam_set && !warned_no_cam {
+                    warnings.push(format!(
+                        "shot {} ({}) did not call scene:camera(...) on frame {f}",
+                        s.shot, s.name
+                    ));
+                    warned_no_cam = true;
+                }
+                if tris_len == 0 && !warned_empty {
+                    warnings.push(format!(
+                        "shot {} ({}) emitted 0 triangles on frame {f}",
+                        s.shot, s.name
+                    ));
+                    warned_empty = true;
+                }
+            }
+
+            let mut mid_framing: Option<ShotFraming> = None;
+            let mut extra_notes = Vec::new();
+            for (sn, f, fr, db) in all_framing.iter().filter(|x| x.0 == s.shot) {
+                let _ = sn;
+                if let Some((mn, mx)) = *db {
+                    depth_min = depth_min.min(mn);
+                    depth_max = depth_max.max(mx);
+                }
+                if *f == mid_frame {
+                    mid_framing = Some(fr.clone());
+                } else {
+                    let edge_label = if *f == s.first { "first" } else { "last" };
+                    if let Some(ref b) = fr.lead {
+                        if !b.visible {
+                            extra_notes
+                                .push(format!("LEAD not visible on {edge_label} frame (F{f:04})"));
+                        } else if b.clipped {
+                            extra_notes.push(format!(
+                                "LEAD clipped at frame edge on {edge_label} frame (F{f:04})"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(mut fr) = mid_framing {
+                fr.notes.extend(extra_notes);
+                framing.push(fr);
+            }
+            shot_reports.push(ShotValidation {
+                shot: s.shot,
+                name: s.name.clone(),
+                frames: s.frames,
+                first_triangles: first_tris,
+                last_triangles: last_tris,
+                first_lens_mm: first_lens,
+                last_lens_mm: last_lens,
+            });
+        }
+
+        let suggested_depth_range =
+            (depth_min.is_finite() && depth_max.is_finite() && depth_max >= depth_min).then(|| {
+                let near = ((depth_min * 0.85).max(0.1) * 10.0).floor() / 10.0;
+                let far = ((depth_max * 1.15).max(depth_min + 1.0) * 10.0).ceil() / 10.0;
+                [near, far]
+            });
+
+        let (retained_meshes, models_loaded) = self.registry.retained_summary();
+        Ok(ValidationReport {
+            schema_version: crate::cli::SCHEMA_VERSION,
+            ok: true,
+            scene: self.path.clone(),
+            fps: self.info.fps,
+            width,
+            height,
+            total_frames: self.info.total_frames,
+            duration_seconds: self.info.duration_seconds,
+            wgsl_ok: cfg.wgsl_ok,
+            suggested_depth_range,
+            shots: shot_reports,
+            framing,
+            models_loaded,
+            retained_meshes,
+            warnings,
+            elapsed_ms: cfg.elapsed_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
 }
@@ -509,10 +901,44 @@ fn format_luau_error(name: &str, source: &str, err: mlua::Error) -> anyhow::Erro
     if raw.contains("Expected") && source.contains("!=") {
         hint.push_str("\nhint: Luau uses `~=` instead of `!=` for inequality.");
     }
+    if raw.contains("Expected") && source.contains("//") {
+        hint.push_str("\nhint: Luau uses `--` for line comments (not `//`).");
+    }
     if raw.contains("attempt to modify a readonly table") {
         hint.push_str(
             "\nhint: Globals are read-only in the Luau sandbox; declare variables with `local`.",
         );
+    }
+    if raw.contains("bad argument `self`")
+        || raw.contains("expected userdata of type 'LuaScene'")
+        || raw.contains("expected vector")
+        || raw.contains("invalid argument")
+        || raw.contains("nil")
+    {
+        let uses_dot_call = [
+            "scene.box(",
+            "scene.ball(",
+            "scene.sky(",
+            "scene.ground(",
+            "scene.camera(",
+            "scene.group(",
+            "scene.model(",
+            "scene.cylinder(",
+            "scene.cone(",
+            "scene.capsule(",
+            "scene.mannequin(",
+            "scene.tri(",
+            "scene.quad(",
+            "scene.tube(",
+            "scene.arrow(",
+        ]
+        .iter()
+        .any(|pat| source.contains(pat));
+        if uses_dot_call {
+            hint.push_str(
+                "\nhint: Call scene methods with a colon (`scene:box(...)`, `scene:camera(...)`), not a dot.",
+            );
+        }
     }
     anyhow!("{name}: {raw}{hint}")
 }

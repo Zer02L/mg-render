@@ -2,8 +2,8 @@ use crate::scene::smoothstep;
 
 use super::raster::{FrameContext, TriSetup};
 use super::shading::{
-    ground_grid_factor, matte_color, matte_color_u8, normal_to_u8, wire_ink_from_red,
-    wire_line_color,
+    ground_grid_factor, matte_color, matte_color_u8, normal_to_u8, shade_vertex_rgb,
+    wire_ink_from_red, wire_line_color,
 };
 
 #[inline]
@@ -178,6 +178,7 @@ pub(super) fn raster_wire(
     s: &TriSetup,
     group: u32,
     flat_shading: bool,
+    is_ink: bool,
 ) {
     let is_actor = (2..=9).contains(&group);
     let matte = matte_color(group);
@@ -232,11 +233,18 @@ pub(super) fn raster_wire(
                     let wire_ink = if flat_shading {
                         wire_ink_const
                     } else {
-                        let r = (b0 * s.rgb[0][0] * s.inv_z[0]
-                            + b1 * s.rgb[1][0] * s.inv_z[1]
-                            + b2 * s.rgb[2][0] * s.inv_z[2])
-                            * z;
-                        wire_ink_from_red(r)
+                        let b0w = b0 * s.inv_z[0];
+                        let b1w = b1 * s.inv_z[1];
+                        let b2w = b2 * s.inv_z[2];
+                        let base_rgb = [
+                            (b0w * s.rgb[0][0] + b1w * s.rgb[1][0] + b2w * s.rgb[2][0]) * z,
+                            (b0w * s.rgb[0][1] + b1w * s.rgb[1][1] + b2w * s.rgb[2][1]) * z,
+                            (b0w * s.rgb[0][2] + b1w * s.rgb[1][2] + b2w * s.rgb[2][2]) * z,
+                        ];
+                        let raw_n = (s.n[0] * b0w + s.n[1] * b1w + s.n[2] * b2w) * z;
+                        let vn = raw_n / raw_n.length().max(1e-10);
+                        let lit = shade_vertex_rgb(base_rgb, vn, ctx.sun, is_ink);
+                        wire_ink_from_red(lit[0])
                     };
                     let off = px_idx * 4;
                     out[off] = ((wire_ink[0] + (wire_line[0] - wire_ink[0]) * alpha)
@@ -264,6 +272,7 @@ pub(super) fn raster_wire(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn raster_guide(
     zbuf: &mut [f32],
@@ -272,6 +281,7 @@ pub(super) fn raster_guide(
     s: &TriSetup,
     group: u32,
     flat_shading: bool,
+    is_ink: bool,
     draw_grid: bool,
 ) {
     let mut e0_row = s.e0_start;
@@ -345,11 +355,14 @@ pub(super) fn raster_guide(
                         let b0w = b0 * s.inv_z[0];
                         let b1w = b1 * s.inv_z[1];
                         let b2w = b2 * s.inv_z[2];
-                        [
+                        let base_rgb = [
                             (b0w * s.rgb[0][0] + b1w * s.rgb[1][0] + b2w * s.rgb[2][0]) * z,
                             (b0w * s.rgb[0][1] + b1w * s.rgb[1][1] + b2w * s.rgb[2][1]) * z,
                             (b0w * s.rgb[0][2] + b1w * s.rgb[1][2] + b2w * s.rgb[2][2]) * z,
-                        ]
+                        ];
+                        let raw_n = (s.n[0] * b0w + s.n[1] * b1w + s.n[2] * b2w) * z;
+                        let vn = raw_n / raw_n.length().max(1e-10);
+                        shade_vertex_rgb(base_rgb, vn, ctx.sun, is_ink)
                     };
                     if draw_grid {
                         let pix_x = (x as f32) - 0.5 * ctx.wf;

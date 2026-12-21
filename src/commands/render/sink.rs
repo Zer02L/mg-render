@@ -45,33 +45,91 @@ impl FrameSink {
     }
 
     pub(crate) fn finish(
-        self,
+        mut self,
         passes: &[RenderPass],
         pass_video_paths: &[PathBuf],
         sheet_out_path: &Path,
         cuts_out_path: &Path,
     ) -> Result<(Vec<PassOutputReport>, Option<PathBuf>, Option<PathBuf>)> {
-        let mut pass_outputs = Vec::with_capacity(passes.len());
-        for (idx, w_opt) in self.writers.into_iter().enumerate() {
-            let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
-                let meta = w.finish()?;
-                let hash = sha256_file(&pass_video_paths[idx])?;
-                (
-                    Some(pass_video_paths[idx].display().to_string()),
-                    Some(hash),
-                    Some(meta),
-                )
-            } else {
-                (None, None, None)
-            };
-            pass_outputs.push(PassOutputReport {
-                pass: passes[idx].as_str().to_string(),
-                video_path: v_path,
-                video_sha256: v_sha,
-                still_path: None,
-                video: v_meta,
-            });
+        // Signal EOF to every ffmpeg encoder simultaneously so flushing, +faststart, and probes overlap.
+        for w in self.writers.iter_mut().flatten() {
+            w.close_stdin();
         }
+        let active_writers = self.writers.iter().filter(|w| w.is_some()).count();
+        let pass_outputs: Vec<PassOutputReport> = if active_writers > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .writers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, w_opt)| {
+                        let pass_name = passes[idx].as_str().to_string();
+                        let path = &pass_video_paths[idx];
+                        scope.spawn(move || -> Result<PassOutputReport> {
+                            let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
+                                let meta = w.finish()?;
+                                let hash = sha256_file(path)?;
+                                (Some(path.display().to_string()), Some(hash), Some(meta))
+                            } else {
+                                (None, None, None)
+                            };
+                            Ok(PassOutputReport {
+                                pass: pass_name,
+                                video_path: v_path,
+                                video_sha256: v_sha,
+                                still_path: None,
+                                video: v_meta,
+                            })
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                let mut first_err: Option<anyhow::Error> = None;
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(rep)) => out.push(rep),
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!("ffmpeg finish thread panicked"));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    Err(err)
+                } else {
+                    Ok(out)
+                }
+            })?
+        } else {
+            let mut out = Vec::with_capacity(passes.len());
+            for (idx, w_opt) in self.writers.into_iter().enumerate() {
+                let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
+                    let meta = w.finish()?;
+                    let hash = sha256_file(&pass_video_paths[idx])?;
+                    (
+                        Some(pass_video_paths[idx].display().to_string()),
+                        Some(hash),
+                        Some(meta),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                out.push(PassOutputReport {
+                    pass: passes[idx].as_str().to_string(),
+                    video_path: v_path,
+                    video_sha256: v_sha,
+                    still_path: None,
+                    video: v_meta,
+                });
+            }
+            out
+        };
 
         let sheet_path = if let Some(s) = self.sheet {
             s.finish(sheet_out_path)?;

@@ -65,3 +65,18 @@ Scene: [courier_run.luau](../examples/courier_run.luau) — **11 shots, 528 inte
    - **Shot 06 (`crane-reveal`, `F0222–F0275`):** foreground alley column wiped across the runner → replaced linear lerp with `catmull_rom` arc staying closer inside the alley (`z=2.9 -> 6.2`). `IN` and `OUT` frames are completely unobstructed in Pass 2 (note: mid-flight `F0263` still shows the pillar edge in the left third, keeping the hero cleanly on the center crosshair).
    - **Shot 10 (`handheld-push`, `F0461`):** `50mm` frame was tight on the red gaze arrow tip → pulled back to `42mm` so the arrow sits cleanly inside the 90% safe frame.
 4. **Composition review without overlays:** Checking rule-of-thirds and safe-frame margins by eye on Pass 1 sheets required guesswork; `--guides` in Pass 2 made margin checks instant on every tile across both GPU and `--cpu-raster`.
+
+---
+
+## 4. `v0.3.1` Measured Results (RTX 3060 Vulkan + FFmpeg 9.0.1)
+
+Measured with `cargo build --release` (thin LTO, stripped, `0` new Cargo dependencies; details in [PLAN-V031.md](PLAN-V031.md)):
+
+| Metric | `v0.3.1` | Notes |
+| --- | ---: | --- |
+| Release binary size | **`8.5 MiB`** (`8,923,376 B`) | Includes `.glb` loader, 7 passes (`+edge`), `shader_abi` validator, `OcclusionProbe` |
+| `validate courier_run.luau --json` | **`19.37 ms`** | Includes `160×90` occlusion probe, `first/mid/last` framing, `suggested_depth_range=[0.1, 69.5]`, `0` warnings |
+| `validate courier_run.luau --all-frames` (`528f`) | `48.10 ms` (`--jobs 1`) → **`18.60 ms`** (`--jobs 4`) | **`2.59×`** speedup across parallel Luau VM pool |
+| `glb_showcase.luau --draft --contact-sheet` (`96f`) | **`0.73 s`** | `retained=4` meshes, GPU instancing, `libx264`, `zero_copy=true` |
+| `courier_run.luau --draft --contact-sheet --cuts --guides` (`528f`) | **`1.19 s`** | MSAA `4×`, `4×3` shot-aware sheet, 10-cut strip, `zero_copy=true` |
+| `starter.luau --draft --frames 24 --passes guide,depth,matte,wire,normal,edge` | **`0.51 s`** | 6 synchronized MP4s (parallel `VideoWriter::finish`; faster than `v0.2.0` 5-pass `0.67 s`) |

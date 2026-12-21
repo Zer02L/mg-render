@@ -4,10 +4,10 @@ use glam::{Mat3, Mat4, Vec3};
 use crate::assets::{LocalAssetCache, ModelOpts, PrimitiveKey};
 
 use super::SceneData;
-use super::math::{Frame, ink, rx};
+use super::math::{Frame, hex_to_rgb255, ink, rx};
 use super::types::{
-    AxialPrimSpec, BallSpec, BoxSpec, InstanceSpec, MAX_TRIANGLES, MannequinSpec, Triangle,
-    TubeSpec, group,
+    AxialPrimSpec, BallSpec, BoxSpec, INK_FLAG, InstanceSpec, MAX_EFFECTIVE_TRIANGLES,
+    MAX_TRIANGLES, MannequinSpec, Triangle, TubeSpec, group,
 };
 
 impl SceneData {
@@ -23,6 +23,12 @@ impl SceneData {
                 "triangle limit exceeded ({} > MAX_TRIANGLES={})",
                 self.triangles.len().saturating_add(extra),
                 MAX_TRIANGLES
+            );
+        }
+        let next_total = self.total_triangles().saturating_add(extra);
+        if next_total > MAX_EFFECTIVE_TRIANGLES {
+            bail!(
+                "effective triangle limit exceeded ({next_total} > MAX_EFFECTIVE_TRIANGLES={MAX_EFFECTIVE_TRIANGLES})"
             );
         }
         Ok(())
@@ -527,6 +533,8 @@ impl SceneData {
             None => 0.0,
         };
         self.ground_y = y;
+        self.ground_rgb = hex_to_rgb255(color);
+        self.ground_is_ink = color >= INK_FLAG;
         self.grid_spacing = spacing;
         let prev_group = self.group;
         self.group = group::GROUND;

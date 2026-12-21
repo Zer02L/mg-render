@@ -51,6 +51,12 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Smoke CLI (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo run -- doctor --json
+          cargo run -- validate examples/starter.luau --json
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest

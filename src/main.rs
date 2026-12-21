@@ -10,6 +10,18 @@ mod sha256;
 mod telemetry;
 mod video;
 
+use clap::Parser;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct JsonError<'a> {
+    ok: bool,
+    schema_version: u32,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'a str>,
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISABLE_MANGOHUD").is_none() {
@@ -19,8 +31,21 @@ fn main() {
         }
     }
 
-    if let Err(err) = commands::run() {
+    let cli = cli::Cli::parse();
+    let wants_json = cli.command.wants_json();
+    if let Err(err) = commands::run(cli) {
         eprintln!("error: {err:#}");
+        if wants_json {
+            let payload = JsonError {
+                ok: false,
+                schema_version: cli::SCHEMA_VERSION,
+                error: format!("{err:#}"),
+                hint: None,
+            };
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                println!("{s}");
+            }
+        }
         std::process::exit(1);
     }
 }
@@ -31,13 +56,13 @@ mod tests {
     use std::time::Instant;
 
     use crate::gpu::{padded_bytes_per_row, validate_builtin_wgsl};
-    use crate::lua_rt::SceneRuntime;
+    use crate::lua_rt::{SceneRuntime, ValidateConfig};
     use crate::scene::{CameraUniforms, InstanceData, MeshTriangle, Triangle};
 
     #[test]
     fn gpu_struct_sizes_match_wgsl() {
         assert_eq!(std::mem::size_of::<Triangle>(), 48);
-        assert_eq!(std::mem::size_of::<CameraUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<CameraUniforms>(), 160);
         assert_eq!(std::mem::size_of::<MeshTriangle>(), 64);
         assert_eq!(std::mem::size_of::<InstanceData>(), 80);
     }
@@ -65,7 +90,7 @@ mod tests {
             let mut rt = SceneRuntime::load_file(Path::new(path))
                 .unwrap_or_else(|e| panic!("failed loading {path}: {e}"));
             let rep = rt
-                .validate(true, false, Instant::now())
+                .validate(ValidateConfig::new(true, false, Instant::now()))
                 .unwrap_or_else(|e| panic!("failed validating {path}: {e}"));
             assert!(rep.ok);
             assert!(

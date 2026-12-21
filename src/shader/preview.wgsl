@@ -9,8 +9,9 @@ struct CameraUniforms {
     light: vec4<f32>,      // sun_dir.xyz, shadow_enabled
     horizon: vec4<f32>,    // low_rgb (0..255), width
     zenith: vec4<f32>,     // high_rgb (0..255), height
-    settings: vec4<u32>,   // pass_id, is_shadow, tri_count, flags (bit0=guides, bit1=clean_filter)
-    extra: vec4<f32>,      // ground_y, grid_spacing (0=off), depth_near (0=auto), depth_far (0=auto)
+    settings: vec4<u32>,     // pass_id, is_shadow, tri_count, flags (bit0=guides, bit1=clean_filter)
+    extra: vec4<f32>,        // ground_y, grid_spacing (0=off), depth_near (0=auto), depth_far (0=auto)
+    ground_color: vec4<f32>, // ground_rgb (0..255), is_ink (1.0 or 0.0)
 };
 
 struct Triangle {
@@ -55,6 +56,7 @@ struct VsOut {
     @location(1) @interpolate(flat) group: u32,
     @location(2) weights: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) @interpolate(flat) flags: u32, // bit0=is_ink, bit1=is_shadow
 };
 
 fn decode_oct_normal(packed: u32) -> vec3<f32> {
@@ -75,11 +77,19 @@ fn decode_oct_normal(packed: u32) -> vec3<f32> {
     return vec3<f32>(0.0, 1.0, 0.0);
 }
 
-fn cofactor3(m: mat4x4<f32>) -> mat3x3<f32> {
+fn normal_mat3(m: mat4x4<f32>) -> mat3x3<f32> {
     let c0 = m[0].xyz;
     let c1 = m[1].xyz;
     let c2 = m[2].xyz;
-    return mat3x3<f32>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    let r0 = cross(c1, c2);
+    let r1 = cross(c2, c0);
+    let r2 = cross(c0, c1);
+    let det = dot(c0, r0);
+    let cof = mat3x3<f32>(r0, r1, r2);
+    if (det < 0.0) {
+        return mat3x3<f32>(-cof[0], -cof[1], -cof[2]);
+    }
+    return cof;
 }
 
 fn is_hidden_in_clean(group: u32) -> bool {
@@ -105,6 +115,19 @@ fn should_reject_shadow_tri(group: u32, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>
 fn apply_lighting(col: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
     return col * shade + vec3<f32>(3.0, 5.0, 8.0);
+}
+
+fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, flags: u32) -> vec3<f32> {
+    let is_ink = (flags & 1u) != 0u;
+    let is_shadow = (flags & 2u) != 0u;
+    if (is_shadow) {
+        let lit = select(apply_lighting(base_rgb, vec3<f32>(0.0, 1.0, 0.0)), base_rgb, is_ink);
+        return lit * 0.42;
+    }
+    if (is_ink) {
+        return base_rgb;
+    }
+    return apply_lighting(base_rgb, vn);
 }
 
 fn unpack_color(k: u32) -> vec3<f32> {
@@ -244,6 +267,7 @@ fn vs_surface(
     out.weights = w;
     out.group = tri.group;
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.flags = 0u;
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one geometry upload.
     if (is_hidden_in_clean(tri.group)) {
@@ -254,7 +278,8 @@ fn vs_surface(
 
     if (u.settings.y != 0u) {
         out.group = 0u;
-        out.rgb = vec3<f32>(74.0, 73.0, 76.0);
+        out.rgb = u.ground_color.rgb;
+        out.flags = 2u | select(0u, 1u, u.ground_color.w > 0.5);
         if (should_reject_shadow_tri(tri.group, tri.a, tri.b, tri.c)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
@@ -268,11 +293,8 @@ fn vs_surface(
             n = -n;
         }
         out.normal = n;
-        var col = unpack_color(tri.color);
-        if (tri.color < 0x01000000u) {
-            col = apply_lighting(col, n);
-        }
-        out.rgb = col;
+        out.rgb = unpack_color(tri.color);
+        out.flags = select(0u, 1u, tri.color >= 0x01000000u);
     }
     return out;
 }
@@ -297,6 +319,7 @@ fn vs_instanced(
     out.weights = w;
     out.group = inst.group;
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.flags = 0u;
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one upload.
     if (is_hidden_in_clean(inst.group)) {
@@ -320,7 +343,8 @@ fn vs_instanced(
 
     if (u.settings.y != 0u) {
         out.group = 0u;
-        out.rgb = vec3<f32>(74.0, 73.0, 76.0);
+        out.rgb = u.ground_color.rgb;
+        out.flags = 2u | select(0u, 1u, u.ground_color.w > 0.5);
         if (((inst.flags & 2u) == 0u) || should_reject_shadow_tri(inst.group, wa, wb, wc)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
@@ -335,7 +359,7 @@ fn vs_instanced(
         }
         var n = fn_vec;
         if ((tri.flags & 1u) != 0u) {
-            let vn = cofactor3(inst.model) * decode_oct_normal(n_packed);
+            let vn = normal_mat3(inst.model) * decode_oct_normal(n_packed);
             let vn_len = length(vn);
             if (vn_len > 1e-8) {
                 n = vn / vn_len;
@@ -354,10 +378,8 @@ fn vs_instanced(
             col = unpack_color(tri.color) * (tint_rgb / 255.0);
         }
         let is_ink = tint_ink || (!override_col && tri.color >= 0x01000000u);
-        if (!is_ink) {
-            col = apply_lighting(col, n);
-        }
         out.rgb = col;
+        out.flags = select(0u, 1u, is_ink);
     }
     return out;
 }
@@ -366,6 +388,8 @@ fn vs_instanced(
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
     let pass_id = u.settings.x;
+    let vn = v.normal / max(length(v.normal), 1e-10);
+    let lit_rgb = shade_surface(v.rgb, vn, v.flags);
 
     if (pass_id == 1u) {
         // Uniform control flow: fwidth only runs for the wireframe pass.
@@ -379,7 +403,7 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
         let ink_col = mix(
             vec3<f32>(0.025, 0.049, 0.059),
             vec3<f32>(0.063, 0.109, 0.125),
-            clamp(v.rgb.r / 235.0, 0.0, 1.0),
+            clamp(lit_rgb.r / 235.0, 0.0, 1.0),
         );
         let lines = select(
             vec3<f32>(0.28, 0.46, 0.53),
@@ -406,7 +430,6 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pass_id == 4u) {
-        let vn = v.normal / max(length(v.normal), 1e-10);
         let nv = vec3<f32>(
             dot(vn, u.horizontal.xyz),
             dot(vn, u.vertical.xyz),
@@ -416,8 +439,8 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(apply_guides(ncol, v.position.xy), 1.0);
     }
 
-    var surf_rgb = v.rgb;
-    if (u.settings.y == 0u && u.extra.y > 0.0) {
+    var surf_rgb = lit_rgb;
+    if (u.extra.y > 0.0) {
         // Compute derivatives in uniform control flow before branching on non-uniform `v.group`.
         let size = vec2<f32>(u.horizon.w, u.zenith.w);
         let pix = v.position.xy - 0.5 - 0.5 * size;

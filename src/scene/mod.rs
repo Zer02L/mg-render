@@ -17,7 +17,7 @@ pub use types::{
     AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INST_FLAG_CAST_SHADOW,
     INST_FLAG_OVERRIDE_COLOR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES, MAX_INSTANCES,
     MESH_TRI_SMOOTH_NORMAL, MannequinSpec, MeshId, MeshTriangle, RenderPass, SceneInstance,
-    Triangle, TubeSpec, cofactor_mat3, decode_oct_normal, encode_oct_normal, group,
+    Triangle, TubeSpec, decode_oct_normal, encode_oct_normal, group, normal_matrix,
 };
 
 #[derive(Debug)]
@@ -34,6 +34,8 @@ pub struct SceneData {
     pub high_rgb: [f32; 3],
     pub sun: Vec3,
     pub ground_y: f32,
+    pub ground_rgb: [f32; 3],
+    pub ground_is_ink: bool,
     pub grid_spacing: f32,
     pub group: u32,
     pub shadows: bool,
@@ -56,6 +58,8 @@ impl Default for SceneData {
             high_rgb: [117.0, 133.0, 150.0],
             sun: Vec3::new(0.65, 0.83, 0.42),
             ground_y: 0.0,
+            ground_rgb: [141.0, 149.0, 155.0],
+            ground_is_ink: false,
             grid_spacing: 0.0,
             group: group::GROUND,
             shadows: true,
@@ -79,6 +83,8 @@ impl SceneData {
         self.high_rgb = [117.0, 133.0, 150.0];
         self.sun = Vec3::new(0.65, 0.83, 0.42);
         self.ground_y = 0.0;
+        self.ground_rgb = [141.0, 149.0, 155.0];
+        self.ground_is_ink = false;
         self.grid_spacing = 0.0;
         self.group = group::GROUND;
         self.shadows = true;
@@ -341,6 +347,12 @@ impl SceneData {
                 flags,
             ],
             extra: [self.ground_y, self.grid_spacing, depth_near, depth_far],
+            ground_color: [
+                self.ground_rgb[0],
+                self.ground_rgb[1],
+                self.ground_rgb[2],
+                if self.ground_is_ink { 1.0 } else { 0.0 },
+            ],
         })
     }
 }

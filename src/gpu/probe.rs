@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 pub const PREVIEW_WGSL: &str = include_str!("../shader/preview.wgsl");
+pub const EDGE_WGSL: &str = include_str!("../shader/edge.wgsl");
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AdapterReport {
@@ -22,24 +23,19 @@ pub struct GpuProbe {
     pub hint: Option<String>,
 }
 
-/// Validate the built-in WGSL shader on CPU via `naga` (no GPU required).
+/// Validate the built-in WGSL shaders on CPU via `naga` (no GPU required).
 pub fn validate_builtin_wgsl() -> Result<()> {
-    let module = naga::front::wgsl::parse_str(PREVIEW_WGSL).map_err(|e| {
-        anyhow!(
-            "preview.wgsl parse error: {}",
-            e.emit_to_string(PREVIEW_WGSL)
-        )
-    })?;
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::default(),
-    );
-    validator.validate(&module).map_err(|e| {
-        anyhow!(
-            "preview.wgsl validation error: {}",
-            e.emit_to_string(PREVIEW_WGSL)
-        )
-    })?;
+    for (name, src) in [("preview.wgsl", PREVIEW_WGSL), ("edge.wgsl", EDGE_WGSL)] {
+        let module = naga::front::wgsl::parse_str(src)
+            .map_err(|e| anyhow!("{name} parse error: {}", e.emit_to_string(src)))?;
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        );
+        validator
+            .validate(&module)
+            .map_err(|e| anyhow!("{name} validation error: {}", e.emit_to_string(src)))?;
+    }
     Ok(())
 }
 

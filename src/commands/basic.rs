@@ -3,16 +3,19 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::cli::DiffArgs;
-use crate::gpu::{GpuProbe, probe_gpu, validate_builtin_wgsl};
+use crate::cli::{DiffArgs, SCHEMA_VERSION, ValidateArgs};
+use crate::gpu::{
+    GpuProbe, ShaderValidationReport, probe_gpu, validate_builtin_wgsl, validate_postprod_shader,
+};
 use crate::inspect::diff_pngs;
-use crate::lua_rt::SceneRuntime;
+use crate::lua_rt::{FilmInfo, SceneRuntime, ValidateConfig};
 use crate::video::{FfmpegStatus, probe_ffmpeg};
 
 use super::check_no_overwrite;
 
 #[derive(Serialize)]
 struct DoctorReport {
+    schema_version: u32,
     gpu: GpuProbe,
     cpu_raster_available: bool,
     ffmpeg: FfmpegStatus,
@@ -31,9 +34,27 @@ struct SceneListEntry {
 
 #[derive(Serialize)]
 struct ListReport {
+    schema_version: u32,
     dir: String,
     exists: bool,
     scenes: Vec<SceneListEntry>,
+}
+
+#[derive(Serialize)]
+struct InfoReport<'a> {
+    schema_version: u32,
+    #[serde(flatten)]
+    info: &'a FilmInfo,
+}
+
+#[derive(Serialize)]
+struct CombinedValidateReport {
+    schema_version: u32,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scene_report: Option<crate::lua_rt::ValidationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shader_report: Option<ShaderValidationReport>,
 }
 
 const STARTER_TEMPLATE: &str = r#"-- Minimal mg-render scene template.
@@ -89,6 +110,7 @@ pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
     let cpu_raster_available = true;
 
     let report = DoctorReport {
+        schema_version: SCHEMA_VERSION,
         ready_for_png: wgsl_res.is_ok() && (gpu.available || cpu_raster_available),
         ready_for_video: wgsl_res.is_ok() && (gpu.available || cpu_raster_available) && ffmpeg.ok,
         wgsl_valid: wgsl_res.is_ok(),
@@ -186,6 +208,7 @@ fn collect_luau_scenes(dir: &Path, out: &mut Vec<SceneListEntry>) -> Result<()> 
 pub(crate) fn cmd_list(dir: &Path, json: bool) -> Result<()> {
     if !dir.exists() {
         let report = ListReport {
+            schema_version: SCHEMA_VERSION,
             dir: dir.display().to_string(),
             exists: false,
             scenes: Vec::new(),
@@ -206,6 +229,7 @@ pub(crate) fn cmd_list(dir: &Path, json: bool) -> Result<()> {
     scenes.sort_by(|a, b| a.path.cmp(&b.path));
 
     let report = ListReport {
+        schema_version: SCHEMA_VERSION,
         dir: dir.display().to_string(),
         exists: true,
         scenes,
@@ -242,27 +266,73 @@ pub(crate) fn cmd_new(name: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_validate(
-    scene_path: &Path,
-    assets_dir: Option<&Path>,
-    all_frames: bool,
-    json: bool,
-) -> Result<()> {
+pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
+    if args.scene.is_none() && args.shader.is_none() {
+        bail!("provide a `<scene.luau>` path, `--shader <fx.wgsl>`, or both");
+    }
     let start = Instant::now();
-    validate_builtin_wgsl()?;
-    let mut rt = SceneRuntime::load_file_with_assets(scene_path, assets_dir)?;
-    let report = rt.validate(true, all_frames, start)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
+    let shader_report = match args.shader.as_deref() {
+        Some(shader_path) => Some(validate_postprod_shader(shader_path)?),
+        None => None,
+    };
+    let scene_report = match args.scene.as_deref() {
+        Some(scene_path) => {
+            validate_builtin_wgsl()?;
+            let mut rt =
+                SceneRuntime::load_file_with_assets(scene_path, args.assets_dir.as_deref())?;
+            Some(rt.validate(ValidateConfig {
+                wgsl_ok: true,
+                all_frames: args.all_frames,
+                width: args.width,
+                height: args.height,
+                jobs: args.jobs,
+                elapsed_start: start,
+            })?)
+        }
+        None => None,
+    };
+
+    if args.json {
+        match (scene_report, shader_report) {
+            (Some(rep), None) => println!("{}", serde_json::to_string_pretty(&rep)?),
+            (None, Some(srep)) => println!("{}", serde_json::to_string_pretty(&srep)?),
+            (scene_report, shader_report) => {
+                let combined = CombinedValidateReport {
+                    schema_version: SCHEMA_VERSION,
+                    ok: true,
+                    scene_report,
+                    shader_report,
+                };
+                println!("{}", serde_json::to_string_pretty(&combined)?);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(ref srep) = shader_report {
         println!(
-            "OK  {}  ({} fps, {} frames, {:.2}s, validated in {:.1} ms)",
+            "OK  {}  (entry={}, uniform={} B, bindings={}, validated in {:.1} ms)",
+            srep.shader,
+            srep.entry_point,
+            srep.uniform_bytes,
+            srep.bindings_checked,
+            srep.elapsed_ms
+        );
+    }
+    if let Some(ref report) = scene_report {
+        println!(
+            "OK  {}  ({}x{} @ {} fps, {} frames, {:.2}s, validated in {:.1} ms)",
             report.scene,
+            report.width,
+            report.height,
             report.fps,
             report.total_frames,
             report.duration_seconds,
             report.elapsed_ms
         );
+        if let Some([dn, df]) = report.suggested_depth_range {
+            println!("  suggested --depth-range {dn:.1},{df:.1}");
+        }
         for s in &report.shots {
             println!(
                 "  shot {:02} {:<16} {:4} frames  tris {}..{}  lens {:.0}..{:.0}mm",
@@ -290,7 +360,11 @@ pub(crate) fn cmd_validate(
 pub(crate) fn cmd_info(scene_path: &Path, json: bool) -> Result<()> {
     let rt = SceneRuntime::load_file(scene_path)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&rt.info)?);
+        let rep = InfoReport {
+            schema_version: SCHEMA_VERSION,
+            info: &rt.info,
+        };
+        println!("{}", serde_json::to_string_pretty(&rep)?);
     } else {
         println!(
             "{}  {} fps  {} frames  {:.3}s",

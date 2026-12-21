@@ -30,7 +30,8 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/cli.rs` | `clap` CLI definition for all 8 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`). |
 | `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
 | `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
-| `src/shader/preview.wgsl` | Unified 6-pass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) with shared clean-filter/shadow/lighting helpers and uniform-flow `fwidth`. |
+| `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) with per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |
+| `src/shader/edge.wgsl` | Screen-space silhouette + crease lineart shader (4-neighbor `matte` + 3×3 Sobel `depth`/`normal` via `textureLoad`). |
 | `src/scene/mod.rs` | `SceneData` state, `push_instance`, shared `push_mesh_instance` (anchor & auto-scale), camera/sky setup, and `CameraUniforms` builder. |
 | `src/scene/types.rs` | Semantic `group` IDs, buffer caps, `MeshId`, GPU-aligned structs (`Triangle`, `MeshTriangle`, `InstanceData`, `CameraUniforms`), `RenderPass`, octahedral normal codec, `cofactor_mat3`, and typed primitive parameter structs. |
 | `src/scene/math.rs` | `Frame`, `look_at_basis`, `rx`/`ry`/`rz`, color/noise helpers, `smoothstep`, `ease_in_out`, `ease_spring`, `aabb_corners`. |
@@ -45,11 +46,13 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/lua_rt/stdlib.rs` | Luau globals (`GROUND`..`BACKDROP`, `vec`, `rx`/`ry`/`rz`, `frame`, easing curves, `look_at`, `catmull_rom`, `cam_orbit`, `cam_dolly`, `cam_handheld`). |
 | `src/lua_rt/tests.rs` | Unit tests for Luau sandboxing, hints, math edge cases, NaN guards, mid-shot errors, primitives, and model option validation. |
 | `src/gpu/mod.rs` | Re-exports for the headless `wgpu` backend. |
-| `src/gpu/probe.rs` | `PREVIEW_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
-| `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), target textures, bind group builders. |
+| `src/gpu/context.rs` | Shared `GpuContext` (adapter selection, device/queue, adapter limits capped at `512 MiB`) reusable by `HeadlessRenderer` and upcoming `postprod`. |
+| `src/gpu/shader_abi.rs` | `validate --shader fx.wgsl` validator via `naga` (`PostUniforms` 160 B prelude with user-relative line numbers, `@group(0)` ABI checks, storage-texture/atomic rejection). |
+| `src/gpu/probe.rs` | `PREVIEW_WGSL` + `EDGE_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
+| `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), `edge` pipeline/bind-group helpers, target textures, bind group builders. |
 | `src/gpu/batch.rs` | `InstanceBatcher` (already-sorted fast path, counting sort, fallback sort, shared run emitter) and `grow_storage_buffer`. |
 | `src/gpu/readback.rs` | `FrameConsumer`, `FrameTag`, `RING_SIZE`, row-alignment helpers, and triple-buffered FIFO `ReadbackRing`. |
-| `src/gpu/renderer.rs` | `HeadlessRenderer`, adapter selection, MSAA/target/buffer setup helpers, retained mesh sync, and `submit_pass`/`flush`. |
+| `src/gpu/renderer.rs` | `HeadlessRenderer` over `GpuContext`, triple-buffered `tri_buffers`/`instance_buffers` (`geo_slot` switched once per `upload_frame`), lazy `EdgeTargets`, retained mesh sync, and `submit_pass`/`flush`. |
 | `src/cpu_raster/mod.rs` | `CpuRasterizer`, solid/row-constant sky fill, shadow dispatch, conservative AABB frustum culling for instances. |
 | `src/cpu_raster/raster.rs` | `FrameContext`, near-plane Sutherland-Hodgman clipping, triangle setup, and pass dispatch. |
 | `src/cpu_raster/passes.rs` | Tight monomorphic per-pass raster loops (`matte`, `depth`, `normal`, `wire`, `guide`). |
@@ -79,14 +82,15 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
    - `Triangle`: `48 B`
    - `MeshTriangle`: `64 B`
    - `InstanceData`: `80 B`
-   - `CameraUniforms`: `144 B`
+   - `CameraUniforms`: `160 B` (`ground_color` added in `v0.3.1`)
    Keep `src/shader/preview.wgsl` struct layouts in lockstep with `src/scene/types.rs`.
 2. **Reversed-Z depth:** Depth buffer clears to `0.0`, compares with `GreaterEqual` (GPU) / `>=` (CPU), and `near` plane maps to `1.0`. Depth attachment uses `StoreOp::Discard`.
-3. **WGSL uniformity for `fwidth`:** `fwidth(v.weights)` runs inside uniform `if (pass_id == 1u)`. `fwidth(wp.xz)` runs inside uniform `if (u.settings.y == 0u && u.extra.y > 0.0)` **before** branching on non-uniform `v.group == 0u`.
-4. **Visual vs. control passes:** `guide`, `clean`, and `wire` (`RenderPass::is_visual()`) receive MSAA (`--msaa 4`) and `--guides`. Control passes (`depth`, `matte`, `normal`) always stay `1×` and uncontaminated by overlays.
-5. **GPU ↔ CPU parity:** `src/cpu_raster/` mirrors `src/shader/preview.wgsl` across all 6 passes, shadows, procedural grid, smooth octahedral normals, barycentric wireframe, and `--guides` (verified by `passes::gpu_vs_cpu_parity_all_passes` and `glb::glb_six_passes_shadows_wire_and_cpu_gpu_parity`).
-6. **Sandboxing:** Luau runs with `sandbox(true)`, `64 MiB` memory limit, and `500 ms` / `500k` step budget. `.glb` paths must be relative with `.glb` extension and canonicalize inside the scene directory or `--assets-dir` (symlinks escaping the root are blocked).
-7. **MSRV & CI:** Edition `2024`, MSRV Rust `1.88`. Every change must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Keep cross-platform `#[cfg(target_os = ...)]` / `#[cfg(unix)]` / `#[cfg(windows)]` guards intact.
+3. **WGSL uniformity for `fwidth`:** `fwidth(v.weights)` runs inside uniform `if (pass_id == 1u)`. `fwidth(wp.xz)` runs inside uniform `if (u.extra.y > 0.0)` **before** branching on non-uniform `v.group == 0u`.
+4. **Visual vs. control passes:** `guide`, `clean`, and `wire` (`RenderPass::is_visual()`) receive MSAA (`--msaa 4`) and `--guides`. Control passes (`depth`, `matte`, `normal`, `edge`) always stay `1×` and uncontaminated by overlays.
+5. **GPU ↔ CPU parity:** `src/cpu_raster/` mirrors `src/shader/preview.wgsl` and `src/shader/edge.wgsl` across all 7 passes, ground-tinted shadows, procedural grid, per-fragment Phong lighting, smooth analytical/octahedral normals, barycentric wireframe, and `--guides`.
+6. **Sandboxing:** Luau runs with `sandbox(true)`, `64 MiB` memory limit, and `500 ms` / `500k` step budget. Both `.glb` (`scene:model`) and `.luau` (`include`) paths must be relative and canonicalize inside the scene directory or `--assets-dir` (symlinks escaping the root are blocked). `.glb` enforces tree-only node traversal (`visited_nodes`, `MAX_GLTF_NODE_VISITS`) and index caps before allocation; `include()` enforces depth `<= 8`, cycle detection, caching, and recursive `Table::set_readonly(true)`.
+7. **Atomic outputs & JSON contract:** PNGs and JSON manifests write via sibling temp file + `rename` (`write_file_atomic`) with RAII cleanup; `VideoWriter::finish` closes all stdin pipes before joining/verifying in parallel. Every `--json` response (and structured JSON error) includes `schema_version: 1`.
+8. **MSRV & CI:** Edition `2024`, MSRV Rust `1.88`. Every change must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Keep cross-platform `#[cfg(target_os = ...)]` / `#[cfg(unix)]` / `#[cfg(windows)]` guards intact.
 
 ## How to Extend
 

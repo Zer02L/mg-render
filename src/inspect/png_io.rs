@@ -72,26 +72,22 @@ pub fn read_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 }
 
 pub fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let file = File::create(path)
-        .with_context(|| format!("failed to create PNG file {}", path.display()))?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder
-        .write_header()
-        .with_context(|| format!("failed to write PNG header {}", path.display()))?;
-    writer
-        .write_image_data(rgba)
-        .with_context(|| format!("failed to write PNG pixel data {}", path.display()))?;
-    Ok(())
+    crate::commands::write_file_atomic(path, |tmp_path| {
+        let file = File::create(tmp_path)
+            .with_context(|| format!("failed to create PNG file {}", tmp_path.display()))?;
+        let w = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .with_context(|| format!("failed to write PNG header {}", path.display()))?;
+        writer
+            .write_image_data(rgba)
+            .with_context(|| format!("failed to write PNG pixel data {}", path.display()))?;
+        Ok(())
+    })
 }
 
 pub(crate) fn resize_rgba(

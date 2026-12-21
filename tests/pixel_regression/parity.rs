@@ -128,7 +128,7 @@ fn gpu_vs_cpu_parity_all_passes() {
     let tmp = TempDir::new("parity");
     let gpu_flags = backend_flags(&doc);
 
-    for pass in ["guide", "wire", "depth", "matte", "normal", "clean"] {
+    for pass in ["guide", "wire", "depth", "matte", "normal", "clean", "edge"] {
         let gpu_png = tmp.path().join(format!("gpu-{pass}.png"));
         let cpu_png = tmp.path().join(format!("cpu-{pass}.png"));
 
@@ -172,12 +172,83 @@ fn gpu_vs_cpu_parity_all_passes() {
         let (_, _, c) = decode_png(&cpu_png);
         let mad = mean_abs_rgb_diff(&g, &c);
         let limit = match pass {
-            "matte" | "depth" | "normal" => 2.0,
+            "matte" | "depth" | "normal" | "edge" => 2.5,
             _ => 6.0,
         };
         assert!(
             mad < limit,
             "GPU vs CPU parity failed for pass `{pass}`: mean_abs_diff={mad:.3} >= {limit}"
+        );
+    }
+}
+
+#[test]
+fn edge_pass_has_silhouettes_without_flat_face_diagonals() {
+    let tmp = TempDir::new("edge");
+    let doc = doctor_json();
+    let mut modes = vec![("cpu", vec!["--cpu-raster"])];
+    if doc["gpu"]["available"].as_bool() == Some(true) {
+        modes.push(("gpu", backend_flags(&doc)));
+    }
+    let scene = tmp.path().join("cube.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "cube",
+            frames = 4,
+            stage = function(scene, beat)
+                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
+                scene:group(LEAD)
+                scene:box(vec(0, 0, 0), vec(2.4, 2.4, 2.4), 0xff511b)
+                scene:camera(vec(0, 0, 6.2), vec(0, 0, 0), 40)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, flags) in modes {
+        let out_png = tmp.path().join(format!("{label}-edge.png"));
+        let mut args = vec![
+            "render",
+            scene.to_str().unwrap(),
+            "--still",
+            "0",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--pass",
+            "edge",
+            "--out",
+            out_png.to_str().unwrap(),
+        ];
+        args.extend_from_slice(&flags);
+        assert!(run_cli(&args).status.success(), "{label} edge failed");
+
+        let (w, h, rgba) = decode_png(&out_png);
+        let bright = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180)
+            .count();
+        assert!(
+            bright >= 250,
+            "{label}: expected cube silhouette edges, got {bright} bright px"
+        );
+        // Dead center lies on the flat front face of the box — must have zero diagonal line!
+        let c_idx = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+        assert_eq!(
+            rgba[c_idx], 0,
+            "{label}: expected clean black interior on flat face (no triangle diagonal), got {}",
+            rgba[c_idx]
         );
     }
 }

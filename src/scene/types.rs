@@ -93,22 +93,23 @@ pub struct Triangle {
 
 const _: () = assert!(std::mem::size_of::<Triangle>() == 48);
 
-/// GPU-aligned camera and pass uniforms matching `preview.wgsl` (144 bytes).
+/// GPU-aligned camera and pass uniforms matching `preview.wgsl` (160 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct CameraUniforms {
-    pub origin: [f32; 4],     // cam.xyz, focus_dist
-    pub forward: [f32; 4],    // forward.xyz, near
-    pub horizontal: [f32; 4], // right.xyz, focal_px
-    pub vertical: [f32; 4],   // up.xyz, far_fog
-    pub light: [f32; 4],      // sun_dir.xyz, shadow_enabled
-    pub horizon: [f32; 4],    // low_rgb (0..255), width
-    pub zenith: [f32; 4],     // high_rgb (0..255), height
+    pub origin: [f32; 4],       // cam.xyz, focus_dist
+    pub forward: [f32; 4],      // forward.xyz, near
+    pub horizontal: [f32; 4],   // right.xyz, focal_px
+    pub vertical: [f32; 4],     // up.xyz, far_fog
+    pub light: [f32; 4],        // sun_dir.xyz, shadow_enabled
+    pub horizon: [f32; 4],      // low_rgb (0..255), width
+    pub zenith: [f32; 4],       // high_rgb (0..255), height
     pub settings: [u32; 4], // pass_id, is_shadow, tri_count, flags (bit0=guides, bit1=clean_filter)
     pub extra: [f32; 4], // ground_y, grid_spacing (0=off), depth_near (0=auto), depth_far (0=auto)
+    pub ground_color: [f32; 4], // ground_rgb (0..255), is_ink (1.0 or 0.0)
 }
 
-const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 144);
+const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 160);
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,6 +121,7 @@ pub enum RenderPass {
     Matte,
     Clean,
     Normal,
+    Edge,
 }
 
 impl RenderPass {
@@ -130,6 +132,7 @@ impl RenderPass {
             Self::Depth => 2,
             Self::Matte => 3,
             Self::Normal => 4,
+            Self::Edge => 5,
         }
     }
 
@@ -138,7 +141,7 @@ impl RenderPass {
     }
 
     /// Visual passes that benefit from MSAA and composition `--guides` overlays.
-    /// Control-map passes (`depth`, `matte`, `normal`) stay crisp 1x and uncontaminated.
+    /// Control-map passes (`depth`, `matte`, `normal`, `edge`) stay crisp 1x and uncontaminated.
     pub const fn is_visual(self) -> bool {
         matches!(self, Self::Guide | Self::Wire | Self::Clean)
     }
@@ -151,6 +154,7 @@ impl RenderPass {
             Self::Matte => "matte",
             Self::Clean => "clean",
             Self::Normal => "normal",
+            Self::Edge => "edge",
         }
     }
 }
@@ -204,6 +208,17 @@ pub fn cofactor_mat3(m: Mat3) -> Mat3 {
         m.z_axis.cross(m.x_axis),
         m.x_axis.cross(m.y_axis),
     )
+}
+
+/// Sign-preserving normal matrix (`sign(det(m)) * cofactor(m)`), numerically stable for small
+/// scales without matrix inversion and preserving outward orientation under mirrored transforms.
+pub fn normal_matrix(m: Mat3) -> Mat3 {
+    let cof = cofactor_mat3(m);
+    if m.x_axis.dot(cof.x_axis) < 0.0 {
+        -cof
+    } else {
+        cof
+    }
 }
 
 /// Typed parameters for `SceneData::push_instance`.

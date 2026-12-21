@@ -1,7 +1,7 @@
 use glam::Vec3;
 use std::collections::HashSet;
 
-use crate::scene::{MeshTriangle, aabb_corners, encode_oct_normal};
+use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, aabb_corners, encode_oct_normal};
 
 use super::PrimitiveKey;
 
@@ -23,6 +23,33 @@ fn push_flat_tri(out: &mut Vec<MeshTriangle>, a: Vec3, b: Vec3, c: Vec3, color: 
         nb: packed,
         nc: packed,
         flags: 0,
+        _pad: [0; 2],
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_smooth_tri(
+    out: &mut Vec<MeshTriangle>,
+    a: Vec3,
+    na: Vec3,
+    b: Vec3,
+    nb: Vec3,
+    c: Vec3,
+    nc: Vec3,
+    color: u32,
+) {
+    if (b - a).cross(c - a).length() < 1e-12 {
+        return;
+    }
+    out.push(MeshTriangle {
+        a: a.to_array(),
+        color,
+        b: b.to_array(),
+        na: encode_oct_normal(na),
+        c: c.to_array(),
+        nb: encode_oct_normal(nb),
+        nc: encode_oct_normal(nc),
+        flags: MESH_TRI_SMOOTH_NORMAL,
         _pad: [0; 2],
     });
 }
@@ -74,10 +101,28 @@ pub(crate) fn build_primitive_mesh(key: PrimitiveKey) -> (Vec<MeshTriangle>, Vec
                     let v = Vec3::new(ca * sb, sa, ca * cb);
                     if i > 0 && j > 0 {
                         if j > 1 {
-                            push_flat_tri(&mut tris, prev, *slot, v, white);
+                            push_smooth_tri(
+                                &mut tris,
+                                prev,
+                                prev.normalize(),
+                                *slot,
+                                slot.normalize(),
+                                v,
+                                v.normalize(),
+                                white,
+                            );
                         }
                         if j < lat_steps {
-                            push_flat_tri(&mut tris, prev, v, last, white);
+                            push_smooth_tri(
+                                &mut tris,
+                                prev,
+                                prev.normalize(),
+                                v,
+                                v.normalize(),
+                                last,
+                                last.normalize(),
+                                white,
+                            );
                         }
                     }
                     prev = *slot;
@@ -96,7 +141,8 @@ pub(crate) fn build_primitive_mesh(key: PrimitiveKey) -> (Vec<MeshTriangle>, Vec
             for i in 1..=n {
                 let th = std::f32::consts::TAU * (i as f32 / n as f32);
                 let q = Vec3::new(th.sin(), 0.0, th.cos());
-                push_flat_quad(&mut tris, a + prev, b + prev, b + q, a + q, white);
+                push_smooth_tri(&mut tris, a + prev, prev, b + prev, prev, b + q, q, white);
+                push_smooth_tri(&mut tris, a + prev, prev, b + q, q, a + q, q, white);
                 push_flat_tri(&mut tris, a, a + prev, a + q, white);
                 push_flat_tri(&mut tris, b, b + q, b + prev, white);
                 prev = q;
@@ -111,7 +157,15 @@ pub(crate) fn build_primitive_mesh(key: PrimitiveKey) -> (Vec<MeshTriangle>, Vec
             for i in 1..=n {
                 let th = std::f32::consts::TAU * (i as f32 / n as f32);
                 let q = Vec3::new(th.sin(), 0.0, th.cos());
-                push_flat_tri(&mut tris, a + prev, b, a + q, white);
+                let n_prev = Vec3::new(prev.x, 1.0, prev.z).normalize();
+                let n_q = Vec3::new(q.x, 1.0, q.z).normalize();
+                let mid = (prev + q).normalize_or_zero();
+                let n_apex = if mid.length_squared() > 1e-6 {
+                    Vec3::new(mid.x, 1.0, mid.z).normalize()
+                } else {
+                    Vec3::Y
+                };
+                push_smooth_tri(&mut tris, a + prev, n_prev, b, n_apex, a + q, n_q, white);
                 push_flat_tri(&mut tris, a, a + prev, a + q, white);
                 prev = q;
             }

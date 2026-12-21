@@ -117,3 +117,82 @@ return {{
         );
     }
 }
+
+#[test]
+fn colored_ground_preserves_tint_and_grid_under_shadow() {
+    let tmp = TempDir::new("shadow-tint");
+    let doc = doctor_json();
+    let mut modes = vec![("cpu", vec!["--cpu-raster"])];
+    if doc["gpu"]["available"].as_bool() == Some(true) {
+        modes.push(("gpu", backend_flags(&doc)));
+    }
+
+    let scene = tmp.path().join("blue_ground.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "blue-shadow",
+            frames = 4,
+            stage = function(scene, beat)
+                scene:sky(0xdce8f8, 0xa8c0e0, vec(0.65, 0.7, 0.0), 120)
+                scene:ground(40, 0x5888d8, 0.0, 1.0)
+                scene:group(PROP)
+                scene:box(vec(0, 1.0, 0), vec(1.5, 2.0, 1.5), 0xff511b)
+                scene:camera(vec(-1.0, 4.2, 6.5), vec(-1.0, 0.2, 0.0), 35)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, flags) in modes {
+        let png = tmp.path().join(format!("{label}-blue.png"));
+        let mut args = vec![
+            "render",
+            scene.to_str().unwrap(),
+            "--still",
+            "0",
+            "--width",
+            "480",
+            "--height",
+            "270",
+            "--msaa",
+            "1",
+            "--out",
+            png.to_str().unwrap(),
+        ];
+        args.extend_from_slice(&flags);
+        assert!(run_cli(&args).status.success(), "{label} failed");
+
+        let (_, _, rgba) = decode_png(&png);
+        let mut blue_shadow_px = 0usize;
+        let mut min_luma = 255u32;
+        let mut max_luma = 0u32;
+        for px in rgba.as_chunks::<4>().0 {
+            let r = px[0] as i32;
+            let g = px[1] as i32;
+            let b = px[2] as i32;
+            // Inside the shadow on blue ground, blue stays noticeably stronger than red.
+            if b > r + 15 && b < 150 && r < 110 && g < 130 {
+                blue_shadow_px += 1;
+                let lum = (r + g + b) as u32 / 3;
+                min_luma = min_luma.min(lum);
+                max_luma = max_luma.max(lum);
+            }
+        }
+        assert!(
+            blue_shadow_px >= 200,
+            "{label}: expected blue-tinted shadow pixels, got {blue_shadow_px}"
+        );
+        assert!(
+            max_luma.saturating_sub(min_luma) >= 6,
+            "{label}: expected grid line luminance variation inside shadow, got {min_luma}..{max_luma}"
+        );
+    }
+}

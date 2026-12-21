@@ -59,13 +59,18 @@ pub(crate) fn register_globals(lua: &Lua) -> Result<()> {
     )?;
     g.set(
         "mix",
-        lua.create_function(|_, (a, b, t): (Value, Value, f32)| match (&a, &b) {
-            (Value::Vector(va), Value::Vector(vb)) => {
-                let va = Vec3::new(va.x(), va.y(), va.z());
-                let vb = Vec3::new(vb.x(), vb.y(), vb.z());
+        lua.create_function(|_, (a, b, t): (Value, Value, f32)| {
+            if matches!(
+                (&a, &b),
+                (
+                    Value::Vector(_) | Value::Table(_),
+                    Value::Vector(_) | Value::Table(_)
+                )
+            ) {
+                let va = value_to_vec3(&a)?;
+                let vb = value_to_vec3(&b)?;
                 Ok(Value::Vector(vec3_to_lua(va.lerp(vb, t))))
-            }
-            _ => {
+            } else {
                 let fa = value_to_f32(&a)?;
                 let fb = value_to_f32(&b)?;
                 Ok(Value::Number((fa + (fb - fa) * t) as f64))
@@ -137,7 +142,15 @@ pub(crate) fn register_globals(lua: &Lua) -> Result<()> {
                         + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
                         + (-a + 3.0 * b - 3.0 * c + d) * t3)
                 };
-                if matches!((&p0, &p1, &p2, &p3), (Value::Vector(_), _, _, _)) {
+                if matches!(
+                    (&p0, &p1, &p2, &p3),
+                    (
+                        Value::Vector(_) | Value::Table(_),
+                        Value::Vector(_) | Value::Table(_),
+                        Value::Vector(_) | Value::Table(_),
+                        Value::Vector(_) | Value::Table(_),
+                    )
+                ) {
                     let v0 = value_to_vec3(&p0)?;
                     let v1 = value_to_vec3(&p1)?;
                     let v2 = value_to_vec3(&p2)?;

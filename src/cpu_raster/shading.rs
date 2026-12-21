@@ -78,6 +78,89 @@ pub(crate) fn shade_vertex_rgb(base_rgb: [f32; 3], n: Vec3, sun: Vec3, is_ink: b
 }
 
 #[inline]
+pub(crate) fn shade_shadow_rgb(ground_rgb: [f32; 3], sun: Vec3, is_ink: bool) -> [f32; 3] {
+    let lit = shade_vertex_rgb(ground_rgb, Vec3::Y, sun, is_ink);
+    [lit[0] * 0.42, lit[1] * 0.42, lit[2] * 0.42]
+}
+
+#[inline]
+fn sample_rgb_f32(buf: &[u8], w: usize, h: usize, x: isize, y: isize) -> [f32; 3] {
+    let cx = x.clamp(0, w.saturating_sub(1) as isize) as usize;
+    let cy = y.clamp(0, h.saturating_sub(1) as isize) as usize;
+    let i = (cy * w + cx) * 4;
+    [
+        buf[i] as f32 / 255.0,
+        buf[i + 1] as f32 / 255.0,
+        buf[i + 2] as f32 / 255.0,
+    ]
+}
+
+/// Compose silhouette + crease lineart matching `src/shader/edge.wgsl` byte-for-byte.
+pub(crate) fn compose_edge(
+    depth_rgba: &[u8],
+    normal_rgba: &[u8],
+    matte_rgba: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut [u8],
+) {
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        let yi = y as isize;
+        for x in 0..w {
+            let xi = x as isize;
+            let mc = sample_rgb_f32(matte_rgba, w, h, xi, yi);
+            let mut m_max = 0.0_f32;
+            for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let mn = sample_rgb_f32(matte_rgba, w, h, xi + ox, yi + oy);
+                m_max = m_max
+                    .max((mc[0] - mn[0]).abs())
+                    .max((mc[1] - mn[1]).abs())
+                    .max((mc[2] - mn[2]).abs());
+            }
+            let e_matte = if m_max > 0.02 { 1.0_f32 } else { 0.0_f32 };
+
+            let d00 = sample_rgb_f32(depth_rgba, w, h, xi - 1, yi - 1)[0];
+            let d10 = sample_rgb_f32(depth_rgba, w, h, xi, yi - 1)[0];
+            let d20 = sample_rgb_f32(depth_rgba, w, h, xi + 1, yi - 1)[0];
+            let d01 = sample_rgb_f32(depth_rgba, w, h, xi - 1, yi)[0];
+            let d21 = sample_rgb_f32(depth_rgba, w, h, xi + 1, yi)[0];
+            let d02 = sample_rgb_f32(depth_rgba, w, h, xi - 1, yi + 1)[0];
+            let d12 = sample_rgb_f32(depth_rgba, w, h, xi, yi + 1)[0];
+            let d22 = sample_rgb_f32(depth_rgba, w, h, xi + 1, yi + 1)[0];
+            let dg_x = -d00 + d20 - 2.0 * d01 + 2.0 * d21 - d02 + d22;
+            let dg_y = -d00 - 2.0 * d10 - d20 + d02 + 2.0 * d12 + d22;
+            let e_depth = smoothstep(0.03, 0.12, (dg_x * dg_x + dg_y * dg_y).sqrt());
+
+            let n00 = sample_rgb_f32(normal_rgba, w, h, xi - 1, yi - 1);
+            let n10 = sample_rgb_f32(normal_rgba, w, h, xi, yi - 1);
+            let n20 = sample_rgb_f32(normal_rgba, w, h, xi + 1, yi - 1);
+            let n01 = sample_rgb_f32(normal_rgba, w, h, xi - 1, yi);
+            let n21 = sample_rgb_f32(normal_rgba, w, h, xi + 1, yi);
+            let n02 = sample_rgb_f32(normal_rgba, w, h, xi - 1, yi + 1);
+            let n12 = sample_rgb_f32(normal_rgba, w, h, xi, yi + 1);
+            let n22 = sample_rgb_f32(normal_rgba, w, h, xi + 1, yi + 1);
+            let mut n_grad_sq = 0.0_f32;
+            for c in 0..3 {
+                let gx = -n00[c] + n20[c] - 2.0 * n01[c] + 2.0 * n21[c] - n02[c] + n22[c];
+                let gy = -n00[c] - 2.0 * n10[c] - n20[c] + n02[c] + 2.0 * n12[c] + n22[c];
+                n_grad_sq += gx * gx + gy * gy;
+            }
+            let e_norm = smoothstep(0.28, 0.70, n_grad_sq.sqrt());
+
+            let edge = e_matte.max(e_depth).max(e_norm).clamp(0.0, 1.0);
+            let v = (edge * 255.0).round() as u8;
+            let idx = (y * w + x) * 4;
+            out[idx] = v;
+            out[idx + 1] = v;
+            out[idx + 2] = v;
+            out[idx + 3] = 255;
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn unpack_rgb(hex: u32) -> [f32; 3] {
     hex_to_rgb255(hex)
 }

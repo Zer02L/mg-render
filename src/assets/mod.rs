@@ -20,6 +20,7 @@ pub const MAX_GLB_VERTICES: usize = 500_000;
 pub const MAX_GLB_TRIANGLES: usize = 500_000;
 pub const MAX_RETAINED_TRIANGLES: usize = 1_500_000;
 pub const MAX_GLTF_NODE_DEPTH: usize = 64;
+pub const MAX_GLTF_NODE_VISITS: usize = 65_536;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PrimitiveKey {
@@ -315,12 +316,25 @@ impl AssetRegistry {
         Ok(mesh)
     }
 
+    pub fn resolve_sandboxed_luau_path(&self, rel_path: &str) -> Result<PathBuf> {
+        self.resolve_sandboxed_path(rel_path, "luau", "include")
+    }
+
     fn resolve_sandboxed_glb_path(&self, rel_path: &str) -> Result<PathBuf> {
+        self.resolve_sandboxed_path(rel_path, "glb", "scene:model")
+    }
+
+    fn resolve_sandboxed_path(
+        &self,
+        rel_path: &str,
+        expected_ext: &str,
+        caller: &str,
+    ) -> Result<PathBuf> {
         if rel_path.is_empty() {
-            bail!("scene:model path cannot be empty");
+            bail!("{caller} path cannot be empty");
         }
         if rel_path.chars().any(|c| c.is_control() || c == '\0') {
-            bail!("scene:model path contains invalid control characters");
+            bail!("{caller} path contains invalid control characters");
         }
         let has_win_drive = {
             let b = rel_path.as_bytes();
@@ -328,29 +342,29 @@ impl AssetRegistry {
         };
         if rel_path.starts_with('/') || rel_path.starts_with('\\') || has_win_drive {
             bail!(
-                "scene:model path traversal blocked: absolute path {rel_path:?} is not allowed; use a relative .glb path inside the scene directory or --assets-dir"
+                "{caller} path traversal blocked: absolute path {rel_path:?} is not allowed; use a relative .{expected_ext} path inside the scene directory or --assets-dir"
             );
         }
         let rel = Path::new(rel_path);
         if rel.is_absolute() {
-            bail!("scene:model path traversal blocked: absolute path {rel_path:?} is not allowed");
+            bail!("{caller} path traversal blocked: absolute path {rel_path:?} is not allowed");
         }
         for comp in rel.components() {
             match comp {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     bail!(
-                        "scene:model path traversal blocked: {rel_path:?} must stay inside the scene directory or --assets-dir"
+                        "{caller} path traversal blocked: {rel_path:?} must stay inside the scene directory or --assets-dir"
                     );
                 }
                 Component::CurDir | Component::Normal(_) => {}
             }
         }
-        let is_glb = rel
+        let has_ext = rel
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
-        if !is_glb {
-            bail!("scene:model only supports binary `.glb` files (got {rel_path:?})");
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        if !has_ext {
+            bail!("{caller} only supports `.{expected_ext}` files (got {rel_path:?})");
         }
 
         let mut roots: Vec<&Path> = vec![&self.scene_root];
@@ -367,18 +381,18 @@ impl AssetRegistry {
             }
             let canon = std::fs::canonicalize(&candidate).with_context(|| {
                 format!(
-                    "scene:model failed to resolve {rel_path:?} under {} (broken symlink?)",
+                    "{caller} failed to resolve {rel_path:?} under {} (broken symlink?)",
                     root.display()
                 )
             })?;
             if !canon.starts_with(root) {
                 bail!(
-                    "scene:model path traversal blocked: {rel_path:?} resolves outside allowed directory {}",
+                    "{caller} path traversal blocked: {rel_path:?} resolves outside allowed directory {}",
                     root.display()
                 );
             }
             if !canon.is_file() {
-                bail!("scene:model target is not a regular file: {rel_path:?}");
+                bail!("{caller} target is not a regular file: {rel_path:?}");
             }
             return Ok(canon);
         }
@@ -390,7 +404,7 @@ impl AssetRegistry {
             ""
         };
         bail!(
-            "scene:model could not find {rel_path:?} inside [{}]{hint}",
+            "{caller} could not find {rel_path:?} inside [{}]{hint}",
             searched.join(", ")
         );
     }

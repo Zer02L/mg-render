@@ -16,6 +16,7 @@ use super::{check_no_overwrite, validate_msaa, validate_resolution};
 
 #[derive(Serialize)]
 struct InspectGlbReport {
+    schema_version: u32,
     ok: bool,
     sha256: String,
     #[serde(flatten)]
@@ -138,6 +139,7 @@ pub(crate) fn cmd_inspect_glb(args: InspectGlbArgs) -> Result<()> {
     };
 
     let report = InspectGlbReport {
+        schema_version: crate::cli::SCHEMA_VERSION,
         ok: true,
         sha256,
         meta,

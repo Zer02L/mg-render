@@ -6,7 +6,9 @@ Units: **metres**, **Y up**, right-handed coordinates. All durations are whole f
 
 ```lua
 return {
-    fps = 24, -- integer 1..=240
+    fps = 24,       -- integer 1..=240
+    width = 1920,   -- optional default width (1..=4096; overridden by CLI --width/--draft)
+    height = 1080,  -- optional default height (1..=4096; overridden by CLI --height/--draft)
     shots = {
         {
             name = "shot-slug", -- non-empty string
@@ -41,11 +43,13 @@ return {
   - `rx(rad)`, `ry(rad)`, `rz(rad)` → `Basis` (supports `a * b` and `basis * vec`)
   - `frame(origin?, basis?)` → `Frame` (`f:at(offset, rot?)`, `f:pt(p)`, or `f(p)`)
 - **Math & color:**
-  - `clamp(x, lo, hi)`, `sat(x)`, `mix(a, b, t)` (number or vector)
+  - `clamp(x, lo, hi)`, `sat(x)`, `mix(a, b, t)` (number, `vec`, or `{x, y, z}` table)
   - `smoothstep(a, b, x)`, `ease_in_out(t)`, `noise(seed_u32)` (`0..1`)
   - `ink(0xRRGGBB)` (unshaded flat color), `rgb(r, g, b)` (`0..255`)
+- **Modules:**
+  - `include("shared/props.luau")` — sandboxed read-only module loader (relative `.luau` under scene dir or `--assets-dir`, max depth `8`, max `1 MiB`, cycle detection, cached per VM, returned tables recursively frozen).
 - **Camera & spline helpers:**
-  - `catmull_rom(p0, p1, p2, p3, t)` — smooth spline interpolation (number or `vec`).
+  - `catmull_rom(p0, p1, p2, p3, t)` — smooth spline interpolation (number, `vec`, or `{x, y, z}` table).
   - `cam_orbit(target, radius, height, angle_rad)` — circular orbit position around `target`.
   - `cam_dolly(from, to, t, ease?)` — dolly interpolation (`ease_in_out` by default; pass `false` for linear).
   - `cam_handheld(base_pos, time, amp?, freq?)` — deterministic smooth handheld sway (defaults `amp = 0.05`, `freq = 1.6`).
@@ -74,6 +78,6 @@ return {
 
 ## Render Passes (`--pass` / `--passes`) & Overlays
 
-- Passes: `guide` (default shaded + sky + shadows) | `wire` (anti-aliased barycentric wireframe) | `depth` (normalized depth map, optional `--depth-range near,far`) | `matte` (semantic group ID mask) | `normal` (camera-space normal map) | `clean` (empty plate without actors/props/fx).
-- Multi-pass: `--passes guide,depth,matte,wire,normal` evaluates Luau and uploads geometry **once** per frame.
-- Overlays & inspection: `--guides` (thirds, 90% safe-frame, center crosshair), `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal` stay crisp `1x`), `--still <N> --quad-view` (2×2 PNG), `--sheet-mode auto|shots|uniform` (per-shot grid for `2..=16` shots), `mg-render diff a.png b.png`.
+- Passes: `guide` (default per-fragment Phong + sky + ground-tinted shadows) | `wire` (anti-aliased barycentric wireframe) | `depth` (normalized depth map, optional `--depth-range near,far` or use `suggested_depth_range` from `validate`) | `matte` (semantic group ID mask) | `normal` (camera-space smooth normal map) | `edge` (silhouette & crease lineart via 3×3 Sobel on `depth`/`normal`/`matte`, no flat-face diagonals) | `clean` (empty plate without actors/props/fx).
+- Multi-pass: `--passes guide,depth,matte,wire,normal,edge` evaluates Luau and uploads geometry **once** per frame.
+- Overlays & inspection: `--guides` (thirds, 90% safe-frame, center crosshair), `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal`/`edge` stay crisp `1x`), `--still <N> --quad-view` (2×2 PNG), `--sheet-mode auto|shots|uniform` (per-shot grid for `2..=16` shots), `mg-render diff a.png b.png`.

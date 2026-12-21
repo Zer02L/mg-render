@@ -6,6 +6,7 @@ use super::png_io::{read_png_rgba, write_png_rgba};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DiffReport {
+    pub schema_version: u32,
     pub ok: bool,
     pub image_a: String,
     pub image_b: String,
@@ -112,6 +113,7 @@ pub fn diff_pngs(
     };
 
     Ok(DiffReport {
+        schema_version: crate::cli::SCHEMA_VERSION,
         ok: true,
         image_a: a_path.display().to_string(),
         image_b: b_path.display().to_string(),

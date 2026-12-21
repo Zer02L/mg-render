@@ -452,3 +452,83 @@ return {
     let sheet4 = std::fs::read(tmp.path().join("j4.sheet.png")).unwrap();
     assert_eq!(sheet1, sheet4, "parallel GLB/instancing sheets must match");
 }
+
+#[test]
+fn mirrored_glb_normal_parity_gpu_vs_cpu() {
+    let tmp = TempDir::new("glb-mirror");
+    let doc = doctor_json();
+    if doc["gpu"]["available"].as_bool() != Some(true) {
+        eprintln!("skipping mirrored_glb_normal_parity_gpu_vs_cpu: no Vulkan adapter");
+        return;
+    }
+    let flags = backend_flags(&doc);
+    let glb_path = tmp.path().join("cyl.glb");
+    write_smooth_cylinder_glb(&glb_path);
+
+    let scene = tmp.path().join("mirror.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "mirror",
+            frames = 4,
+            stage = function(scene, beat)
+                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
+                scene:model("cyl.glb", vec(0, 0, 0), { height = 2.0, scale = vec(-1, 1, 1), anchor = "bottom_center", group = LEAD })
+                scene:camera(vec(0, 1.2, 4.5), vec(0, 1.0, 0), 40)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    let gpu_png = tmp.path().join("gpu-normal.png");
+    let cpu_png = tmp.path().join("cpu-normal.png");
+    let mut gpu_args = vec![
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--pass",
+        "normal",
+        "--out",
+        gpu_png.to_str().unwrap(),
+    ];
+    gpu_args.extend_from_slice(&flags);
+    assert!(run_cli(&gpu_args).status.success());
+    assert!(
+        run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--still",
+            "0",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--pass",
+            "normal",
+            "--cpu-raster",
+            "--out",
+            cpu_png.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    let (_, _, g) = decode_png(&gpu_png);
+    let (_, _, c) = decode_png(&cpu_png);
+    let diff = crate::common::mean_abs_rgb_diff(&g, &c);
+    assert!(
+        diff < 2.0,
+        "mirrored GLB normal GPU vs CPU diverged: {diff:.3}"
+    );
+}

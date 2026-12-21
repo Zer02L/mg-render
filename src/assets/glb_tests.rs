@@ -231,6 +231,83 @@ fn hierarchy_non_uniform_negative_scale_and_strip() {
     assert_eq!(m.tri_count, 2);
     assert!((m.aabb_min.x - 0.0).abs() < 1e-4 && (m.aabb_max.x - 2.0).abs() < 1e-4);
     assert!((m.aabb_max.y - 3.0).abs() < 1e-4);
+    {
+        let inner = reg.read();
+        let t0 = inner.all_triangles[m.tri_offset as usize];
+        assert!(
+            decode_oct_normal(t0.na).z > 0.99
+                && decode_oct_normal(t0.nb).z > 0.99
+                && decode_oct_normal(t0.nc).z > 0.99,
+            "negative-scale node must preserve outward +Z normals, got {:?}",
+            (
+                decode_oct_normal(t0.na),
+                decode_oct_normal(t0.nb),
+                decode_oct_normal(t0.nc)
+            )
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_dag_bomb_and_excessive_indices() {
+    let dir = temp_dir("dos");
+
+    // Diamond DAG: node 0 -> [1, 2], node 1 -> [3], node 2 -> [3]
+    let dag_glb = build_glb(
+        serde_json::json!({
+            "asset": { "version": "2.0" },
+            "nodes": [
+                { "children": [1, 2] },
+                { "children": [3] },
+                { "children": [3] },
+                {}
+            ],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        }),
+        Vec::new(),
+    );
+    std::fs::write(dir.join("dag.glb"), dag_glb).unwrap();
+
+    // Index accessor reporting more than MAX_GLB_TRIANGLES * 3 indices (rejected before collect).
+    let mut bin = Vec::new();
+    let pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (po, pl, pmin, pmax) = push_f32s(&mut bin, &pos);
+    let huge_idx_count = (crate::assets::MAX_GLB_TRIANGLES * 3) + 3;
+    let huge_idx_glb = build_glb(
+        serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": po, "byteLength": pl },
+                { "buffer": 0, "byteOffset": 0, "byteLength": 12 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": pmin, "max": pmax },
+                { "bufferView": 1, "componentType": 5123, "count": huge_idx_count, "type": "SCALAR" }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        }),
+        bin,
+    );
+    std::fs::write(dir.join("huge_idx.glb"), huge_idx_glb).unwrap();
+
+    let reg = AssetRegistry::new(dir.clone(), None);
+    let err_dag = format!("{:#}", reg.get_or_load_glb("dag.glb").unwrap_err());
+    assert!(
+        err_dag.contains("DAG") || err_dag.contains("multiple times"),
+        "expected DAG rejection, got: {err_dag}"
+    );
+    let err_idx = format!("{:#}", reg.get_or_load_glb("huge_idx.glb").unwrap_err());
+    assert!(
+        err_idx.contains("MAX_GLB_TRIANGLES"),
+        "expected index cap rejection, got: {err_idx}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -355,5 +432,88 @@ fn model_height_and_anchor_math() {
     let top = m.transform_point3(Vec3::new(1.0, 6.0, 0.0));
     assert!((bot.x - 0.0).abs() < 1e-4 && (bot.y - 0.5).abs() < 1e-4);
     assert!((top.y - 2.5).abs() < 1e-4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emissive_sets_ink_flag_and_png_texture_sets_avg_color() {
+    let dir = temp_dir("materials");
+    let mut bin = Vec::new();
+    let pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (po, pl, pmin, pmax) = push_f32s(&mut bin, &pos);
+
+    // 2x2 solid red PNG embedded in bufferView 1.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        let px = [255u8, 0, 0, 255];
+        w.write_image_data(&px.repeat(4)).unwrap();
+    }
+    let img_off = bin.len();
+    let img_len = png_bytes.len();
+    bin.extend_from_slice(&png_bytes);
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let tex_glb = build_glb(
+        serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": po, "byteLength": pl },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": img_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": pmin, "max": pmax }
+            ],
+            "images": [{ "bufferView": 1, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [
+                {
+                    "name": "Textured",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "baseColorTexture": { "index": 0 }
+                    }
+                },
+                {
+                    "name": "Glow",
+                    "emissiveFactor": [1.0, 0.4, 0.0],
+                    "pbrMetallicRoughness": { "baseColorFactor": [0.1, 0.1, 0.1, 1.0] }
+                }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 1 }] }
+            ],
+            "nodes": [
+                { "mesh": 0 },
+                { "translation": [2.0, 0.0, 0.0], "mesh": 1 }
+            ],
+            "scenes": [{ "nodes": [0, 1] }],
+            "scene": 0
+        }),
+        bin,
+    );
+    std::fs::write(dir.join("mats.glb"), tex_glb).unwrap();
+
+    let reg = AssetRegistry::new(dir.clone(), None);
+    let m = reg.get_or_load_glb("mats.glb").unwrap();
+    let inner = reg.read();
+    let t_tex = inner.all_triangles[m.tri_offset as usize];
+    let t_glow = inner.all_triangles[m.tri_offset as usize + 1];
+    assert_eq!(
+        t_tex.color, 0x00ff_0000,
+        "expected red avg PNG texture color"
+    );
+    assert!(
+        t_glow.color >= crate::scene::ink(0),
+        "expected INK_FLAG on emissive material, got {:#x}",
+        t_glow.color
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

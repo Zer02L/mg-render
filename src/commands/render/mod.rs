@@ -40,6 +40,7 @@ pub(crate) struct PassOutputReport {
 
 #[derive(Serialize)]
 pub(super) struct RenderReport {
+    schema_version: u32,
     ok: bool,
     scene: String,
     scene_sha256: String,
@@ -176,13 +177,11 @@ fn spawn_video_writers(
 }
 
 fn write_manifest(manifest_path: &Path, report: &RenderReport) -> Result<()> {
-    if let Some(parent) = manifest_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(manifest_path, serde_json::to_string_pretty(report)?)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(report)?;
+    super::write_file_atomic(manifest_path, |tmp_path| {
+        std::fs::write(tmp_path, json.as_bytes())
+            .with_context(|| format!("failed to write manifest {}", manifest_path.display()))
+    })
 }
 
 pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
@@ -226,9 +225,18 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("scene");
 
-    let width = args.width.unwrap_or(if args.draft { 960 } else { 1920 });
-    let height = args.height.unwrap_or(if args.draft { 540 } else { 1080 });
-    validate_resolution(width, height, true)?;
+    let width = args.width.unwrap_or(if args.draft {
+        960
+    } else {
+        rt.info.width.unwrap_or(1920)
+    });
+    let height = args.height.unwrap_or(if args.draft {
+        540
+    } else {
+        rt.info.height.unwrap_or(1080)
+    });
+    let for_video = args.still.is_none() && !args.no_video;
+    validate_resolution(width, height, for_video)?;
 
     if let Some(still_frame) = args.still {
         return run_still_mode(
@@ -276,8 +284,14 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     }
     check_no_overwrite(&guarded_paths, args.force)?;
 
-    let mut renderer =
-        FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
+    let mut renderer = FrameRenderer::open_with_jobs(
+        width,
+        height,
+        args.software,
+        args.cpu_raster,
+        args.msaa,
+        effective_jobs,
+    );
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
@@ -341,6 +355,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let (retained_meshes, models_loaded) = registry.retained_summary();
 
     let report = RenderReport {
+        schema_version: crate::cli::SCHEMA_VERSION,
         ok: true,
         scene: rt.path,
         scene_sha256,

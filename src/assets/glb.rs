@@ -2,16 +2,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use glam::{Mat3, Mat4, Vec3};
 use gltf::buffer::Source as BufferSource;
 use gltf::mesh::Mode as PrimMode;
+use std::collections::HashMap;
 use std::path::Path;
 
-use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, cofactor_mat3, encode_oct_normal};
+use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, encode_oct_normal, ink, normal_matrix};
 
 use super::primitives::{build_telemetry_points, compute_aabb};
 use super::{
     GlbMeta, MAX_GLB_FILE_BYTES, MAX_GLB_TRIANGLES, MAX_GLB_VERTICES, MAX_GLTF_NODE_DEPTH,
+    MAX_GLTF_NODE_VISITS,
 };
 
 const DEFAULT_GLB_COLOR_HEX: u32 = 0x00d4_d8dc;
+const MAX_TEXTURE_DIM: u32 = 4096;
+const MAX_TEXTURE_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct ParsedGlb {
     pub(crate) triangles: Vec<MeshTriangle>,
@@ -19,6 +23,152 @@ pub(crate) struct ParsedGlb {
     pub(crate) aabb_max: Vec3,
     pub(crate) telemetry_points: Vec<Vec3>,
     pub(crate) meta: GlbMeta,
+}
+
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = v as f32 / 255.0;
+    if s <= 0.040_45 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn average_png_linear_rgb(bytes: &[u8]) -> Option<[f32; 3]> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_TEXTURE_DIM
+        || info.height > MAX_TEXTURE_DIM
+    {
+        return None;
+    }
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > MAX_TEXTURE_DECODED_BYTES {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_size];
+    let frame_info = reader.next_frame(&mut raw).ok()?;
+    raw.truncate(frame_info.buffer_size());
+
+    let mut sum_opaque = [0.0_f64; 3];
+    let mut cnt_opaque = 0u64;
+    let mut sum_all = [0.0_f64; 3];
+    let mut cnt_all = 0u64;
+
+    match frame_info.color_type {
+        png::ColorType::Rgba => {
+            for px in raw.as_chunks::<4>().0 {
+                let r = srgb_u8_to_linear(px[0]) as f64;
+                let g = srgb_u8_to_linear(px[1]) as f64;
+                let b = srgb_u8_to_linear(px[2]) as f64;
+                sum_all[0] += r;
+                sum_all[1] += g;
+                sum_all[2] += b;
+                cnt_all += 1;
+                if px[3] > 0 {
+                    sum_opaque[0] += r;
+                    sum_opaque[1] += g;
+                    sum_opaque[2] += b;
+                    cnt_opaque += 1;
+                }
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in raw.as_chunks::<3>().0 {
+                let r = srgb_u8_to_linear(px[0]) as f64;
+                let g = srgb_u8_to_linear(px[1]) as f64;
+                let b = srgb_u8_to_linear(px[2]) as f64;
+                sum_all[0] += r;
+                sum_all[1] += g;
+                sum_all[2] += b;
+                cnt_all += 1;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.as_chunks::<2>().0 {
+                let g = srgb_u8_to_linear(px[0]) as f64;
+                sum_all[0] += g;
+                sum_all[1] += g;
+                sum_all[2] += g;
+                cnt_all += 1;
+                if px[1] > 0 {
+                    sum_opaque[0] += g;
+                    sum_opaque[1] += g;
+                    sum_opaque[2] += g;
+                    cnt_opaque += 1;
+                }
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &px in &raw {
+                let g = srgb_u8_to_linear(px) as f64;
+                sum_all[0] += g;
+                sum_all[1] += g;
+                sum_all[2] += g;
+                cnt_all += 1;
+            }
+        }
+        _ => return None,
+    }
+
+    let (sum, cnt) = if cnt_opaque > 0 {
+        (sum_opaque, cnt_opaque)
+    } else {
+        (sum_all, cnt_all)
+    };
+    if cnt == 0 {
+        return None;
+    }
+    let inv = 1.0 / (cnt as f64);
+    Some([
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ])
+}
+
+fn image_linear_avg<'s>(
+    img: &gltf::Image<'_>,
+    get_buffer: &dyn Fn(usize) -> Option<&'s [u8]>,
+    cache: &mut HashMap<usize, Option<[f32; 3]>>,
+) -> Option<[f32; 3]> {
+    let idx = img.index();
+    if let Some(&cached) = cache.get(&idx) {
+        return cached;
+    }
+    let computed = match img.source() {
+        gltf::image::Source::View { view, mime_type } => {
+            let is_png = mime_type.eq_ignore_ascii_case("image/png") || mime_type.is_empty();
+            if !is_png {
+                None
+            } else if let Some(buf) = get_buffer(view.buffer().index()) {
+                let start = view.offset();
+                let end = start.checked_add(view.length())?;
+                buf.get(start..end).and_then(average_png_linear_rgb)
+            } else {
+                None
+            }
+        }
+        gltf::image::Source::Uri { uri, mime_type } => {
+            if uri.starts_with("data:")
+                && mime_type.is_none_or(|m| m.eq_ignore_ascii_case("image/png"))
+                && uri.starts_with("data:image/png;")
+            {
+                decode_data_uri(uri)
+                    .ok()
+                    .and_then(|bytes| average_png_linear_rgb(&bytes))
+            } else {
+                None
+            }
+        }
+    };
+    cache.insert(idx, computed);
+    computed
 }
 
 #[inline]
@@ -104,9 +254,12 @@ fn draco_error(display_path: &str) -> anyhow::Error {
 
 struct GlbBuildState {
     triangles: Vec<MeshTriangle>,
+    visited_nodes: Vec<bool>,
+    image_avg_cache: HashMap<usize, Option<[f32; 3]>>,
     node_count: usize,
     primitive_count: usize,
     vertex_count: usize,
+    processed_triangles: usize,
     has_normals: bool,
     generated_flat_normals: bool,
 }
@@ -180,9 +333,12 @@ pub(crate) fn parse_glb_file(canon_path: &Path, display_path: &str) -> Result<Pa
 
     let mut state = GlbBuildState {
         triangles: Vec::new(),
+        visited_nodes: vec![false; doc.nodes().len()],
+        image_avg_cache: HashMap::new(),
         node_count: 0,
         primitive_count: 0,
         vertex_count: 0,
+        processed_triangles: 0,
         has_normals: false,
         generated_flat_normals: false,
     };
@@ -282,7 +438,21 @@ fn visit_node<'s>(
             "{display_path}: glTF node hierarchy exceeds MAX_GLTF_NODE_DEPTH ({MAX_GLTF_NODE_DEPTH})"
         );
     }
+    let idx = node.index();
+    if let Some(visited) = state.visited_nodes.get_mut(idx) {
+        if *visited {
+            bail!(
+                "{display_path}: glTF node {idx} referenced multiple times (cyclic or DAG hierarchy is disallowed by glTF 2.0)"
+            );
+        }
+        *visited = true;
+    }
     state.node_count += 1;
+    if state.node_count > MAX_GLTF_NODE_VISITS {
+        bail!(
+            "{display_path}: glTF node visit count exceeds MAX_GLTF_NODE_VISITS ({MAX_GLTF_NODE_VISITS})"
+        );
+    }
     let local = Mat4::from_cols_array_2d(&node.transform().matrix());
     if !local.is_finite() {
         bail!(
@@ -325,14 +495,36 @@ struct TriEmitContext<'a> {
 
 fn read_prim_attributes<'s>(
     prim: &gltf::Primitive<'_>,
+    mode: PrimMode,
     display_path: &str,
     get_buffer: &dyn Fn(usize) -> Option<&'s [u8]>,
     state: &mut GlbBuildState,
 ) -> Result<Option<PrimAttributes>> {
+    // Reject oversized index buffers in O(1) before decoding/collecting indices.
+    let index_count = prim.indices().map(|a| a.count());
     let reader = prim.reader(|b| get_buffer(b.index()));
     let Some(pos_iter) = reader.read_positions() else {
         return Ok(None);
     };
+    let pos_count_hint = pos_iter.len();
+    let est_index_count = index_count.unwrap_or(pos_count_hint);
+    let max_indices = MAX_GLB_TRIANGLES.saturating_mul(3);
+    if est_index_count > max_indices {
+        bail!(
+            "{display_path}: primitive index count ({est_index_count}) exceeds MAX_GLB_TRIANGLES * 3 ({max_indices})"
+        );
+    }
+    let est_tris = match mode {
+        PrimMode::Triangles => est_index_count / 3,
+        PrimMode::TriangleStrip | PrimMode::TriangleFan => est_index_count.saturating_sub(2),
+        _ => 0,
+    };
+    if state.processed_triangles.saturating_add(est_tris) > MAX_GLB_TRIANGLES {
+        bail!(
+            "{display_path}: primitive triangle count exceeds MAX_GLB_TRIANGLES ({MAX_GLB_TRIANGLES})"
+        );
+    }
+
     let mut positions: Vec<Vec3> = Vec::with_capacity(pos_iter.size_hint().0);
     for p in pos_iter {
         let v = Vec3::from_array(p);
@@ -370,9 +562,33 @@ fn read_prim_attributes<'s>(
 
     let mat = prim.material();
     let has_mat = mat.index().is_some();
-    let base_factor = mat.pbr_metallic_roughness().base_color_factor();
-    let base_linear = [base_factor[0], base_factor[1], base_factor[2]];
-    let prim_color = if !has_mat && vert_colors.is_none() {
+    let pbr = mat.pbr_metallic_roughness();
+    let base_factor = pbr.base_color_factor();
+    let mut base_linear = [base_factor[0], base_factor[1], base_factor[2]];
+    let is_white_factor = base_factor[0] > 0.99 && base_factor[1] > 0.99 && base_factor[2] > 0.99;
+    let mut used_tex_avg = false;
+    if is_white_factor
+        && let Some(tex_info) = pbr.base_color_texture()
+        && let Some(avg) = image_linear_avg(
+            &tex_info.texture().source(),
+            get_buffer,
+            &mut state.image_avg_cache,
+        )
+    {
+        base_linear = [
+            base_linear[0] * avg[0],
+            base_linear[1] * avg[1],
+            base_linear[2] * avg[2],
+        ];
+        used_tex_avg = true;
+    }
+
+    let emissive = mat.emissive_factor();
+    let max_emissive = emissive[0].max(emissive[1]).max(emissive[2]);
+    let prim_color = if max_emissive > 0.5 {
+        base_linear = emissive;
+        ink(pack_linear_rgb(emissive))
+    } else if !has_mat && !used_tex_avg && vert_colors.is_none() {
         DEFAULT_GLB_COLOR_HEX
     } else {
         pack_linear_rgb(base_linear)
@@ -399,8 +615,16 @@ fn emit_triangle(
     i0: u32,
     mut i1: u32,
     mut i2: u32,
+    processed_triangles: &mut usize,
     triangles: &mut Vec<MeshTriangle>,
 ) -> Result<()> {
+    *processed_triangles = processed_triangles.saturating_add(1);
+    if *processed_triangles > MAX_GLB_TRIANGLES {
+        bail!(
+            "{}: triangle count exceeds MAX_GLB_TRIANGLES ({MAX_GLB_TRIANGLES})",
+            ctx.display_path
+        );
+    }
     if ctx.flip_winding {
         std::mem::swap(&mut i1, &mut i2);
     }
@@ -420,12 +644,6 @@ fn emit_triangle(
     if !n_len.is_finite() || n_len < 1e-12 {
         return Ok(());
     }
-    if triangles.len() >= MAX_GLB_TRIANGLES {
-        bail!(
-            "{}: triangle count exceeds MAX_GLB_TRIANGLES ({MAX_GLB_TRIANGLES})",
-            ctx.display_path
-        );
-    }
     let tri_color = if let Some(ref vc) = attrs.vert_colors {
         let c0 = vc[i0 as usize];
         let c1 = vc[i1 as usize];
@@ -435,7 +653,12 @@ fn emit_triangle(
             (c0[1] + c1[1] + c2[1]) / 3.0 * attrs.base_linear[1],
             (c0[2] + c1[2] + c2[2]) / 3.0 * attrs.base_linear[2],
         ];
-        pack_linear_rgb(avg)
+        let packed = pack_linear_rgb(avg);
+        if attrs.prim_color >= ink(0) {
+            ink(packed)
+        } else {
+            packed
+        }
     } else {
         attrs.prim_color
     };
@@ -478,6 +701,7 @@ fn emit_triangle(
 fn triangulate_primitive(
     mode: PrimMode,
     ctx: &TriEmitContext<'_>,
+    processed_triangles: &mut usize,
     triangles: &mut Vec<MeshTriangle>,
 ) -> Result<()> {
     let indices = &ctx.attrs.indices;
@@ -491,7 +715,14 @@ fn triangulate_primitive(
     match mode {
         PrimMode::Triangles => {
             for chunk in indices.as_chunks::<3>().0 {
-                emit_triangle(ctx, chunk[0], chunk[1], chunk[2], triangles)?;
+                emit_triangle(
+                    ctx,
+                    chunk[0],
+                    chunk[1],
+                    chunk[2],
+                    processed_triangles,
+                    triangles,
+                )?;
             }
         }
         PrimMode::TriangleStrip => {
@@ -502,14 +733,21 @@ fn triangulate_primitive(
                     (indices[i + 1], indices[i], indices[i + 2])
                 };
                 if a != b && b != c && a != c {
-                    emit_triangle(ctx, a, b, c, triangles)?;
+                    emit_triangle(ctx, a, b, c, processed_triangles, triangles)?;
                 }
             }
         }
         PrimMode::TriangleFan if indices.len() >= 3 => {
             let center = indices[0];
             for i in 1..indices.len() - 1 {
-                emit_triangle(ctx, center, indices[i], indices[i + 1], triangles)?;
+                emit_triangle(
+                    ctx,
+                    center,
+                    indices[i],
+                    indices[i + 1],
+                    processed_triangles,
+                    triangles,
+                )?;
             }
         }
         _ => {}
@@ -524,7 +762,7 @@ fn extract_mesh<'s>(
     get_buffer: &dyn Fn(usize) -> Option<&'s [u8]>,
     state: &mut GlbBuildState,
 ) -> Result<()> {
-    let normal_mat = cofactor_mat3(Mat3::from_mat4(world));
+    let normal_mat = normal_matrix(Mat3::from_mat4(world));
     let flip_winding = world.determinant() < 0.0;
 
     for prim in mesh.primitives() {
@@ -537,7 +775,8 @@ fn extract_mesh<'s>(
         }
         state.primitive_count += 1;
 
-        let Some(attrs) = read_prim_attributes(&prim, display_path, get_buffer, state)? else {
+        let Some(attrs) = read_prim_attributes(&prim, mode, display_path, get_buffer, state)?
+        else {
             continue;
         };
         let ctx = TriEmitContext {
@@ -547,7 +786,12 @@ fn extract_mesh<'s>(
             flip_winding,
             display_path,
         };
-        triangulate_primitive(mode, &ctx, &mut state.triangles)?;
+        triangulate_primitive(
+            mode,
+            &ctx,
+            &mut state.processed_triangles,
+            &mut state.triangles,
+        )?;
     }
     Ok(())
 }

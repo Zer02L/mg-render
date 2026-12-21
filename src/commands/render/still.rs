@@ -152,6 +152,7 @@ pub(super) fn run_still_mode(
     };
 
     let report = RenderReport {
+        schema_version: crate::cli::SCHEMA_VERSION,
         ok: true,
         scene: rt.path.clone(),
         scene_sha256: req.scene_sha256.clone(),

@@ -5,6 +5,8 @@ use crate::inspect::SheetMode;
 use crate::scene::RenderPass;
 use crate::video::HwAccel;
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "mg-render",
@@ -34,6 +36,21 @@ pub enum Command {
     Diff(DiffArgs),
     /// Render a scene to MP4 and/or PNG inspection outputs (--still, --quad-view, --contact-sheet, --cuts).
     Render(RenderArgs),
+}
+
+impl Command {
+    pub fn wants_json(&self) -> bool {
+        match self {
+            Self::Doctor(a) => a.json,
+            Self::List(a) => a.json,
+            Self::New(_) => false,
+            Self::Validate(a) => a.json,
+            Self::Info(a) => a.json,
+            Self::InspectGlb(a) => a.json,
+            Self::Diff(a) => a.json,
+            Self::Render(a) => a.json,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -68,13 +85,26 @@ pub struct SceneArgs {
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    pub scene: PathBuf,
+    /// Path to a `.luau` scene file (optional when `--shader` is provided).
+    pub scene: Option<PathBuf>,
+    /// Validate a custom `postprod` WGSL shader against syntax, safety rules, and ABI.
+    #[arg(long)]
+    pub shader: Option<PathBuf>,
     /// Optional additional directory allowed for relative `scene:model("...")` `.glb` paths.
     #[arg(long)]
     pub assets_dir: Option<PathBuf>,
+    /// Target frame width for framing telemetry (defaults to scene `width` or 1920).
+    #[arg(long)]
+    pub width: Option<u32>,
+    /// Target frame height for framing telemetry (defaults to scene `height` or 1080).
+    #[arg(long)]
+    pub height: Option<u32>,
     /// Evaluate every frame in every shot (default checks first, midpoint, and last frame).
     #[arg(long)]
     pub all_frames: bool,
+    /// Number of parallel Luau VM worker threads for `--all-frames`.
+    #[arg(long)]
+    pub jobs: Option<usize>,
     #[arg(long)]
     pub json: bool,
 }

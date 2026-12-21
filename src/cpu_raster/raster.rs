@@ -30,6 +30,8 @@ pub(crate) struct FrameContext {
     pub(crate) draw_shadows: bool,
     pub(crate) horizon: [f32; 3],
     pub(crate) zenith: [f32; 3],
+    pub(crate) ground_rgb: [f32; 3],
+    pub(crate) ground_is_ink: bool,
 }
 
 impl FrameContext {
@@ -63,6 +65,8 @@ impl FrameContext {
             draw_shadows: u.light[3] > 0.0,
             horizon: [u.horizon[0], u.horizon[1], u.horizon[2]],
             zenith: [u.zenith[0], u.zenith[1], u.zenith[2]],
+            ground_rgb: [u.ground_color[0], u.ground_color[1], u.ground_color[2]],
+            ground_is_ink: u.ground_color[3] > 0.5,
         }
     }
 }
@@ -90,7 +94,7 @@ pub(crate) struct TriInput {
     pub(crate) verts: [ClipVert; 3],
     pub(crate) flat_shading: bool,
     pub(crate) group: u32,
-    pub(crate) is_shadow: bool,
+    pub(crate) is_ink: bool,
 }
 
 pub(super) struct TriSetup {
@@ -133,11 +137,11 @@ pub(crate) fn project_screen(p: Vec3, z: f32, ctx: &FrameContext) -> [f32; 2] {
 }
 
 #[inline]
-fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+pub(crate) fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
     (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
 }
 
-fn clip_near(input: &[ClipVert; 3], near: f32, output: &mut [ClipVert; 4]) -> usize {
+pub(crate) fn clip_near(input: &[ClipVert; 3], near: f32, output: &mut [ClipVert; 4]) -> usize {
     let mut out_len = 0usize;
     let mut prev = input[2];
     let mut prev_in = prev.z_view >= near;
@@ -186,7 +190,7 @@ pub(crate) fn rasterize_clipped_tri(
     verts: [ClipVert; 3],
     flat_shading: bool,
     group: u32,
-    is_shadow: bool,
+    is_ink: bool,
 ) {
     let z0 = verts[0].z_view;
     let z1 = verts[1].z_view;
@@ -203,7 +207,7 @@ pub(crate) fn rasterize_clipped_tri(
                 verts,
                 flat_shading,
                 group,
-                is_shadow,
+                is_ink,
             },
         );
         return;
@@ -219,7 +223,7 @@ pub(crate) fn rasterize_clipped_tri(
                 verts: [clip_out[0], clip_out[1], clip_out[2]],
                 flat_shading,
                 group,
-                is_shadow,
+                is_ink,
             },
         );
     }
@@ -232,7 +236,7 @@ pub(crate) fn rasterize_clipped_tri(
                 verts: [clip_out[0], clip_out[2], clip_out[3]],
                 flat_shading,
                 group,
-                is_shadow,
+                is_ink,
             },
         );
     }
@@ -319,13 +323,22 @@ pub(crate) fn rasterize_screen_tri(
 
     // Hoist pass dispatch outside the pixel loop so each pass runs a tight monomorphic loop.
     match ctx.pass_id {
-        1 => raster_wire(zbuf, out, ctx, &s, tri.group, tri.flat_shading),
+        1 => raster_wire(zbuf, out, ctx, &s, tri.group, tri.flat_shading, tri.is_ink),
         2 => raster_depth(zbuf, out, ctx, &s),
         3 => raster_matte(zbuf, out, ctx, &s, tri.group),
         4 => raster_normal(zbuf, out, ctx, &s, tri.flat_shading),
         _ => {
-            let draw_grid = !tri.is_shadow && tri.group == 0 && ctx.grid_spacing > 0.0;
-            raster_guide(zbuf, out, ctx, &s, tri.group, tri.flat_shading, draw_grid);
+            let draw_grid = tri.group == 0 && ctx.grid_spacing > 0.0;
+            raster_guide(
+                zbuf,
+                out,
+                ctx,
+                &s,
+                tri.group,
+                tri.flat_shading,
+                tri.is_ink,
+                draw_grid,
+            );
         }
     }
 }

@@ -11,23 +11,25 @@ use crate::assets::AssetRegistry;
 use crate::gpu::AdapterReport;
 use crate::scene::{
     CameraUniforms, INST_FLAG_CAST_SHADOW, INST_FLAG_OVERRIDE_COLOR, MESH_TRI_SMOOTH_NORMAL,
-    SceneInstance, Triangle, aabb_corners, cofactor_mat3, decode_oct_normal,
+    SceneInstance, Triangle, aabb_corners, decode_oct_normal, normal_matrix,
 };
 
 use raster::{
-    ClipVert, FrameContext, TriInput, project_screen, rasterize_clipped_tri, rasterize_screen_tri,
+    ClipVert, FrameContext, TriInput, clip_near, edge, project_screen, rasterize_clipped_tri,
+    rasterize_screen_tri,
 };
-use shading::{apply_guides, cast_shadow, shade_vertex_rgb, unpack_rgb};
+use shading::{
+    apply_guides, cast_shadow, compose_edge, shade_shadow_rgb, shade_vertex_rgb, unpack_rgb,
+};
 
-const SHADOW_RGB: [f32; 3] = [74.0, 73.0, 76.0];
-
-/// Pure-Rust software rasterizer matching `src/shader/preview.wgsl` across all 6 passes
-/// (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) plus optional composition `--guides`.
+/// Pure-Rust software rasterizer matching `src/shader/preview.wgsl` and `edge.wgsl` across all
+/// 7 passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`) plus `--guides`.
 /// Used on GPU-less hosts or when `--cpu-raster` is requested.
 pub struct CpuRasterizer {
     width: u32,
     height: u32,
     zbuf: Vec<f32>,
+    edge_scratch: Option<[Vec<u8>; 3]>,
     adapter_info: AdapterReport,
 }
 
@@ -38,6 +40,7 @@ impl CpuRasterizer {
             width,
             height,
             zbuf: vec![0.0; pixels],
+            edge_scratch: None,
             adapter_info: AdapterReport {
                 name: "mg-render CPU Rasterizer".to_string(),
                 backend: "CpuRaster".to_string(),
@@ -77,6 +80,33 @@ impl CpuRasterizer {
         registry: &AssetRegistry,
         out: &mut [u8],
     ) {
+        if u.settings[0] == 5 {
+            let bytes = (self.width as usize) * (self.height as usize) * 4;
+            let mut scratch = self
+                .edge_scratch
+                .take()
+                .unwrap_or_else(|| [vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]]);
+            for (slot, pass_id) in [2u32, 4u32, 3u32].into_iter().enumerate() {
+                let mut sub_u = *u;
+                sub_u.settings[0] = pass_id;
+                sub_u.settings[1] = 0;
+                sub_u.settings[3] = 0;
+                sub_u.light[3] = 0.0;
+                scratch[slot].resize(bytes, 0);
+                self.render_into(&sub_u, triangles, instances, registry, &mut scratch[slot]);
+            }
+            compose_edge(
+                &scratch[0],
+                &scratch[1],
+                &scratch[2],
+                self.width,
+                self.height,
+                out,
+            );
+            self.edge_scratch = Some(scratch);
+            return;
+        }
+
         let ctx = FrameContext::from_uniforms(self.width, self.height, u);
 
         self.zbuf.fill(0.0);
@@ -162,7 +192,8 @@ impl CpuRasterizer {
             if n.dot(a - ctx.origin) > 0.0 {
                 n = -n;
             }
-            let rgb = shade_vertex_rgb(unpack_rgb(tri.color), n, ctx.sun, tri.color >= 0x0100_0000);
+            let is_ink = tri.color >= 0x0100_0000;
+            let rgb = shade_vertex_rgb(unpack_rgb(tri.color), n, ctx.sun, is_ink);
             rasterize_clipped_tri(
                 &mut self.zbuf,
                 out,
@@ -192,7 +223,7 @@ impl CpuRasterizer {
                 ],
                 true,
                 tri.group,
-                false,
+                is_ink,
             );
         }
 
@@ -215,7 +246,7 @@ impl CpuRasterizer {
                     continue;
                 }
 
-                let normal_mat = cofactor_mat3(basis);
+                let normal_mat = normal_matrix(basis);
                 let tint_ink = inst.data.tint >= 0x0100_0000;
                 let override_col = (inst.data.flags & INST_FLAG_OVERRIDE_COLOR) != 0;
                 let tint_rgb = unpack_rgb(inst.data.tint);
@@ -269,15 +300,7 @@ impl CpuRasterizer {
                         let n0 = tx(tri.na);
                         let n1 = tx(tri.nb);
                         let n2 = tx(tri.nc);
-                        (
-                            [n0, n1, n2],
-                            [
-                                shade_vertex_rgb(base_col, n0, ctx.sun, is_ink),
-                                shade_vertex_rgb(base_col, n1, ctx.sun, is_ink),
-                                shade_vertex_rgb(base_col, n2, ctx.sun, is_ink),
-                            ],
-                            false,
-                        )
+                        ([n0, n1, n2], [base_col, base_col, base_col], false)
                     } else {
                         let c = shade_vertex_rgb(base_col, fn_vec, ctx.sun, is_ink);
                         ([fn_vec; 3], [c; 3], true)
@@ -312,7 +335,7 @@ impl CpuRasterizer {
                         ],
                         flat_shading,
                         g,
-                        false,
+                        is_ink,
                     );
                 }
             }
@@ -320,6 +343,169 @@ impl CpuRasterizer {
 
         if ctx.guides {
             apply_guides(out, ctx.width, ctx.height);
+        }
+    }
+}
+
+/// Lightweight depth+group-ID software rasterizer for low-resolution occlusion telemetry.
+/// Writes semantic group IDs (`0..=254`, background `255`) without shading, sky, or overlays.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_group_ids(
+    width: u32,
+    height: u32,
+    u: &CameraUniforms,
+    triangles: &[Triangle],
+    instances: &[SceneInstance],
+    registry: &AssetRegistry,
+    filter_group: Option<u32>,
+    zbuf: &mut [f32],
+    ids: &mut [u8],
+) {
+    let ctx = FrameContext::from_uniforms(width, height, u);
+    let total = ctx.width * ctx.height;
+    zbuf[..total].fill(0.0);
+    ids[..total].fill(u8::MAX);
+
+    let mut raster_tri = |a: Vec3, b: Vec3, c: Vec3, g: u32| {
+        let za = (a - ctx.origin).dot(ctx.forward);
+        let zb = (b - ctx.origin).dot(ctx.forward);
+        let zc = (c - ctx.origin).dot(ctx.forward);
+        if za < ctx.near && zb < ctx.near && zc < ctx.near {
+            return;
+        }
+        let gid = g.min(254) as u8;
+        let verts = [
+            ClipVert {
+                pos: a,
+                z_view: za,
+                w: [0.0; 3],
+                rgb: [0.0; 3],
+                normal: Vec3::Y,
+            },
+            ClipVert {
+                pos: b,
+                z_view: zb,
+                w: [0.0; 3],
+                rgb: [0.0; 3],
+                normal: Vec3::Y,
+            },
+            ClipVert {
+                pos: c,
+                z_view: zc,
+                w: [0.0; 3],
+                rgb: [0.0; 3],
+                normal: Vec3::Y,
+            },
+        ];
+        let mut draw_screen = |v0: ClipVert, v1: ClipVert, v2: ClipVert| {
+            let s0 = project_screen(v0.pos, v0.z_view, &ctx);
+            let s1 = project_screen(v1.pos, v1.z_view, &ctx);
+            let s2 = project_screen(v2.pos, v2.z_view, &ctx);
+            let mut area = edge(s0, s1, s2);
+            if !area.is_finite() || area.abs() < 1e-4 {
+                return;
+            }
+            let (s0, s1, s2, c0, c1, c2) = if area < 0.0 {
+                area = -area;
+                (s0, s2, s1, v0, v2, v1)
+            } else {
+                (s0, s1, s2, v0, v1, v2)
+            };
+            let inv_area = 1.0 / area;
+            let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as i32;
+            let max_x = s0[0].max(s1[0]).max(s2[0]).ceil().min(ctx.wf - 1.0) as i32;
+            let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as i32;
+            let max_y = s0[1].max(s1[1]).max(s2[1]).ceil().min(ctx.hf - 1.0) as i32;
+            if min_x > max_x || min_y > max_y {
+                return;
+            }
+            let iz0 = (1.0 / c0.z_view) * inv_area;
+            let iz1 = (1.0 / c1.z_view) * inv_area;
+            let iz2 = (1.0 / c2.z_view) * inv_area;
+            let d0_x = s2[1] - s1[1];
+            let d1_x = s0[1] - s2[1];
+            let d2_x = s1[1] - s0[1];
+            let d0_y = s1[0] - s2[0];
+            let d1_y = s2[0] - s0[0];
+            let d2_y = s0[0] - s1[0];
+            let start_p = [min_x as f32 + 0.5, min_y as f32 + 0.5];
+            let mut e0_row = edge(s1, s2, start_p);
+            let mut e1_row = edge(s2, s0, start_p);
+            let mut e2_row = edge(s0, s1, start_p);
+            for y in min_y..=max_y {
+                let (mut e0, mut e1, mut e2) = (e0_row, e1_row, e2_row);
+                let row = (y as usize) * ctx.width;
+                for x in min_x..=max_x {
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                        let depth_rev = ctx.near * (e0 * iz0 + e1 * iz1 + e2 * iz2);
+                        let px = row + (x as usize);
+                        if depth_rev >= zbuf[px] && depth_rev > 0.0 {
+                            zbuf[px] = depth_rev;
+                            ids[px] = gid;
+                        }
+                    }
+                    e0 += d0_x;
+                    e1 += d1_x;
+                    e2 += d2_x;
+                }
+                e0_row += d0_y;
+                e1_row += d1_y;
+                e2_row += d2_y;
+            }
+        };
+
+        if za >= ctx.near && zb >= ctx.near && zc >= ctx.near {
+            draw_screen(verts[0], verts[1], verts[2]);
+        } else {
+            let mut clip_out = [ClipVert::ZERO; 4];
+            let count = clip_near(&verts, ctx.near, &mut clip_out);
+            if count >= 3 {
+                draw_screen(clip_out[0], clip_out[1], clip_out[2]);
+            }
+            if count == 4 {
+                draw_screen(clip_out[0], clip_out[2], clip_out[3]);
+            }
+        }
+    };
+
+    for tri in triangles {
+        if let Some(fg) = filter_group
+            && tri.group != fg
+        {
+            continue;
+        }
+        raster_tri(
+            Vec3::from_array(tri.a),
+            Vec3::from_array(tri.b),
+            Vec3::from_array(tri.c),
+            tri.group,
+        );
+    }
+
+    if !instances.is_empty() {
+        let reg = registry.read();
+        for inst in instances {
+            let g = inst.data.group;
+            if let Some(fg) = filter_group
+                && g != fg
+            {
+                continue;
+            }
+            let mesh = &reg.meshes[inst.mesh_id.0 as usize];
+            let (basis, trans) = instance_transform(&inst.data.model);
+            if !instance_box_potentially_visible(mesh.aabb_min, mesh.aabb_max, basis, trans, &ctx) {
+                continue;
+            }
+            let start = inst.data.tri_offset as usize;
+            let end = start + inst.tri_count as usize;
+            for tri in &reg.all_triangles[start..end] {
+                raster_tri(
+                    basis * Vec3::from_array(tri.a) + trans,
+                    basis * Vec3::from_array(tri.b) + trans,
+                    basis * Vec3::from_array(tri.c) + trans,
+                    g,
+                );
+            }
         }
     }
 }
@@ -393,6 +579,7 @@ fn try_rasterize_shadow_tri(
     if za < ctx.near || zb < ctx.near || zc < ctx.near {
         return;
     }
+    let shadow_rgb = shade_shadow_rgb(ctx.ground_rgb, ctx.sun, ctx.ground_is_ink);
     rasterize_screen_tri(
         zbuf,
         out,
@@ -403,27 +590,27 @@ fn try_rasterize_shadow_tri(
                     pos: sa,
                     z_view: za,
                     w: [1.0, 0.0, 0.0],
-                    rgb: SHADOW_RGB,
+                    rgb: shadow_rgb,
                     normal: Vec3::Y,
                 },
                 ClipVert {
                     pos: sb,
                     z_view: zb,
                     w: [0.0, 1.0, 0.0],
-                    rgb: SHADOW_RGB,
+                    rgb: shadow_rgb,
                     normal: Vec3::Y,
                 },
                 ClipVert {
                     pos: sc,
                     z_view: zc,
                     w: [0.0, 0.0, 1.0],
-                    rgb: SHADOW_RGB,
+                    rgb: shadow_rgb,
                     normal: Vec3::Y,
                 },
             ],
             flat_shading: true,
             group: 0,
-            is_shadow: true,
+            is_ink: ctx.ground_is_ink,
         },
     );
 }
