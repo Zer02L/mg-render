@@ -1,7 +1,9 @@
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
+use crate::gpu::MaskMode;
 use crate::inspect::SheetMode;
+use crate::postprod::{AudioBand, LutSpace};
 use crate::scene::RenderPass;
 use crate::video::HwAccel;
 
@@ -38,6 +40,12 @@ pub enum Command {
     Render(RenderArgs),
     /// Run a custom WGSL shader pass graph over a video or PNG image (with audio passthrough).
     Postprod(PostprodArgs),
+    /// Browse, inspect, or extract built-in WGSL post-production presets.
+    Presets(PresetsArgs),
+    /// Sample an image or video frame region in OKLab/OKLCH and emit `selective-recolor` params.json.
+    Sample(SampleArgs),
+    /// Analyze audio into 3-band RDP-simplified keyframed `params.json` for `postprod`.
+    AudioKeys(AudioKeysArgs),
 }
 
 impl Command {
@@ -52,6 +60,9 @@ impl Command {
             Self::Diff(a) => a.json,
             Self::Render(a) => a.json,
             Self::Postprod(a) => a.json,
+            Self::Presets(a) => a.json,
+            Self::Sample(a) => a.json,
+            Self::AudioKeys(a) => a.json,
         }
     }
 }
@@ -267,13 +278,53 @@ pub struct PostprodArgs {
     /// Input video file (e.g. .mp4) or single .png image.
     pub input: PathBuf,
 
+    /// Built-in WGSL preset name (see `mg-render presets`).
+    #[arg(long)]
+    pub preset: Option<String>,
+
     /// One or more custom WGSL fragment shaders applied in sequence (repeat --shader or comma-separate, max 8).
-    #[arg(long = "shader", required = true, value_delimiter = ',')]
+    #[arg(long = "shader", value_delimiter = ',')]
     pub shaders: Vec<PathBuf>,
 
     /// Optional JSON file with static or keyframed `params0..params7` uniforms.
     #[arg(long)]
     pub params: Option<PathBuf>,
+
+    /// Optional grayscale/luma mask video (.mp4) or image (.png) packed into `orig_tex.a`.
+    #[arg(long)]
+    pub mask: Option<PathBuf>,
+
+    /// Invert the mask values (1 - mask).
+    #[arg(long)]
+    pub mask_invert: bool,
+
+    /// Gaussian feather radius in pixels when compositing `--mask` (0..=32).
+    #[arg(long, default_value_t = 0.0)]
+    pub mask_feather: f32,
+
+    /// How `--mask` is applied: auto (shader if preset consumes mask, else composite), composite, or shader.
+    #[arg(long, value_enum, default_value_t = MaskMode::Auto)]
+    pub mask_mode: MaskMode,
+
+    /// Preview the active mask as a ruby overlay instead of applying final grading.
+    #[arg(long)]
+    pub show_mask: bool,
+
+    /// Optional Adobe `.cube` 1D/3D LUT applied after preset/shader passes.
+    #[arg(long)]
+    pub lut: Option<PathBuf>,
+
+    /// Blend factor for `--lut` (0.0..=1.0).
+    #[arg(long, default_value_t = 1.0)]
+    pub lut_mix: f32,
+
+    /// Working color space expected by `--lut`.
+    #[arg(long, value_enum, default_value_t = LutSpace::Srgb)]
+    pub lut_space: LutSpace,
+
+    /// Before/after split comparison: float `0..=1` (e.g. `0.5`) or `sweep` for animated wipe.
+    #[arg(long)]
+    pub wipe: Option<String>,
 
     /// Draft preview: downscale long edge to 960px (preserving aspect), fast encode, auto contact sheet.
     #[arg(long)]
@@ -322,6 +373,149 @@ pub struct PostprodArgs {
     pub out: Option<PathBuf>,
 
     /// Allow overwriting existing output files.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PresetsArgs {
+    /// Search presets by visual clue (material, optics, mood, or name).
+    #[arg(long, conflicts_with_all = ["show", "extract"])]
+    pub find: Option<String>,
+
+    /// Filter presets by category or tag (e.g. film, lighting, stylized, optics, halftone).
+    #[arg(long, conflicts_with_all = ["show", "extract"])]
+    pub tag: Option<String>,
+
+    /// Limit the number of returned presets.
+    #[arg(long, conflicts_with_all = ["show", "extract"])]
+    pub limit: Option<usize>,
+
+    /// Show the full recipe card (optics, risk, check, bypass, default params) for one preset.
+    #[arg(long, conflicts_with_all = ["find", "tag", "limit", "extract"])]
+    pub show: Option<String>,
+
+    /// Extract a preset's editable WGSL shader(s), params.json, and recipe.json into a directory.
+    #[arg(long, conflicts_with_all = ["find", "tag", "limit", "show"])]
+    pub extract: Option<String>,
+
+    /// Output directory for `--extract` (defaults to `preset-<name>`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Allow overwriting existing files during `--extract`.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SampleArgs {
+    /// Input PNG image or video file.
+    pub input: PathBuf,
+
+    /// Frame index (0-based) for video input.
+    #[arg(long, default_value_t = 0)]
+    pub frame: usize,
+
+    /// Sample rectangle as `x,y,w,h` in pixels.
+    #[arg(long = "box", conflicts_with = "point")]
+    pub region_box: Option<String>,
+
+    /// Sample square around pixel `x,y` with half-size `--radius`.
+    #[arg(long, conflicts_with = "region_box")]
+    pub point: Option<String>,
+
+    /// Half-size in pixels when using `--point`.
+    #[arg(long, default_value_t = 8)]
+    pub radius: u32,
+
+    /// Target OKLCH hue in degrees for recommended `selective-recolor` params (default 235 = blue).
+    #[arg(long, default_value_t = 235.0)]
+    pub target_hue: f32,
+
+    /// Optional output path to write recommended `params.json`.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Allow overwriting an existing `--out` file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AudioKeysArgs {
+    /// Input video or audio file containing an audio stream.
+    pub input: PathBuf,
+
+    /// Output path for generated keyframed `params.json`.
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Target frame rate (defaults to input video fps, or 24 for audio-only inputs).
+    #[arg(long)]
+    pub fps: Option<f64>,
+
+    /// First frame index (0-based).
+    #[arg(long, default_value_t = 0)]
+    pub start: usize,
+
+    /// Number of frames to analyze (defaults to remaining input duration).
+    #[arg(long)]
+    pub frames: Option<usize>,
+
+    /// Target uniform slot (`params0`..`params7`).
+    #[arg(long, default_value = "params0")]
+    pub slot: String,
+
+    /// Frequency band to extract (`all` writes `[bass, mid, high, overall]`).
+    #[arg(long, value_enum, default_value_t = AudioBand::All)]
+    pub band: AudioBand,
+
+    /// Override a single vector component (0..=3) while keeping other components from `--preset`/`--template`.
+    #[arg(long)]
+    pub component: Option<usize>,
+
+    /// Optional built-in preset whose default slot values seed unchanged components.
+    #[arg(long, conflicts_with = "template")]
+    pub preset: Option<String>,
+
+    /// Optional JSON params file whose slot values seed unchanged components.
+    #[arg(long, conflicts_with = "preset")]
+    pub template: Option<PathBuf>,
+
+    /// Mapped value at silence (0.0).
+    #[arg(long, default_value_t = 0.0)]
+    pub min: f32,
+
+    /// Mapped value at peak (1.0).
+    #[arg(long, default_value_t = 1.0)]
+    pub max: f32,
+
+    /// Envelope attack time in milliseconds.
+    #[arg(long, default_value_t = 12.0)]
+    pub attack_ms: f32,
+
+    /// Envelope release time in milliseconds.
+    #[arg(long, default_value_t = 180.0)]
+    pub release_ms: f32,
+
+    /// Ramer–Douglas–Peucker simplification tolerance (0 keeps every frame).
+    #[arg(long, default_value_t = 0.015)]
+    pub simplify: f32,
+
+    /// Allow overwriting an existing `--out` file.
     #[arg(long)]
     pub force: bool,
 

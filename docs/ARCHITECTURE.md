@@ -27,11 +27,14 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Startup (`DISABLE_MANGOHUD=1` on Linux), module declarations, `commands::run()`, crate-level ABI/WGSL/example sanity tests. |
-| `src/cli.rs` | `clap` CLI definition for all 9 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `postprod`). |
+| `src/cli.rs` | `clap` CLI definition for all 12 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `postprod`, `presets`, `sample`, `audio-keys`). |
 | `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
 | `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
-| `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) with per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |
+| `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) plus 3-target MRT G-buffer entry points (`fs_sky_gbuf`, `fs_surface_gbuf`), per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |
+| `src/shader/nv12.wgsl` | GPU BT.709 limited-range `Rgba8Unorm -> R8Unorm` NV12 packing shader (Y plane + interleaved CbCr). |
 | `src/shader/edge.wgsl` | Screen-space silhouette + crease lineart shader (4-neighbor `matte` + 3×3 Sobel `depth`/`normal` via `textureLoad`). |
+| `src/shader/presets/` | 21 embedded WGSL fragment shaders backing the 13 built-in `postprod` presets (incl. `selective-recolor` with OKLab + luma-guided 4:2:0 smoothing + colored bloom). |
+| `src/shader/post_lut.wgsl`, `post_mask_composite.wgsl`, `post_wipe.wgsl` | Internal `postprod` WGSL stages for Adobe `.cube` 3D LUT grading, feathered mask compositing/ruby preview, and static/sweep before/after wipe. |
 | `src/scene/mod.rs` | `SceneData` state, `push_instance`, shared `push_mesh_instance` (anchor & auto-scale), camera/sky setup, and `CameraUniforms` builder. |
 | `src/scene/types.rs` | Semantic `group` IDs, buffer caps, `MeshId`, GPU-aligned structs (`Triangle`, `MeshTriangle`, `InstanceData`, `CameraUniforms`), `RenderPass`, octahedral normal codec, `cofactor_mat3`, and typed primitive parameter structs. |
 | `src/scene/math.rs` | `Frame`, `look_at_basis`, `rx`/`ry`/`rz`, color/noise helpers, `smoothstep`, `ease_in_out`, `ease_spring`, `aabb_corners`. |
@@ -46,33 +49,38 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/lua_rt/stdlib.rs` | Luau globals (`GROUND`..`BACKDROP`, `vec`, `rx`/`ry`/`rz`, `frame`, easing curves, `look_at`, `catmull_rom`, `cam_orbit`, `cam_dolly`, `cam_handheld`). |
 | `src/lua_rt/tests.rs` | Unit tests for Luau sandboxing, hints, math edge cases, NaN guards, mid-shot errors, primitives, and model option validation. |
 | `src/gpu/mod.rs` | Re-exports for the headless `wgpu` backend. |
-| `src/gpu/context.rs` | Shared `GpuContext` (adapter selection, device/queue, adapter limits capped at `512 MiB`) reusable by `HeadlessRenderer` and upcoming `postprod`. |
+| `src/gpu/context.rs` | Shared `GpuContext` (adapter selection, device/queue, adapter limits capped at `512 MiB`, optional atomic `wgpu::PipelineCache` via `MG_RENDER_PIPELINE_CACHE`) reusable by `HeadlessRenderer` and `PostprodRenderer`. |
+| `src/gpu/nv12.rs` | `Nv12Converter` (`R8Unorm` NV12 GPU packing) and pure-Rust BT.709 `nv12_to_rgba` decoder for sparse contact-sheet/cut-strip tiles. |
 | `src/gpu/shader_abi.rs` | `PostUniforms` (`160 B`), `POSTPROD_VS_WGSL`, `POSTPROD_WGSL_PRELUDE`, and `load_and_validate_postprod_shader` / `validate_postprod_shader` (`@group(0)` `0..2` + optional `3=orig_tex`, `fs_main -> vec4<f32>`, storage-texture/atomic rejection, user-relative line numbers). |
-| `src/gpu/postprod.rs` | Multi-pass GPU `PostprodRenderer` (`1..=8` fullscreen WGSL passes, ping-pong `Rgba8Unorm` targets, triple-buffered `orig_texs` + `ReadbackRing`, separate 3- and 4-binding layouts). |
-| `src/postprod/` | Keyframed `PostParams` parser/evaluator (`params0..params7`, static scalar/vec4 or `linear`/`step`/`smoothstep`/`ease_in_out` keyframes in `time` or `frame`). |
+| `src/gpu/postprod.rs` | Multi-pass GPU `PostprodRenderer` (`0..=8` user/preset fullscreen WGSL passes + optional internal 3D LUT, feathered mask composite, and before/after wipe stages), full/half-res ping-pong `Rgba8Unorm` targets, optional GPU NV12 readback, triple-buffered `orig_texs` + `ReadbackRing`. |
+| `src/postprod/` | `color.rs` (sRGB/OKLab/OKLCH math + circular-hue region sampler), `lut.rs` (zero-dep Adobe `.cube` 1D/3D parser), `audio.rs` (3-band biquad envelope follower + multi-channel RDP simplifier), `params.rs` (keyframed `params0..params7`, zero-alloc `bake(fps)` eval, partial overrides), and `presets.rs` (13 embedded WGSL recipes with `consumes_mask` and `scale_div: 2` blur passes). |
 | `src/gpu/probe.rs` | `PREVIEW_WGSL` + `EDGE_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
 | `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), `edge` pipeline/bind-group helpers, target textures, bind group builders. |
 | `src/gpu/batch.rs` | `InstanceBatcher` (already-sorted fast path, counting sort, fallback sort, shared run emitter) and `grow_storage_buffer`. |
-| `src/gpu/readback.rs` | `FrameConsumer`, `FrameTag`, `RING_SIZE`, row-alignment helpers, and triple-buffered FIFO `ReadbackRing`. |
-| `src/gpu/renderer.rs` | `HeadlessRenderer` over `GpuContext`, triple-buffered `tri_buffers`/`instance_buffers` (`geo_slot` switched once per `upload_frame`), lazy `EdgeTargets`, retained mesh sync, and `submit_pass`/`flush`. |
+| `src/gpu/readback.rs` | `FrameConsumer`, `FrameTag`, `RING_SIZE`, row-alignment helpers, and generalized RGBA/NV12 triple-buffered FIFO `ReadbackRing` (zero-memset `clear` + `extend_from_slice`). |
+| `src/gpu/renderer.rs` | `HeadlessRenderer` over `GpuContext`, triple-buffered `tri_buffers`/`instance_buffers`, lazy 1-pass MRT `EdgeTargets` (reused across `depth`/`normal`/`matte`/`edge`), optional GPU NV12 packing, retained mesh sync, and `submit_pass`/`flush`. |
 | `src/cpu_raster/mod.rs` | `CpuRasterizer`, solid/row-constant sky fill, shadow dispatch, conservative AABB frustum culling for instances. |
-| `src/cpu_raster/raster.rs` | `FrameContext`, near-plane Sutherland-Hodgman clipping, triangle setup, and pass dispatch. |
-| `src/cpu_raster/passes.rs` | Tight monomorphic per-pass raster loops (`matte`, `depth`, `normal`, `wire`, `guide`). |
+| `src/cpu_raster/raster.rs` | `FrameContext`, near-plane Sutherland-Hodgman clipping, triangle setup (incl. `inv_z_start`), and pass dispatch. |
+| `src/cpu_raster/passes.rs` | Tight monomorphic per-pass raster loops (`matte`, `depth` with 4096-entry LUT, `normal`, `wire`, `guide`) using incremental `inv_z`, `scanline_start_skip`, and early span exit. |
 | `src/cpu_raster/shading.rs` | Ground shadows, procedural meter grid, matte palette, lighting, wire colors, camera-space normal packing, O(W+H) `apply_guides` with reference test. |
 | `src/inspect/mod.rs` | Public re-exports for PNG inspection helpers. |
 | `src/inspect/png_io.rs` | PNG decoding/encoding, aspect-preserving `tile_dimensions`, `fast_image_resize` helper. |
 | `src/inspect/hud.rs` | `font8x8` HUD badge drawing, tile blitting, canvas fill. |
 | `src/inspect/diff.rs` | Pixel diff stats and optional heatmap generation (branchless stats-only fast path). |
+| `src/inspect/audit.rs` | Streaming temporal frame auditor (`<= 128 px` luma grid, RGBA and direct NV12 Y-plane) reporting per-shot luminance/motion stats and advisory `review_flags` (`black_frame`, `dark_opening`, `held_frames`, `motion_spike`, `weak_cut`). |
 | `src/inspect/sheets.rs` | `SheetMode`, `write_quad_view_png`, `ContactSheetCollector` (binary-search target lookup), `CutStripCollector`. |
 | `src/video/mod.rs` | Re-exports and encoder-parsing / thread-cap unit tests. |
 | `src/video/discover.rs` | `HwAccel`, `ffmpeg`/`ffprobe` discovery (incl. `/nix/store`), VAAPI device lookup, encoder flags, 1-frame HW probing and fallback. |
-| `src/video/reader.rs` | Streaming `VideoReader` (FFmpeg raw RGBA decoder with bounded 3-buffer recycle channel, `select=gte(n\,start)`, optional lanczos scale, safe `Drop`) and exact `decode_single_frame`. |
-| `src/video/writer.rs` | `VideoConfig` (incl. `fps_rate`, `AudioPassthrough`), `VideoWriter` (piped stdin writer thread, optional audio passthrough via `-map 0:v:0 -map 1:a? -c:a copy` + input-1 `-t` cap, buffer recycling, bounded stderr capture, safe `Drop`). |
+| `src/video/reader.rs` | Streaming `VideoReader` (FFmpeg raw RGBA decoder with bounded 3-buffer recycle channel, optional single-process `alphamerge` `--mask` packed into `alpha`, `select=gte(n\,start)`, lanczos scale, safe `Drop`) and hybrid-seek `decode_single_frame` (fast `-ss -copyts` for frames `>= 60` with linear fallback). |
+| `src/video/writer.rs` | `VideoPixelFormat` (`Rgba`/`Nv12`), `VideoConfig` (incl. `fps_rate`, `pixel_format`, `AudioPassthrough`), `VideoWriter` (piped stdin writer thread, BT.709 NV12 fast path, optional audio passthrough via `-map 0:v:0 -map 1:a? -c:a copy` + input-1 `-t` cap, buffer recycling, bounded stderr capture, safe `Drop`). |
 | `src/video/probe.rs` | `InputVideoMeta`, `probe_input_video`, `VideoProbeMeta`, and `verify_mp4_ext` (strict video stream checks + optional audio stream allowance). |
 | `src/commands/mod.rs` | CLI dispatch and shared validation/path helpers (`validate_msaa`, `validate_resolution`, `check_no_overwrite`, `sidecar_path`, `resolve_jobs`). |
 | `src/commands/basic.rs` | `doctor`, `list`, `new`, `validate`, `info`, `diff`. |
 | `src/commands/inspect_glb.rs` | `inspect-glb` metadata inspection and optional single/quad-view preview PNG. |
-| `src/commands/postprod.rs` | `postprod` orchestration for PNG→PNG, video `--still`, and streaming video→video shader graphs (audio passthrough, `--draft` downscale, contact sheet, atomic manifest). |
+| `src/commands/postprod.rs` | `postprod` orchestration for PNG→PNG, video `--still`, and streaming video→video shader graphs (`--preset`, `--mask` + `--mask-invert`/`--mask-feather`/`--mask-mode`/`--show-mask`, `--lut`/`--lut-mix`/`--lut-space`, `--wipe`, partial `--params` overrides, audio passthrough, `--draft` downscale, contact sheet, temporal `audit`, atomic manifest). |
+| `src/commands/presets.rs` | `presets` subcommand (`--find`, `--tag`, `--limit`, `--show`, `--extract` with atomic writes and overwrite protection). |
+| `src/commands/sample.rs` | `sample` eyedropper subcommand (OKLab/OKLCH stats for `--box` or `--point`, emits ready-to-use `selective-recolor` `params.json`). |
+| `src/commands/audio_keys.rs` | `audio-keys` subcommand (FFmpeg PCM `f32le` stream → 3-band biquad envelope → RDP-simplified keyframed `params.json`). |
 | `src/commands/render/mod.rs` | `render` orchestration, shot planning, path resolution, writer spawning, manifest writing, reporting. |
 | `src/commands/render/still.rs` | `StillRequest` and `run_still_mode` (single-frame still and 2×2 quad-view rendering). |
 | `src/commands/render/backend.rs` | `FrameRenderer` (`Gpu` or `Cpu` fallback), `uniforms_for_pass`, single-frame multi-pass helper. |

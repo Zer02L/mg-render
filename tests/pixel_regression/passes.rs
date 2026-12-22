@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::common::{
     TempDir, backend_flags, count_color_near, decode_png, doctor_json,
-    expected_starter_ball_center, find_color_centroid, find_orange_centroid, run_cli,
-    sha256_independent,
+    expected_starter_ball_center, find_color_centroid, find_orange_centroid, mean_abs_rgb_diff,
+    run_cli, sha256_independent,
 };
 
 #[test]
@@ -212,5 +212,72 @@ fn multipass_single_run_and_quad_view() {
         if let Some(ext_hash) = sha256_independent(p_path) {
             assert_eq!(hash, ext_hash, "sha256 mismatch on pass {pass}");
         }
+    }
+}
+
+#[test]
+fn mrt_multipass_matches_standalone_control_passes() {
+    let doc = doctor_json();
+    if doc["gpu"]["available"].as_bool() != Some(true) {
+        eprintln!("skipping MRT parity test: no Vulkan adapter");
+        return;
+    }
+    let flags = backend_flags(&doc);
+    let tmp = TempDir::new("mrt-parity");
+
+    let multi_base = tmp.path().join("multi.png");
+    let mut m_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--still",
+        "0",
+        "--width",
+        "480",
+        "--height",
+        "270",
+        "--passes",
+        "guide,depth,matte,wire,normal,edge",
+        "--out",
+        multi_base.to_str().unwrap(),
+    ];
+    m_args.extend_from_slice(&flags);
+    let m_out = run_cli(&m_args);
+    assert!(
+        m_out.status.success(),
+        "MRT multi-pass still failed: {}",
+        String::from_utf8_lossy(&m_out.stderr)
+    );
+
+    for pass in ["depth", "matte", "normal", "edge"] {
+        let solo_path = tmp.path().join(format!("solo-{pass}.png"));
+        let mut s_args = vec![
+            "render",
+            "examples/starter.luau",
+            "--still",
+            "0",
+            "--width",
+            "480",
+            "--height",
+            "270",
+            "--pass",
+            pass,
+            "--out",
+            solo_path.to_str().unwrap(),
+        ];
+        s_args.extend_from_slice(&flags);
+        let s_out = run_cli(&s_args);
+        assert!(
+            s_out.status.success(),
+            "standalone {pass} failed: {}",
+            String::from_utf8_lossy(&s_out.stderr)
+        );
+        let multi_path = tmp.path().join(format!("multi-{pass}.png"));
+        let (_, _, m_rgba) = decode_png(&multi_path);
+        let (_, _, s_rgba) = decode_png(&solo_path);
+        let mad = mean_abs_rgb_diff(&m_rgba, &s_rgba);
+        assert!(
+            mad < 1.0,
+            "MRT multi-pass `{pass}` diverged from standalone: mean_abs_diff={mad:.4}"
+        );
     }
 }

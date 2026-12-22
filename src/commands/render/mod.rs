@@ -13,12 +13,16 @@ use std::time::Instant;
 use crate::assets::AssetRegistry;
 use crate::cli::RenderArgs;
 use crate::gpu::AdapterReport;
-use crate::inspect::{ContactSheetCollector, CutStripCollector};
+use crate::inspect::{
+    ContactSheetCollector, CutStripCollector, TemporalAuditReport, TemporalAuditor,
+};
 use crate::lua_rt::SceneRuntime;
 use crate::scene::RenderPass;
 use crate::sha256::sha256_bytes;
 use crate::telemetry::ShotFraming;
-use crate::video::{VideoConfig, VideoProbeMeta, VideoWriter, resolve_video_encoder};
+use crate::video::{
+    VideoConfig, VideoPixelFormat, VideoProbeMeta, VideoWriter, resolve_video_encoder,
+};
 
 use super::{
     check_no_overwrite, derive_pass_path, parse_depth_range, resolve_jobs, resolve_passes,
@@ -66,6 +70,8 @@ pub(super) struct RenderReport {
     video: Option<VideoProbeMeta>,
     pass_outputs: Vec<PassOutputReport>,
     framing: Vec<ShotFraming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<TemporalAuditReport>,
     retained_meshes: usize,
     models_loaded: Vec<String>,
     elapsed_seconds: f64,
@@ -148,6 +154,7 @@ fn plan_shots(rt: &SceneRuntime, start_frame: usize, end_frame: usize) -> ShotPl
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_video_writers(
     args: &RenderArgs,
     pass_video_paths: &[PathBuf],
@@ -155,6 +162,7 @@ fn spawn_video_writers(
     height: u32,
     fps: u32,
     frame_count: usize,
+    pixel_format: VideoPixelFormat,
 ) -> Result<Vec<Option<VideoWriter>>> {
     if args.no_video {
         return Ok((0..pass_video_paths.len()).map(|_| None).collect());
@@ -169,6 +177,7 @@ fn spawn_video_writers(
         frame_count,
         draft: args.draft,
         concurrent_writers,
+        pixel_format,
         audio_source: None,
     };
     let mut writers = Vec::with_capacity(concurrent_writers);
@@ -261,7 +270,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     }
 
     let (start_frame, count, range_suffix) = resolve_frame_range(&args, &rt)?;
-    let effective_jobs = resolve_jobs(args.jobs, count)?;
+    let mut effective_jobs = resolve_jobs(args.jobs, count)?;
     let paths = resolve_render_paths(&args, scene_stem, &passes, is_multi_pass, &range_suffix);
     let shot_plan = plan_shots(&rt, start_frame, start_frame + count);
 
@@ -286,17 +295,35 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     }
     check_no_overwrite(&guarded_paths, args.force)?;
 
-    let mut renderer = FrameRenderer::open_with_jobs(
+    let eval_pass = if solo_clean {
+        RenderPass::Clean
+    } else {
+        RenderPass::Guide
+    };
+    let prefer_nv12 = !args.no_video && width.is_multiple_of(2) && height.is_multiple_of(2);
+    let mut renderer = FrameRenderer::open_with_options(
         width,
         height,
         args.software,
         args.cpu_raster,
         args.msaa,
         effective_jobs,
+        prefer_nv12,
     );
+    if args.jobs.is_none() && count >= 30 && renderer.is_gpu() {
+        let probe_t0 = Instant::now();
+        let _ = rt.evaluate_frame(start_frame, eval_pass)?;
+        let eval_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
+        let sd = rt.scene_data();
+        let heavy = eval_ms >= 1.5 || sd.triangles.len() >= 15_000 || sd.instances.len() >= 1_000;
+        if !heavy {
+            effective_jobs = 1;
+        }
+    }
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
+    let pixel_format = renderer.pixel_format();
 
     let sheet = want_sheet.then(|| {
         ContactSheetCollector::new(
@@ -308,20 +335,41 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
             height,
         )
     });
-    let writers = spawn_video_writers(&args, &paths.pass_video_paths, width, height, fps, count)?;
+    let writers = spawn_video_writers(
+        &args,
+        &paths.pass_video_paths,
+        width,
+        height,
+        fps,
+        count,
+        pixel_format,
+    )?;
     let encoder_used = writers
         .first()
         .and_then(|w| w.as_ref())
         .map(|w| w.encoder().to_string());
 
-    let eval_pass = if solo_clean {
-        RenderPass::Clean
-    } else {
-        RenderPass::Guide
-    };
-    let frame_bytes = (width as usize) * (height as usize) * 4;
     let mut framing_records: Vec<ShotFraming> = Vec::with_capacity(shot_plan.midpoint_shots.len());
-    let mut sink = FrameSink::new(writers, sheet, cut_strip, frame_bytes, fps);
+    let audit_pass_idx = passes.iter().position(|p| p.is_visual());
+    let audit = audit_pass_idx.map(|idx| {
+        let shot_names: HashMap<usize, String> = rt
+            .info
+            .shots
+            .iter()
+            .map(|s| (s.shot, s.name.clone()))
+            .collect();
+        (idx, TemporalAuditor::new(width, height, shot_names))
+    });
+    let mut sink = FrameSink::new(
+        writers,
+        sheet,
+        cut_strip,
+        audit,
+        pixel_format,
+        width,
+        height,
+        fps,
+    );
 
     let seq_cfg = SequenceConfig {
         scene_name: &scene_name,
@@ -346,12 +394,15 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         &mut framing_records,
     )?;
 
-    let (pass_outputs, sheet_path, cuts_path) = sink.finish(
+    let sink_out = sink.finish(
         &passes,
         &paths.pass_video_paths,
         &paths.sheet_out_path,
         &paths.cuts_out_path,
     )?;
+    let pass_outputs = sink_out.pass_outputs;
+    let sheet_path = sink_out.sheet_path;
+    let cuts_path = sink_out.cuts_path;
 
     framing_records.sort_by_key(|f| f.shot);
     let (retained_meshes, models_loaded) = registry.retained_summary();
@@ -383,6 +434,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         video: pass_outputs[0].video.clone(),
         pass_outputs,
         framing: framing_records,
+        audit: sink_out.audit,
         retained_meshes,
         models_loaded,
         elapsed_seconds: started.elapsed().as_secs_f64(),
@@ -469,5 +521,13 @@ pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
     }
     if let Some(ref p) = report.cuts_path {
         println!("  cuts:  {p}");
+    }
+    if let Some(ref audit) = report.audit {
+        for flag in &audit.review_flags {
+            println!(
+                "  audit [{}]: shot {:02} ({}) — {}",
+                flag.kind, flag.shot, flag.name, flag.message
+            );
+        }
     }
 }

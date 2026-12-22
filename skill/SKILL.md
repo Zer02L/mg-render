@@ -50,13 +50,25 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
      --depth-range 1,40 \
      --out renders/my-scene.mp4 --json
    ```
-   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, `normal`, and `edge` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `schema_version`, `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, and the actual `encoder` used.
+   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, `normal`, and `edge` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `schema_version`, `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, advisory temporal `audit.review_flags` (`black_frame`/`dark_opening`/`held_frames`/`motion_spike`/`weak_cut` on visual passes), and the actual `encoder` used.
 
    Stop before any paid cloud video generation. Prepare lookdev prompts and the 7-section `[GOAL] / [REFERENCES] / [CONTINUITY] / [TIMED SHOTS] / [VISUAL STYLE] / [AUDIO] / [EXCLUSIONS]` handoff prompt from [workflow.md](references/workflow.md), and report MP4 paths, hashes, shot timings, GPU/CPU adapter, encoder, and export time.
 
-## Custom WGSL Post-Production (`postprod`)
+## Custom WGSL Post-Production (`postprod`) & Presets
 
-Validate and chain `1..=8` fragment shaders over an MP4 (audio preserved unless `--no-audio`) or PNG input using GPU ping-pong textures:
+Discover, inspect, or extract one of the 13 built-in single-binary WGSL recipes (`film-print`, `bloom`, `anamorphic-flare`, `neon-night`, `risograph`, `woodblock-ink`, `crt-scanlines`, `selective-recolor`, etc.):
+```bash
+mg-render presets --find "halation grain" --json
+mg-render presets --show selective-recolor --json
+mg-render presets --extract film-print --out fx/film-print --json
+mg-render sample clip.mp4 --frame 24 --point 640,420 --target-hue 235 --out headlight.json --json
+mg-render postprod clip.mp4 --preset selective-recolor --params headlight.json --show-mask --still 24 --out mask.png
+mg-render postprod clip.mp4 --preset selective-recolor --params headlight.json --wipe 0.5 --out compare.mp4
+mg-render postprod clip.mp4 --lut film.cube --lut-mix 0.8 --mask matte.mp4 --mask-feather 2 --out graded.mp4
+mg-render audio-keys clip.mp4 --preset bloom --slot params0 --component 0 --band bass --min 0 --max 2 --out beat.json --json
+```
+`--mask <mp4|png>` packs grayscale masks into `orig_tex.a` in a single FFmpeg `alphamerge` pass (0 extra pipe traffic, 0 ABI break; use `--mask-invert`, `--mask-feather`, `--mask-mode auto|composite|shader`, `--show-mask`). `--lut` accepts Adobe 1D/3D `.cube` files (`--lut-mix`, `--lut-space srgb|linear`). `--wipe <0..1|sweep>` renders a before/after split and disables temporal `audit`. `sample` outputs ready-to-use OKLab/OKLCH `selective-recolor` params; `audio-keys` writes 3-band RDP-simplified keyframes compatible with `PostParams`.
+Or validate and chain `1..=8` custom fragment shaders (optionally layered after `--preset`, with `--params` overriding only specified `params0..params7` slots) over an MP4 (audio preserved unless `--no-audio`, plus temporal `audit.review_flags`) or PNG input using GPU ping-pong textures:
 ```bash
 mg-render validate --shader examples/shaders/grade.wgsl --json
 mg-render postprod renders/my-scene.mp4 \

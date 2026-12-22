@@ -3,6 +3,7 @@ use serde::Serialize;
 
 pub const PREVIEW_WGSL: &str = include_str!("../shader/preview.wgsl");
 pub const EDGE_WGSL: &str = include_str!("../shader/edge.wgsl");
+pub const NV12_WGSL: &str = include_str!("../shader/nv12.wgsl");
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AdapterReport {
@@ -25,7 +26,11 @@ pub struct GpuProbe {
 
 /// Validate the built-in WGSL shaders on CPU via `naga` (no GPU required).
 pub fn validate_builtin_wgsl() -> Result<()> {
-    for (name, src) in [("preview.wgsl", PREVIEW_WGSL), ("edge.wgsl", EDGE_WGSL)] {
+    for (name, src) in [
+        ("preview.wgsl", PREVIEW_WGSL),
+        ("edge.wgsl", EDGE_WGSL),
+        ("nv12.wgsl", NV12_WGSL),
+    ] {
         let module = naga::front::wgsl::parse_str(src)
             .map_err(|e| anyhow!("{name} parse error: {}", e.emit_to_string(src)))?;
         let mut validator = naga::valid::Validator::new(

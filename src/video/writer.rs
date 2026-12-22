@@ -18,6 +18,23 @@ pub struct AudioPassthrough {
     pub duration_sec: Option<f64>,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VideoPixelFormat {
+    #[default]
+    Rgba,
+    Nv12,
+}
+
+impl VideoPixelFormat {
+    pub fn frame_bytes(self, width: u32, height: u32) -> usize {
+        let px = (width as usize) * (height as usize);
+        match self {
+            Self::Rgba => px * 4,
+            Self::Nv12 => px + px / 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoConfig {
     pub width: u32,
@@ -27,6 +44,7 @@ pub struct VideoConfig {
     pub frame_count: usize,
     pub draft: bool,
     pub concurrent_writers: usize,
+    pub pixel_format: VideoPixelFormat,
     pub audio_source: Option<AudioPassthrough>,
 }
 
@@ -69,7 +87,7 @@ impl Drop for VideoWriter {
     }
 }
 
-pub(super) fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
+pub(crate) fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
     std::thread::spawn(move || {
         const CAP: usize = 64 * 1024;
         let mut captured = Vec::new();
@@ -124,6 +142,7 @@ impl VideoWriter {
         let fps_f64 = rate_num as f64 / rate_den.max(1) as f64;
         let allow_audio = cfg.audio_source.is_some();
 
+        let input_nv12 = cfg.pixel_format == VideoPixelFormat::Nv12;
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y"]);
         configure_hw_device_args(&mut cmd, selected);
@@ -133,12 +152,23 @@ impl VideoWriter {
             "-framerate",
             &fps_rate,
             "-pixel_format",
-            "rgba",
+            if input_nv12 { "nv12" } else { "rgba" },
             "-video_size",
             &format!("{}x{}", cfg.width, cfg.height),
-            "-i",
-            "pipe:0",
         ]);
+        if input_nv12 {
+            cmd.args([
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ]);
+        }
+        cmd.args(["-i", "pipe:0"]);
         if let Some(ref audio) = cfg.audio_source {
             if let Some(ss) = audio.start_sec
                 && ss > 0.0
@@ -158,9 +188,13 @@ impl VideoWriter {
             cfg.draft,
             libx264_threads_for_concurrent(cfg.concurrent_writers),
             !allow_audio,
+            input_nv12,
         );
         if allow_audio {
             cmd.args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+        }
+        if input_nv12 {
+            cmd.args(["-color_range", "tv"]);
         }
         cmd.args([
             "-color_primaries",
@@ -187,7 +221,7 @@ impl VideoWriter {
             .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?;
         let stderr_worker = child.stderr.take().map(spawn_stderr_reader);
 
-        let frame_bytes = (cfg.width as usize) * (cfg.height as usize) * 4;
+        let frame_bytes = cfg.pixel_format.frame_bytes(cfg.width, cfg.height);
         let (tx, rx) = bounded::<Vec<u8>>(4);
         let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(4);
         for _ in 0..4 {
@@ -198,7 +232,7 @@ impl VideoWriter {
             while let Ok(buf) = rx.recv() {
                 stdin
                     .write_all(&buf)
-                    .context("failed writing raw RGBA frame to ffmpeg pipe")?;
+                    .context("failed writing raw video frame to ffmpeg pipe")?;
                 let _ = recycle_tx.try_send(buf);
             }
             stdin.flush().context("failed flushing ffmpeg stdin")?;

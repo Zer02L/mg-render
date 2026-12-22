@@ -113,6 +113,7 @@ pub(super) struct TriSetup {
     pub(super) e2_start: f32,
     pub(super) inv_area: f32,
     pub(super) inv_z: [f32; 3],
+    pub(super) inv_z_start: f32,
     pub(super) inv_z_dx: f32,
     pub(super) inv_z_dy: f32,
     pub(super) w: [[f32; 3]; 3],
@@ -291,6 +292,9 @@ pub(crate) fn rasterize_screen_tri(
     let b1_dy = d1_y * inv_area;
     let b2_dy = d2_y * inv_area;
     let start_p = [min_x as f32 + 0.5, min_y as f32 + 0.5];
+    let e0_start = edge(s1, s2, start_p);
+    let e1_start = edge(s2, s0, start_p);
+    let e2_start = edge(s0, s1, start_p);
 
     let s = TriSetup {
         min_x,
@@ -303,11 +307,12 @@ pub(crate) fn rasterize_screen_tri(
         d0_y,
         d1_y,
         d2_y,
-        e0_start: edge(s1, s2, start_p),
-        e1_start: edge(s2, s0, start_p),
-        e2_start: edge(s0, s1, start_p),
+        e0_start,
+        e1_start,
+        e2_start,
         inv_area,
         inv_z,
+        inv_z_start: (e0_start * inv_z[0] + e1_start * inv_z[1] + e2_start * inv_z[2]) * inv_area,
         inv_z_dx: b0_dx * inv_z[0] + b1_dx * inv_z[1] + b2_dx * inv_z[2],
         inv_z_dy: b0_dy * inv_z[0] + b1_dy * inv_z[1] + b2_dy * inv_z[2],
         w: [c0.w, c1.w, c2.w],

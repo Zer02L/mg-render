@@ -331,3 +331,245 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     assert_eq!(j1["framing"], j4["framing"]);
     assert_eq!(j1["suggested_depth_range"], j4["suggested_depth_range"]);
 }
+
+#[test]
+fn presets_cli_find_show_extract_and_validate() {
+    let list_out = run_cli(&["presets", "--json"]);
+    assert!(
+        list_out.status.success(),
+        "presets failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("parse presets json");
+    assert_eq!(list_json["schema_version"].as_u64(), Some(1));
+    assert_eq!(list_json["total"].as_u64(), Some(13));
+
+    let find_out = run_cli(&["presets", "--find", "halation grain", "--json"]);
+    assert!(find_out.status.success());
+    let find_json: Value = serde_json::from_slice(&find_out.stdout).unwrap();
+    assert_eq!(find_json["presets"][0]["name"].as_str(), Some("film-print"));
+
+    let show_out = run_cli(&["presets", "--show", "film-print", "--json"]);
+    assert!(show_out.status.success());
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_json["schema_version"].as_u64(), Some(1));
+    assert_eq!(show_json["name"].as_str(), Some("film-print"));
+    assert!(show_json["risk"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(show_json["check"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(show_json["bypass"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(show_json["passes"].as_array().unwrap().len(), 3);
+
+    let tmp = TempDir::new("presets-extract");
+    let out_dir = tmp.path().join("film-print");
+    let extract_args = [
+        "presets",
+        "--extract",
+        "film-print",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--json",
+    ];
+    let ex_out = run_cli(&extract_args);
+    assert!(
+        ex_out.status.success(),
+        "presets --extract failed: {}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    let ex_json: Value = serde_json::from_slice(&ex_out.stdout).unwrap();
+    assert_eq!(ex_json["ok"].as_bool(), Some(true));
+    assert!(out_dir.join("params.json").is_file());
+    assert!(out_dir.join("recipe.json").is_file());
+
+    // Overwrite protection refuses without --force and succeeds with --force.
+    assert!(!run_cli(&extract_args).status.success());
+    let mut force_args = extract_args.to_vec();
+    force_args.push("--force");
+    assert!(run_cli(&force_args).status.success());
+
+    // Every extracted WGSL pass validates cleanly via `mg-render validate --shader`.
+    for pass in show_json["passes"].as_array().unwrap() {
+        let path = out_dir.join(pass.as_str().unwrap());
+        let val_out = run_cli(&["validate", "--shader", path.to_str().unwrap(), "--json"]);
+        assert!(
+            val_out.status.success(),
+            "extracted shader {} failed validation: {}",
+            path.display(),
+            String::from_utf8_lossy(&val_out.stderr)
+        );
+    }
+
+    // Also verify selective-recolor extracts and validates all 3 passes cleanly.
+    let rec_dir = tmp.path().join("selective-recolor");
+    let rec_ex = run_cli(&[
+        "presets",
+        "--extract",
+        "selective-recolor",
+        "--out",
+        rec_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        rec_ex.status.success(),
+        "extract selective-recolor failed: {}",
+        String::from_utf8_lossy(&rec_ex.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&rec_ex.stdout).unwrap();
+    for pass in [
+        "recolor_bloom_h.wgsl",
+        "recolor_bloom_v.wgsl",
+        "recolor_composite.wgsl",
+    ] {
+        let p = rec_dir.join(pass);
+        assert!(p.is_file(), "missing extracted shader {}", p.display());
+        let val = run_cli(&["validate", "--shader", p.to_str().unwrap(), "--json"]);
+        assert!(
+            val.status.success(),
+            "extracted {} failed validation: {}",
+            pass,
+            String::from_utf8_lossy(&val.stderr)
+        );
+    }
+    assert!(rec_json["files"].as_array().unwrap().len() == 5);
+}
+
+#[test]
+fn render_temporal_audit_detects_anomalies_and_skips_control_passes() {
+    let tmp = TempDir::new("audit-cli");
+
+    // 1. Normal visual render produces audit report with no review flags.
+    let ok_mp4 = tmp.path().join("ok.mp4");
+    let ok_out = run_cli(&[
+        "render",
+        "examples/starter.luau",
+        "--frames",
+        "12",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--cpu-raster",
+        "--no-video",
+        "--json",
+        "--out",
+        ok_mp4.to_str().unwrap(),
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "audit starter render failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["audit"]["shots"].as_array().unwrap().len(), 1);
+    assert!(
+        ok_json["audit"]["review_flags"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unexpected audit flags on starter scene: {}",
+        ok_json["audit"]["review_flags"]
+    );
+
+    // 2. Control-only pass (matte) skips visual temporal audit.
+    let matte_mp4 = tmp.path().join("matte.mp4");
+    let matte_out = run_cli(&[
+        "render",
+        "examples/starter.luau",
+        "--frames",
+        "6",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--pass",
+        "matte",
+        "--cpu-raster",
+        "--no-video",
+        "--json",
+        "--out",
+        matte_mp4.to_str().unwrap(),
+    ]);
+    assert!(matte_out.status.success());
+    let matte_json: Value = serde_json::from_slice(&matte_out.stdout).unwrap();
+    assert!(
+        matte_json.get("audit").is_none() || matte_json["audit"].is_null(),
+        "control-only matte pass should omit temporal audit"
+    );
+
+    // 3. Synthetic 2-shot scene triggering black_frame, held_frames, motion_spike, and weak_cut.
+    let bad_scene = tmp.path().join("anomalies.luau");
+    std::fs::write(
+        &bad_scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "faulty",
+            frames = 12,
+            stage = function(scene, beat)
+                scene:sky(0x404040, 0x404040, vec(0, 1, 0), 90)
+                scene:camera(vec(0, 1.5, 5), vec(0, 1.5, 0), 35)
+                scene:group(LEAD)
+                local f = beat.local_frame
+                if f == 2 then
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(0x000000))
+                elseif f == 11 then
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(0xffffff))
+                elseif f == 0 then
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(0x484848))
+                else
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(0x505050))
+                end
+            end,
+        },
+        {
+            name = "weak-cut",
+            frames = 6,
+            stage = function(scene, beat)
+                scene:sky(0x404040, 0x404040, vec(0, 1, 0), 90)
+                scene:camera(vec(0, 1.5, 5), vec(0, 1.5, 0), 35)
+                scene:group(LEAD)
+                local f = beat.local_frame
+                if f == 0 then
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(0xffffff))
+                else
+                    local v = 220 - f * 20
+                    local col = v * 65536 + v * 256 + v
+                    scene:box(vec(0, 1.5, 2.0), vec(20, 20, 0.2), ink(col))
+                end
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let bad_mp4 = tmp.path().join("bad.mp4");
+    let bad_out = run_cli(&[
+        "render",
+        bad_scene.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--cpu-raster",
+        "--no-video",
+        "--json",
+        "--out",
+        bad_mp4.to_str().unwrap(),
+    ]);
+    assert!(
+        bad_out.status.success(),
+        "anomaly scene render failed: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    let flags = bad_json["audit"]["review_flags"].as_array().unwrap();
+    let kinds: Vec<&str> = flags.iter().filter_map(|f| f["kind"].as_str()).collect();
+    for expected in ["black_frame", "held_frames", "motion_spike", "weak_cut"] {
+        assert!(
+            kinds.contains(&expected),
+            "expected review flag {expected:?}, got: {flags:?}"
+        );
+    }
+}

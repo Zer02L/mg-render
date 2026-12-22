@@ -2,6 +2,7 @@
 
 mod batch;
 mod context;
+mod nv12;
 mod pipeline;
 mod postprod;
 mod probe;
@@ -11,13 +12,19 @@ mod shader_abi;
 
 #[allow(unused_imports)]
 pub use context::GpuContext;
-pub use postprod::{MAX_POSTPROD_PASSES, PostprodRenderer};
+pub use nv12::nv12_to_rgba;
+pub use postprod::{
+    LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
+    PostprodExtras, PostprodRenderer, WipeMode,
+};
 pub use probe::{AdapterReport, GpuProbe, probe_gpu, validate_builtin_wgsl};
 #[cfg(test)]
 pub use readback::padded_bytes_per_row;
 pub use readback::{FrameConsumer, FrameTag};
 pub use renderer::HeadlessRenderer;
+#[cfg(test)]
+pub use shader_abi::validate_postprod_shader_source;
 pub use shader_abi::{
     PostUniforms, ShaderValidationReport, load_and_validate_postprod_shader,
-    validate_postprod_shader,
+    prepare_postprod_shader_source, validate_postprod_shader,
 };

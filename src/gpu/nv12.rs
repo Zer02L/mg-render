@@ -1,0 +1,294 @@
+use super::pipeline::create_target_texture;
+use super::probe::NV12_WGSL;
+
+pub(crate) fn supports_nv12(adapter: &wgpu::Adapter, width: u32, height: u32) -> bool {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) || width == 0 || height == 0 {
+        return false;
+    }
+    let usages = adapter
+        .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
+        .allowed_usages;
+    usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
+}
+
+pub(crate) struct Nv12Converter {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    nv12_tex: wgpu::Texture,
+    nv12_view: wgpu::TextureView,
+    width: u32,
+    nv12_height: u32,
+}
+
+impl Nv12Converter {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let nv12_height = height + height / 2;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nv12.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(NV12_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nv12-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nv12-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nv12-pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_nv12"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_nv12"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache,
+        });
+        let nv12_tex = create_target_texture(
+            device,
+            "nv12-target",
+            width,
+            nv12_height,
+            1,
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let nv12_view = nv12_tex.create_view(&Default::default());
+        Self {
+            bgl,
+            pipeline,
+            nv12_tex,
+            nv12_view,
+            width,
+            nv12_height,
+        }
+    }
+
+    pub(crate) fn make_bind_group(
+        &self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(src_view),
+            }],
+        })
+    }
+
+    pub(crate) fn encode_and_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_bg: &wgpu::BindGroup,
+        staging_buf: &wgpu::Buffer,
+        padded_bpr: u32,
+    ) {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nv12-pack-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.nv12_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, src_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.nv12_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(self.nv12_height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.nv12_height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// Pure-Rust BT.709 limited-range NV12 -> RGBA8 decoder used only for sparse inspection tiles.
+pub fn nv12_to_rgba(width: u32, height: u32, nv12: &[u8], out: &mut Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let y_plane_len = w * h;
+    let expected = y_plane_len + y_plane_len / 2;
+    if nv12.len() < expected || w == 0 || h == 0 {
+        return;
+    }
+    let out_len = y_plane_len * 4;
+    out.clear();
+    if out.capacity() < out_len {
+        out.reserve_exact(out_len - out.capacity());
+    }
+    out.resize(out_len, 255);
+
+    let y_plane = &nv12[..y_plane_len];
+    let uv_plane = &nv12[y_plane_len..expected];
+    for py in 0..h {
+        let y_row = py * w;
+        let uv_row = (py / 2) * w;
+        for px in 0..w {
+            let y_tv = y_plane[y_row + px] as f32;
+            let uv_idx = uv_row + (px & !1);
+            let cb_tv = uv_plane[uv_idx] as f32;
+            let cr_tv = uv_plane[uv_idx + 1] as f32;
+
+            let y = (y_tv - 16.0) / 219.0;
+            let cb = (cb_tv - 128.0) / 224.0;
+            let cr = (cr_tv - 128.0) / 224.0;
+
+            let r = y + 1.5748 * cr;
+            let g = y - 0.187324 * cb - 0.468124 * cr;
+            let b = y + 1.8556 * cb;
+
+            let off = (y_row + px) * 4;
+            out[off] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[off + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[off + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[off + 3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgba_to_nv12_ref(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
+        let mut nv12 = vec![0u8; w * h + (w * h) / 2];
+        let y_len = w * h;
+        for py in 0..h {
+            for px in 0..w {
+                let off = (py * w + px) * 4;
+                let r = rgba[off] as f32 / 255.0;
+                let g = rgba[off + 1] as f32 / 255.0;
+                let b = rgba[off + 2] as f32 / 255.0;
+                let y = 16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b);
+                nv12[py * w + px] = y.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        for cy in (0..h).step_by(2) {
+            for cx in (0..w).step_by(2) {
+                let mut sum = [0.0_f32; 3];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let off = ((cy + dy) * w + (cx + dx)) * 4;
+                        sum[0] += rgba[off] as f32 / 255.0;
+                        sum[1] += rgba[off + 1] as f32 / 255.0;
+                        sum[2] += rgba[off + 2] as f32 / 255.0;
+                    }
+                }
+                let r = sum[0] * 0.25;
+                let g = sum[1] * 0.25;
+                let b = sum[2] * 0.25;
+                let cb = 128.0 + 224.0 * (-0.1145721 * r - 0.3854279 * g + 0.5 * b);
+                let cr = 128.0 + 224.0 * (0.5 * r - 0.4541529 * g - 0.0458471 * b);
+                let dst = y_len + (cy / 2) * w + cx;
+                nv12[dst] = cb.round().clamp(0.0, 255.0) as u8;
+                nv12[dst + 1] = cr.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        nv12
+    }
+
+    #[test]
+    fn bt709_nv12_roundtrip_is_accurate() {
+        // Test uniform 2x2 blocks of grays, primaries, and midtones (no chroma subsampling loss).
+        let colors: [[u8; 3]; 8] = [
+            [0, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 192, 64],
+            [40, 180, 210],
+        ];
+        let w = 16usize;
+        let h = 2usize;
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for _y in 0..h {
+            for c in &colors {
+                for _dx in 0..2 {
+                    rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            }
+        }
+        let nv12 = rgba_to_nv12_ref(w, h, &rgba);
+        let mut decoded = Vec::new();
+        nv12_to_rgba(w as u32, h as u32, &nv12, &mut decoded);
+        assert_eq!(decoded.len(), rgba.len());
+        let mut max_err = 0u8;
+        for (a, b) in rgba.iter().zip(decoded.iter()) {
+            max_err = max_err.max(a.abs_diff(*b));
+        }
+        assert!(
+            max_err <= 2,
+            "expected BT.709 NV12 roundtrip max error <= 2, got {max_err}"
+        );
+    }
+}

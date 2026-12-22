@@ -25,7 +25,18 @@ pub struct InputVideoMeta {
     pub fps: f64,
     pub nb_frames: Option<u64>,
     pub duration: f64,
+    pub start_time: f64,
+    pub audio_start_time: Option<f64>,
     pub has_audio: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AudioMediaMeta {
+    pub has_audio: bool,
+    pub audio_start_time: f64,
+    pub duration: f64,
+    pub video_fps: Option<f64>,
+    pub video_frames: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +72,8 @@ struct FfprobeStream {
     #[serde(default)]
     duration: Option<String>,
     #[serde(default)]
+    start_time: Option<String>,
+    #[serde(default)]
     color_space: String,
 }
 
@@ -89,7 +102,7 @@ fn run_ffprobe_streams(ffprobe: &Path, path: &Path, count_frames: bool) -> Resul
     let entries = if count_frames {
         "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,duration,color_space"
     } else {
-        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration,color_space"
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,duration,start_time,color_space"
     };
     cmd.args(["-of", "json", "-show_entries", entries]);
     if !count_frames {
@@ -111,7 +124,12 @@ pub fn probe_input_video(ffprobe: &Path, path: &Path) -> Result<InputVideoMeta> 
         bail!("input video not found: {}", path.display());
     }
     let parsed = run_ffprobe_streams(ffprobe, path, false)?;
-    let has_audio = parsed.streams.iter().any(|s| s.codec_type == "audio");
+    let audio_stream = parsed.streams.iter().find(|s| s.codec_type == "audio");
+    let has_audio = audio_stream.is_some();
+    let audio_start_time = audio_stream
+        .and_then(|s| s.start_time.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|t| t.is_finite());
     let v = parsed
         .streams
         .iter()
@@ -138,6 +156,12 @@ pub fn probe_input_video(ffprobe: &Path, path: &Path) -> Result<InputVideoMeta> 
         .or(fmt_dur)
         .or_else(|| nb_frames.map(|n| n as f64 / fps))
         .unwrap_or(0.0);
+    let start_time = v
+        .start_time
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|t| t.is_finite())
+        .unwrap_or(0.0);
 
     Ok(InputVideoMeta {
         codec_name: v.codec_name.clone(),
@@ -149,7 +173,58 @@ pub fn probe_input_video(ffprobe: &Path, path: &Path) -> Result<InputVideoMeta> 
         fps,
         nb_frames,
         duration,
+        start_time,
+        audio_start_time,
         has_audio,
+    })
+}
+
+/// Probe either a video file with audio or a standalone audio file (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`).
+pub fn probe_audio_media(ffprobe: &Path, path: &Path) -> Result<AudioMediaMeta> {
+    if !path.is_file() {
+        bail!("input media not found: {}", path.display());
+    }
+    let parsed = run_ffprobe_streams(ffprobe, path, false)?;
+    let audio_stream = parsed.streams.iter().find(|s| s.codec_type == "audio");
+    let Some(a) = audio_stream else {
+        return Ok(AudioMediaMeta {
+            has_audio: false,
+            audio_start_time: 0.0,
+            duration: 0.0,
+            video_fps: None,
+            video_frames: None,
+        });
+    };
+    let audio_start_time = a
+        .start_time
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|t| t.is_finite())
+        .unwrap_or(0.0);
+    let video_stream = parsed.streams.iter().find(|s| s.codec_type == "video");
+    let video_fps = video_stream
+        .and_then(|v| parse_rate(&v.r_frame_rate).ok())
+        .map(|(n, d)| n as f64 / d as f64);
+    let video_frames = video_stream
+        .and_then(|v| v.nb_frames.as_deref())
+        .and_then(|s| s.parse::<usize>().ok());
+    let fmt_dur = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok());
+    let a_dur = a.duration.as_deref().and_then(|s| s.parse::<f64>().ok());
+    let v_dur = video_stream
+        .and_then(|v| v.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok());
+    let duration = a_dur.or(v_dur).or(fmt_dur).unwrap_or(0.0);
+
+    Ok(AudioMediaMeta {
+        has_audio: true,
+        audio_start_time,
+        duration,
+        video_fps,
+        video_frames,
     })
 }
 

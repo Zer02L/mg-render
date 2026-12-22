@@ -1,11 +1,17 @@
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
 use super::writer::spawn_stderr_reader;
+
+#[derive(Clone, Debug)]
+pub struct MaskVideoConfig {
+    pub path: PathBuf,
+    pub invert: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct VideoReaderConfig {
@@ -14,6 +20,8 @@ pub struct VideoReaderConfig {
     pub scale_needed: bool,
     pub start_frame: usize,
     pub frame_count: Option<usize>,
+    pub r_frame_rate: String,
+    pub mask_video: Option<MaskVideoConfig>,
 }
 
 pub struct VideoReader {
@@ -83,19 +91,77 @@ fn build_decode_filter(
     filters.join(",")
 }
 
+fn build_mask_filter_complex(
+    start_frame: usize,
+    width: u32,
+    height: u32,
+    scale_needed: bool,
+    r_frame_rate: &str,
+    invert: bool,
+) -> String {
+    let rate = if r_frame_rate.is_empty() {
+        "24/1"
+    } else {
+        r_frame_rate
+    };
+    let mut v_parts = Vec::with_capacity(4);
+    if start_frame > 0 {
+        v_parts.push(format!("select=gte(n\\,{start_frame})"));
+    }
+    v_parts.push(format!("setpts=N/({rate})/TB"));
+    if scale_needed {
+        v_parts.push(format!("scale={width}:{height}:flags=lanczos"));
+    }
+    v_parts.push("format=rgba".to_string());
+
+    let mut m_parts = Vec::with_capacity(6);
+    m_parts.push(format!("fps={rate}"));
+    if start_frame > 0 {
+        m_parts.push(format!("select=gte(n\\,{start_frame})"));
+    }
+    m_parts.push(format!("setpts=N/({rate})/TB"));
+    m_parts.push(format!(
+        "scale={width}:{height}:flags=lanczos:out_range=full"
+    ));
+    m_parts.push("format=gray".to_string());
+    if invert {
+        m_parts.push("negate".to_string());
+    }
+
+    format!(
+        "[0:v]{}[v0];[1:v]{}[m0];[v0][m0]alphamerge=shortest=1,format=rgba[out]",
+        v_parts.join(","),
+        m_parts.join(",")
+    )
+}
+
 impl VideoReader {
     pub fn spawn(ffmpeg: &Path, input: &Path, cfg: &VideoReaderConfig) -> Result<Self> {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-i"]);
         cmd.arg(input);
-        let vf = build_decode_filter(
-            cfg.start_frame,
-            None,
-            cfg.width,
-            cfg.height,
-            cfg.scale_needed,
-        );
-        cmd.args(["-vf", &vf, "-fps_mode", "passthrough"]);
+        if let Some(ref mask) = cfg.mask_video {
+            cmd.arg("-i").arg(&mask.path);
+            let fc = build_mask_filter_complex(
+                cfg.start_frame,
+                cfg.width,
+                cfg.height,
+                cfg.scale_needed,
+                &cfg.r_frame_rate,
+                mask.invert,
+            );
+            cmd.args(["-filter_complex", &fc, "-map", "[out]"]);
+        } else {
+            let vf = build_decode_filter(
+                cfg.start_frame,
+                None,
+                cfg.width,
+                cfg.height,
+                cfg.scale_needed,
+            );
+            cmd.args(["-vf", &vf]);
+        }
+        cmd.args(["-fps_mode", "passthrough"]);
         if let Some(count) = cfg.frame_count {
             cmd.args(["-frames:v", &count.to_string()]);
         }
@@ -191,6 +257,8 @@ impl VideoReader {
 }
 
 /// Extract a single exact frame from a video file as tightly packed RGBA8.
+/// Uses hybrid `-ss <target - 2s> -copyts` seek for frames `>= 60` with automatic fallback to linear `select`.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_single_frame(
     ffmpeg: &Path,
     input: &Path,
@@ -198,7 +266,61 @@ pub fn decode_single_frame(
     out_w: u32,
     out_h: u32,
     scale_needed: bool,
+    fps: f64,
+    start_time: f64,
 ) -> Result<Vec<u8>> {
+    let expected = (out_w as usize) * (out_h as usize) * 4;
+    if frame_idx >= 60 && fps.is_finite() && fps > 0.0 {
+        let base_ts = if start_time.is_finite() {
+            start_time
+        } else {
+            0.0
+        };
+        let target_ts = base_ts + (frame_idx as f64) / fps;
+        let seek_sec = (target_ts - 2.0).max(0.0);
+        if seek_sec > 0.0 {
+            let t_lo = target_ts - 0.5 / fps;
+            let mut vf = vec![format!("select=gte(t\\,{t_lo:.6})")];
+            if scale_needed {
+                vf.push(format!("scale={out_w}:{out_h}:flags=lanczos"));
+            }
+            vf.push("format=rgba".to_string());
+            let mut cmd = Command::new(ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-ss",
+                &format!("{seek_sec:.6}"),
+                "-copyts",
+                "-i",
+            ]);
+            cmd.arg(input);
+            cmd.args([
+                "-vf",
+                &vf.join(","),
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+                && out.stdout.len() == expected
+            {
+                return Ok(out.stdout);
+            }
+        }
+    }
+
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-i"]);
     cmd.arg(input);
@@ -231,7 +353,6 @@ pub fn decode_single_frame(
             stderr.trim()
         );
     }
-    let expected = (out_w as usize) * (out_h as usize) * 4;
     if out.stdout.len() != expected {
         bail!(
             "frame {frame_idx} out of range or truncated in {} (got {} bytes, expected {expected})",

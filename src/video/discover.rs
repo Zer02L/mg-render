@@ -234,13 +234,18 @@ pub(crate) fn configure_encoder_args_ext(
     draft: bool,
     libx264_threads: Option<usize>,
     include_an: bool,
+    input_nv12: bool,
 ) {
     match enc {
         SelectedEncoder::Libx264 => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-            ]);
+            if input_nv12 {
+                cmd.args(["-vf", "format=yuv420p"]);
+            } else {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
@@ -257,10 +262,12 @@ pub(crate) fn configure_encoder_args_ext(
             }
         }
         SelectedEncoder::Nvenc => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-            ]);
+            if !input_nv12 {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
@@ -276,20 +283,28 @@ pub(crate) fn configure_encoder_args_ext(
             cmd.args(["-rc", "constqp", "-qp", if draft { "22" } else { "14" }]);
         }
         SelectedEncoder::Vaapi => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=nv12,hwupload",
-            ]);
+            if input_nv12 {
+                cmd.args(["-vf", "hwupload"]);
+            } else {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=nv12,hwupload",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
             cmd.args(["-c:v", "h264_vaapi", "-qp", if draft { "24" } else { "16" }]);
         }
         SelectedEncoder::Videotoolbox => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-            ]);
+            if input_nv12 {
+                cmd.args(["-vf", "format=yuv420p"]);
+            } else {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
@@ -301,10 +316,12 @@ pub(crate) fn configure_encoder_args_ext(
             ]);
         }
         SelectedEncoder::Qsv => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
-            ]);
+            if !input_nv12 {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
@@ -318,10 +335,12 @@ pub(crate) fn configure_encoder_args_ext(
             ]);
         }
         SelectedEncoder::Amf => {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
-            ]);
+            if !input_nv12 {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=nv12",
+                ]);
+            }
             if include_an {
                 cmd.arg("-an");
             }
@@ -347,7 +366,7 @@ pub(crate) fn configure_encoder_args(
     draft: bool,
     libx264_threads: Option<usize>,
 ) {
-    configure_encoder_args_ext(cmd, enc, draft, libx264_threads, true);
+    configure_encoder_args_ext(cmd, enc, draft, libx264_threads, true, false);
 }
 
 fn find_vaapi_device() -> Option<String> {

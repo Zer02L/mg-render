@@ -66,6 +66,11 @@ Do **not** change lens, camera height, blocking path, and cut frame all in one e
 
 **Statelessness rule:** `stage(scene, beat)` must be a pure function of `beat` (no mutable counters or cached frame state outside the function). This guarantees identical results across `--still`, `--shot N`, and parallel `--jobs N`.
 
+### Risk / Check / Bypass Verification Protocol
+- **Name one visual risk per shot:** before refining polish, state the single likeliest failure mode (e.g., wheel contact floating on a turn, hero silhouette merging with a pillar mid-pan).
+- **Prove the hardest beat in motion:** verify that interval with a short clip (`--start <frame> --frames <N> --draft`) instead of trusting a single `--still`, and inspect `audit.review_flags` (`black_frame`, `dark_opening`, `held_frames`, `motion_spike`, `weak_cut`) in the `--json` manifest.
+- **Compare `postprod` against a dry `bypass` control:** check any styled still or frame against the unprocessed input via `mg-render diff` (and preset `risk`/`check`/`bypass` fields from `mg-render presets --show <name>`) so effects never erase silhouette or contact-shadow readability.
+
 ---
 
 ## Phase 3 — Lookdev Reference Image Prompt Templates

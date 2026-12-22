@@ -54,6 +54,7 @@ impl KeyTime {
 #[derive(Copy, Clone, Debug)]
 struct Keyframe {
     at: KeyTime,
+    t_sec: f64,
     value: [f32; 4],
     easing: Option<Easing>,
 }
@@ -64,6 +65,8 @@ enum ParamTrack {
     Animated {
         default_easing: Easing,
         keyframes: Vec<Keyframe>,
+        homogeneous: bool,
+        baked_fps: Option<f64>,
     },
 }
 
@@ -199,11 +202,35 @@ fn parse_track(val: &Value, slot_name: &str) -> Result<ParamTrack> {
                 };
                 let value = value_opt
                     .ok_or_else(|| anyhow::anyhow!("{ctx}: missing required field `value`"))?;
-                keyframes.push(Keyframe { at, value, easing });
+                let t_sec = match at {
+                    KeyTime::Time(t) => t,
+                    KeyTime::Frame(_) => 0.0,
+                };
+                keyframes.push(Keyframe {
+                    at,
+                    t_sec,
+                    value,
+                    easing,
+                });
+            }
+            let all_time = keyframes.iter().all(|kf| matches!(kf.at, KeyTime::Time(_)));
+            let all_frame = keyframes
+                .iter()
+                .all(|kf| matches!(kf.at, KeyTime::Frame(_)));
+            let homogeneous = all_time || all_frame;
+            if all_time {
+                keyframes.sort_by(|a, b| a.t_sec.total_cmp(&b.t_sec));
+            } else if all_frame {
+                keyframes.sort_by_key(|kf| match kf.at {
+                    KeyTime::Frame(f) => f,
+                    KeyTime::Time(_) => 0,
+                });
             }
             Ok(ParamTrack::Animated {
                 default_easing,
                 keyframes,
+                homogeneous,
+                baked_fps: all_time.then_some(0.0), // resolved unconditionally when all_time
             })
         }
         _ => bail!("{slot_name}: expected number, 1..=4 float array, or keyframe track object"),
@@ -218,12 +245,23 @@ impl PostParams {
     }
 
     pub fn parse_json(json_str: &str, name: &str) -> Result<Self> {
+        let mut params = Self::default();
+        params.merge_json(json_str, name)?;
+        Ok(params)
+    }
+
+    pub fn merge_file(&mut self, path: &Path) -> Result<()> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read params file {}", path.display()))?;
+        self.merge_json(&raw, &path.display().to_string())
+    }
+
+    pub fn merge_json(&mut self, json_str: &str, name: &str) -> Result<()> {
         let root: Value = serde_json::from_str(json_str)
             .with_context(|| format!("{name}: invalid JSON params"))?;
         let obj = root
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("{name}: root JSON must be an object"))?;
-        let mut slots: [ParamTrack; 8] = Default::default();
         for (k, v) in obj {
             let slot_idx = match k.as_str() {
                 "params0" => 0,
@@ -238,9 +276,89 @@ impl PostParams {
                     bail!("{name}: unknown params key {other:?}; allowed keys: params0..params7");
                 }
             };
-            slots[slot_idx] = parse_track(v, k)?;
+            self.slots[slot_idx] = parse_track(v, k)?;
         }
-        Ok(Self { slots })
+        Ok(())
+    }
+
+    /// Pre-resolve and sort all keyframe timestamps for `fps` so `eval` runs in `O(log K)` with zero allocations.
+    pub fn bake(&mut self, fps: f64) {
+        for slot in &mut self.slots {
+            if let ParamTrack::Animated {
+                keyframes,
+                baked_fps,
+                ..
+            } = slot
+            {
+                for kf in keyframes.iter_mut() {
+                    kf.t_sec = kf.at.as_seconds(fps);
+                }
+                keyframes.sort_by(|a, b| a.t_sec.total_cmp(&b.t_sec));
+                *baked_fps = Some(fps);
+            }
+        }
+    }
+
+    fn eval_sorted_keyframes(
+        keyframes: &[Keyframe],
+        default_easing: Easing,
+        time_s: f64,
+        t_of: impl Fn(&Keyframe) -> f64,
+    ) -> [f32; 4] {
+        let first_t = t_of(&keyframes[0]);
+        if time_s <= first_t {
+            return keyframes[0].value;
+        }
+        let last = &keyframes[keyframes.len() - 1];
+        if time_s >= t_of(last) {
+            return last.value;
+        }
+        let hi = keyframes.partition_point(|kf| t_of(kf) <= time_s);
+        let lo = hi.saturating_sub(1);
+        let k0 = &keyframes[lo];
+        let k1 = &keyframes[hi];
+        let t0 = t_of(k0);
+        let t1 = t_of(k1);
+        let span = t1 - t0;
+        if span <= 1e-9 {
+            return k1.value;
+        }
+        let raw_u = ((time_s - t0) / span) as f32;
+        let u = k0.easing.unwrap_or(default_easing).apply(raw_u);
+        [
+            k0.value[0] + (k1.value[0] - k0.value[0]) * u,
+            k0.value[1] + (k1.value[1] - k0.value[1]) * u,
+            k0.value[2] + (k1.value[2] - k0.value[2]) * u,
+            k0.value[3] + (k1.value[3] - k0.value[3]) * u,
+        ]
+    }
+
+    /// Return the static value (or first keyframe value) for `params<slot>`, defaulting to zeros.
+    pub fn static_slot(&self, slot: usize) -> [f32; 4] {
+        let Some(track) = self.slots.get(slot) else {
+            return [0.0; 4];
+        };
+        match track {
+            ParamTrack::Static(v) => *v,
+            ParamTrack::Animated { keyframes, .. } => {
+                keyframes.first().map_or([0.0; 4], |kf| kf.value)
+            }
+        }
+    }
+
+    /// Override a single vector component across a slot (static value or all keyframes).
+    pub fn set_component_override(&mut self, slot: usize, comp: usize, val: f32) {
+        if slot >= 8 || comp >= 4 || !val.is_finite() {
+            return;
+        }
+        match &mut self.slots[slot] {
+            ParamTrack::Static(v) => v[comp] = val,
+            ParamTrack::Animated { keyframes, .. } => {
+                for kf in keyframes.iter_mut() {
+                    kf.value[comp] = val;
+                }
+            }
+        }
     }
 
     /// Evaluate all 8 parameter vectors at `(frame_idx, time_s, fps)`.
@@ -253,39 +371,28 @@ impl PostParams {
                 ParamTrack::Animated {
                     default_easing,
                     keyframes,
+                    homogeneous,
+                    baked_fps,
                 } => {
-                    let mut sorted: Vec<(f64, &Keyframe)> = keyframes
-                        .iter()
-                        .map(|kf| (kf.at.as_seconds(fps), kf))
-                        .collect();
-                    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-                    if time_s <= sorted[0].0 {
-                        sorted[0].1.value
-                    } else if let Some(last) = sorted.last()
-                        && time_s >= last.0
-                    {
-                        last.1.value
+                    if baked_fps.is_some_and(|bf| (bf - fps).abs() < 1e-9) {
+                        Self::eval_sorted_keyframes(keyframes, *default_easing, time_s, |kf| {
+                            kf.t_sec
+                        })
+                    } else if *homogeneous {
+                        Self::eval_sorted_keyframes(keyframes, *default_easing, time_s, |kf| {
+                            kf.at.as_seconds(fps)
+                        })
                     } else {
-                        let mut val = sorted[0].1.value;
-                        for pair in sorted.windows(2) {
-                            let (t0, k0) = pair[0];
-                            let (t1, k1) = pair[1];
-                            if time_s >= t0 && time_s <= t1 {
-                                let span = t1 - t0;
-                                if span <= 1e-9 {
-                                    val = k1.value;
-                                } else {
-                                    let raw_u = ((time_s - t0) / span) as f32;
-                                    let u = k0.easing.unwrap_or(*default_easing).apply(raw_u);
-                                    for c in 0..4 {
-                                        val[c] = k0.value[c] + (k1.value[c] - k0.value[c]) * u;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        val
+                        let mut sorted: Vec<Keyframe> = keyframes
+                            .iter()
+                            .copied()
+                            .map(|mut kf| {
+                                kf.t_sec = kf.at.as_seconds(fps);
+                                kf
+                            })
+                            .collect();
+                        sorted.sort_by(|a, b| a.t_sec.total_cmp(&b.t_sec));
+                        Self::eval_sorted_keyframes(&sorted, *default_easing, time_s, |kf| kf.t_sec)
                     }
                 }
             };
@@ -348,6 +455,41 @@ mod tests {
             "clamps after last keyframe"
         );
         assert_eq!(e_after[3][0], 10.0);
+    }
+
+    #[test]
+    fn merge_json_overrides_only_specified_slots() {
+        let mut p = PostParams::parse_json(
+            r#"{"params0": [1, 2, 3, 4], "params1": [5, 6]}"#,
+            "base.json",
+        )
+        .unwrap();
+        p.merge_json(r#"{"params0": 9.0}"#, "override.json")
+            .unwrap();
+        let e = p.eval(0, 0.0, 24.0);
+        assert_eq!(e[0], [9.0, 0.0, 0.0, 0.0]);
+        assert_eq!(e[1], [5.0, 6.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn bake_handles_mixed_time_and_frame_keyframes_out_of_order() {
+        let json = r#"{
+            "params0": {
+                "easing": "linear",
+                "keyframes": [
+                    { "frame": 48, "value": 4.0 },
+                    { "time": 1.0, "value": 2.0 },
+                    { "frame": 0, "value": 0.0 }
+                ]
+            }
+        }"#;
+        let mut p = PostParams::parse_json(json, "mixed.json").unwrap();
+        p.bake(24.0);
+        assert!((p.eval(0, 0.0, 24.0)[0][0] - 0.0).abs() < 1e-5);
+        assert!((p.eval(12, 0.5, 24.0)[0][0] - 1.0).abs() < 1e-5);
+        assert!((p.eval(24, 1.0, 24.0)[0][0] - 2.0).abs() < 1e-5);
+        assert!((p.eval(36, 1.5, 24.0)[0][0] - 3.0).abs() < 1e-5);
+        assert!((p.eval(48, 2.0, 24.0)[0][0] - 4.0).abs() < 1e-5);
     }
 
     #[test]

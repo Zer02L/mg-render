@@ -16,6 +16,7 @@ pub(crate) struct PipelineSpec<'a> {
     pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) sample_count: u32,
     pub(crate) tag: &'a str,
+    pub(crate) cache: Option<&'a wgpu::PipelineCache>,
 }
 
 struct SinglePipelineArgs<'a> {
@@ -25,13 +26,21 @@ struct SinglePipelineArgs<'a> {
     vs_entry: &'a str,
     fs_entry: &'a str,
     color_format: wgpu::TextureFormat,
+    color_target_count: usize,
     depth_format: wgpu::TextureFormat,
     depth_write: bool,
     depth_compare: wgpu::CompareFunction,
     sample_count: u32,
+    cache: Option<&'a wgpu::PipelineCache>,
 }
 
 fn build_pipeline(device: &wgpu::Device, args: SinglePipelineArgs<'_>) -> wgpu::RenderPipeline {
+    let target = Some(wgpu::ColorTargetState {
+        format: args.color_format,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    });
+    let targets = vec![target; args.color_target_count];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&args.label),
         layout: Some(args.layout),
@@ -45,11 +54,7 @@ fn build_pipeline(device: &wgpu::Device, args: SinglePipelineArgs<'_>) -> wgpu::
             module: args.shader,
             entry_point: Some(args.fs_entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: args.color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -68,7 +73,7 @@ fn build_pipeline(device: &wgpu::Device, args: SinglePipelineArgs<'_>) -> wgpu::
             ..Default::default()
         },
         multiview_mask: None,
-        cache: None,
+        cache: args.cache,
     })
 }
 
@@ -82,10 +87,12 @@ pub(crate) fn create_pipelines(device: &wgpu::Device, spec: &PipelineSpec<'_>) -
             vs_entry: "vs_sky",
             fs_entry: "fs_sky",
             color_format: spec.color_format,
+            color_target_count: 1,
             depth_format: spec.depth_format,
             depth_write: false,
             depth_compare: wgpu::CompareFunction::Always,
             sample_count: spec.sample_count,
+            cache: spec.cache,
         },
     );
     let surface = build_pipeline(
@@ -97,10 +104,12 @@ pub(crate) fn create_pipelines(device: &wgpu::Device, spec: &PipelineSpec<'_>) -
             vs_entry: "vs_surface",
             fs_entry: "fs_surface",
             color_format: spec.color_format,
+            color_target_count: 1,
             depth_format: spec.depth_format,
             depth_write: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual,
             sample_count: spec.sample_count,
+            cache: spec.cache,
         },
     );
     let instanced = build_pipeline(
@@ -112,10 +121,71 @@ pub(crate) fn create_pipelines(device: &wgpu::Device, spec: &PipelineSpec<'_>) -
             vs_entry: "vs_instanced",
             fs_entry: "fs_surface",
             color_format: spec.color_format,
+            color_target_count: 1,
             depth_format: spec.depth_format,
             depth_write: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual,
             sample_count: spec.sample_count,
+            cache: spec.cache,
+        },
+    );
+    PipelineSet {
+        sky,
+        surface,
+        instanced,
+    }
+}
+
+pub(crate) fn create_gbuf_pipelines(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> PipelineSet {
+    let sky = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("sky-gbuf-pipeline-{}", spec.tag),
+            layout: spec.pipeline_layout,
+            shader: spec.shader,
+            vs_entry: "vs_sky",
+            fs_entry: "fs_sky_gbuf",
+            color_format: spec.color_format,
+            color_target_count: 3,
+            depth_format: spec.depth_format,
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            sample_count: 1,
+            cache: spec.cache,
+        },
+    );
+    let surface = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("surface-gbuf-pipeline-{}", spec.tag),
+            layout: spec.pipeline_layout,
+            shader: spec.shader,
+            vs_entry: "vs_surface",
+            fs_entry: "fs_surface_gbuf",
+            color_format: spec.color_format,
+            color_target_count: 3,
+            depth_format: spec.depth_format,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            sample_count: 1,
+            cache: spec.cache,
+        },
+    );
+    let instanced = build_pipeline(
+        device,
+        SinglePipelineArgs {
+            label: format!("instanced-gbuf-pipeline-{}", spec.tag),
+            layout: spec.instanced_pl,
+            shader: spec.shader,
+            vs_entry: "vs_instanced",
+            fs_entry: "fs_surface_gbuf",
+            color_format: spec.color_format,
+            color_target_count: 3,
+            depth_format: spec.depth_format,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            sample_count: 1,
+            cache: spec.cache,
         },
     );
     PipelineSet {
@@ -258,6 +328,7 @@ pub(crate) fn create_edge_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     color_format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
@@ -308,7 +379,7 @@ pub(crate) fn create_edge_pipeline(
             ..Default::default()
         },
         multiview_mask: None,
-        cache: None,
+        cache,
     });
     (bgl, pipeline)
 }

@@ -1,9 +1,12 @@
 //! CLI command dispatcher and shared argument/path validation helpers.
 
+mod audio_keys;
 mod basic;
 mod inspect_glb;
 mod postprod;
+mod presets;
 mod render;
+mod sample;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -22,6 +25,9 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Diff(args) => basic::cmd_diff(args),
         Command::Render(args) => render::cmd_render(args),
         Command::Postprod(args) => postprod::cmd_postprod(args),
+        Command::Presets(args) => presets::cmd_presets(args),
+        Command::Sample(args) => sample::cmd_sample(args),
+        Command::AudioKeys(args) => audio_keys::cmd_audio_keys(args),
     }
 }
 

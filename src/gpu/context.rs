@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, anyhow};
+use std::path::PathBuf;
 
 use super::probe::{AdapterReport, adapter_report, create_instance, vulkan_missing_hint};
 
 const MAX_REQUESTED_STORAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PIPELINE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Shared headless `wgpu` instance, adapter, device, queue, and storage limits
-/// reusable across both `HeadlessRenderer` and the upcoming `postprod` pipeline.
+/// reusable across both `HeadlessRenderer` and the `postprod` pipeline.
 pub struct GpuContext {
     #[allow(dead_code)]
     pub instance: wgpu::Instance,
@@ -14,6 +16,37 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub adapter_info: AdapterReport,
     pub max_storage_binding_size: u64,
+    pub pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_path: Option<PathBuf>,
+}
+
+fn resolve_pipeline_cache_dir() -> Option<PathBuf> {
+    if let Ok(val) = std::env::var("MG_RENDER_PIPELINE_CACHE") {
+        let trimmed = val.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("mg-render").join("pipelines"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(PathBuf::from(local).join("mg-render").join("pipelines"));
+    }
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".cache")
+            .join("mg-render")
+            .join("pipelines")
+    })
 }
 
 fn request_adapter(
@@ -76,9 +109,15 @@ impl GpuContext {
             ..wgpu::Limits::default()
         };
 
+        let supports_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let raw_info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("mg-render-device"),
-            required_features: wgpu::Features::empty(),
+            required_features: if supports_cache {
+                wgpu::Features::PIPELINE_CACHE
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -86,6 +125,29 @@ impl GpuContext {
             default_queue: wgpu::QueueDescriptor::default(),
         }))
         .context("failed to request logical wgpu device")?;
+
+        let (pipeline_cache, pipeline_cache_path) =
+            if device.features().contains(wgpu::Features::PIPELINE_CACHE)
+                && let Some(key) = wgpu::util::pipeline_cache_key(&raw_info)
+                && let Some(dir) = resolve_pipeline_cache_dir()
+            {
+                let cache_path = dir.join(key);
+                let initial = std::fs::metadata(&cache_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= MAX_PIPELINE_CACHE_BYTES)
+                    .and_then(|_| std::fs::read(&cache_path).ok());
+                // SAFETY: `fallback: true` allows wgpu/Vulkan to validate header/UUID and discard corrupt or stale cache data safely.
+                let cache = unsafe {
+                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("mg-render-pipeline-cache"),
+                        data: initial.as_deref(),
+                        fallback: true,
+                    })
+                };
+                (Some(cache), Some(cache_path))
+            } else {
+                (None, None)
+            };
 
         let max_storage_binding_size = device.limits().max_storage_buffer_binding_size;
         Ok(Self {
@@ -95,6 +157,36 @@ impl GpuContext {
             queue,
             adapter_info,
             max_storage_binding_size,
+            pipeline_cache,
+            pipeline_cache_path,
         })
+    }
+
+    /// Persist the optional driver pipeline cache atomically, silently ignoring I/O errors
+    /// so read-only containers and CI sandboxes never fail.
+    pub fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
+            return;
+        };
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        if data.is_empty() || data.len() as u64 > MAX_PIPELINE_CACHE_BYTES {
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp_path, &data).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 }

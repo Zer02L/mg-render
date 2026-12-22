@@ -277,3 +277,74 @@ fn parallel_cpu_raster_is_deterministic() {
         "--cpu-raster --jobs 1 and --jobs 4 must be byte-identical"
     );
 }
+
+#[test]
+fn adaptive_jobs_stays_single_vm_on_light_gpu_scene() {
+    let doc = doctor_json();
+    if doc["gpu"]["available"].as_bool() != Some(true) {
+        eprintln!("skipping adaptive_jobs GPU test: no Vulkan adapter");
+        return;
+    }
+    let flags = backend_flags(&doc);
+    let tmp = TempDir::new("adaptive_jobs");
+
+    let auto_path = tmp.path().join("auto.mp4");
+    let mut auto_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--frames",
+        "48",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--no-video",
+        "--out",
+        auto_path.to_str().unwrap(),
+        "--json",
+    ];
+    auto_args.extend_from_slice(&flags);
+    let auto_out = run_cli(&auto_args);
+    assert!(
+        auto_out.status.success(),
+        "adaptive jobs auto render failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_rep: Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    assert_eq!(
+        auto_rep["jobs"].as_u64(),
+        Some(1),
+        "expected adaptive --jobs to stay at 1 VM on light starter.luau GPU scene"
+    );
+
+    let j4_path = tmp.path().join("j4.mp4");
+    let mut explicit_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--frames",
+        "48",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--no-video",
+        "--jobs",
+        "4",
+        "--out",
+        j4_path.to_str().unwrap(),
+        "--json",
+    ];
+    explicit_args.extend_from_slice(&flags);
+    let exp_out = run_cli(&explicit_args);
+    assert!(
+        exp_out.status.success(),
+        "explicit --jobs 4 render failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_rep: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert_eq!(
+        exp_rep["jobs"].as_u64(),
+        Some(4),
+        "explicit --jobs 4 must be respected"
+    );
+}

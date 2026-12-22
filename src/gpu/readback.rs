@@ -26,8 +26,13 @@ pub const fn align_to(value: u32, alignment: u32) -> u32 {
     }
 }
 
+#[cfg(test)]
 pub const fn padded_bytes_per_row(width: u32) -> u32 {
     align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+pub const fn padded_bytes_per_row_raw(unpadded_bpr: u32) -> u32 {
+    align_to(unpadded_bpr, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
 struct ReadbackSlot {
@@ -42,14 +47,21 @@ pub(super) struct ReadbackRing {
     next_slot: usize,
     unpadded_bpr: u32,
     padded_bpr: u32,
-    height: u32,
+    rows: u32,
 }
 
 impl ReadbackRing {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let unpadded_bpr = width * 4;
-        let padded_bpr = padded_bytes_per_row(width);
-        let staging_size = (padded_bpr as u64) * (height as u64);
+        Self::new_with_layout(device, width * 4, height)
+    }
+
+    pub(super) fn new_nv12(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::new_with_layout(device, width, height + height / 2)
+    }
+
+    fn new_with_layout(device: &wgpu::Device, unpadded_bpr: u32, rows: u32) -> Self {
+        let padded_bpr = padded_bytes_per_row_raw(unpadded_bpr);
+        let staging_size = (padded_bpr as u64) * (rows as u64);
 
         let slots = std::array::from_fn(|i| {
             let (tx, rx) = crossbeam_channel::bounded(1);
@@ -71,7 +83,7 @@ impl ReadbackRing {
             next_slot: 0,
             unpadded_bpr,
             padded_bpr,
-            height,
+            rows,
         }
     }
 
@@ -143,9 +155,12 @@ impl ReadbackRing {
             .context("readback channel closed unexpectedly")?
             .map_err(|e| anyhow!("staging buffer map_async failed: {e}"))?;
 
-        let frame_bytes = (self.unpadded_bpr as usize) * (self.height as usize);
+        let frame_bytes = (self.unpadded_bpr as usize) * (self.rows as usize);
         let mut out = consumer.take_buffer(tag);
-        out.resize(frame_bytes, 0);
+        out.clear();
+        if out.capacity() < frame_bytes {
+            out.reserve_exact(frame_bytes - out.capacity());
+        }
 
         {
             let mapped = self.slots[slot_idx]
@@ -154,14 +169,13 @@ impl ReadbackRing {
                 .get_mapped_range()
                 .context("staging buffer get_mapped_range failed")?;
             if self.unpadded_bpr == self.padded_bpr {
-                out.copy_from_slice(&mapped[..frame_bytes]);
+                out.extend_from_slice(&mapped[..frame_bytes]);
             } else {
                 let src_stride = self.padded_bpr as usize;
                 let dst_stride = self.unpadded_bpr as usize;
-                for y in 0..self.height as usize {
+                for y in 0..self.rows as usize {
                     let s0 = y * src_stride;
-                    let d0 = y * dst_stride;
-                    out[d0..d0 + dst_stride].copy_from_slice(&mapped[s0..s0 + dst_stride]);
+                    out.extend_from_slice(&mapped[s0..s0 + dst_stride]);
                 }
             }
         }

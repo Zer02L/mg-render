@@ -384,6 +384,52 @@ fn vs_instanced(
     return out;
 }
 
+fn compute_depth_rgb(z: f32) -> vec3<f32> {
+    var k: f32;
+    if (u.extra.w > u.extra.z && u.extra.w > 0.0) {
+        k = 1.0 - clamp((z - u.extra.z) / (u.extra.w - u.extra.z), 0.0, 1.0);
+    } else {
+        let ratio = abs(z / max(u.origin.w * 1.07, 0.001));
+        k = 1.0 / (1.0 + pow(ratio, 2.4));
+    }
+    return vec3<f32>(k, k, k);
+}
+
+fn compute_normal_rgb(vn: vec3<f32>) -> vec3<f32> {
+    let nv = vec3<f32>(
+        dot(vn, u.horizontal.xyz),
+        dot(vn, u.vertical.xyz),
+        -dot(vn, u.forward.xyz),
+    );
+    return clamp(nv * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+struct GBufferOut {
+    @location(0) depth: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) matte: vec4<f32>,
+};
+
+@fragment
+fn fs_sky_gbuf() -> GBufferOut {
+    var o: GBufferOut;
+    o.depth = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    o.normal = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    o.matte = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_surface_gbuf(v: VsOut) -> GBufferOut {
+    let z = u.forward.w / max(v.position.z, 1e-12);
+    let vn = v.normal / max(length(v.normal), 1e-10);
+    var o: GBufferOut;
+    o.depth = vec4<f32>(compute_depth_rgb(z), 1.0);
+    o.normal = vec4<f32>(compute_normal_rgb(vn), 1.0);
+    o.matte = vec4<f32>(matte_color(v.group), 1.0);
+    return o;
+}
+
 @fragment
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
@@ -415,14 +461,7 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pass_id == 2u) {
-        var k: f32;
-        if (u.extra.w > u.extra.z && u.extra.w > 0.0) {
-            k = 1.0 - clamp((z - u.extra.z) / (u.extra.w - u.extra.z), 0.0, 1.0);
-        } else {
-            let ratio = abs(z / max(u.origin.w * 1.07, 0.001));
-            k = 1.0 / (1.0 + pow(ratio, 2.4));
-        }
-        return vec4<f32>(apply_guides(vec3<f32>(k, k, k), v.position.xy), 1.0);
+        return vec4<f32>(apply_guides(compute_depth_rgb(z), v.position.xy), 1.0);
     }
 
     if (pass_id == 3u) {
@@ -430,13 +469,7 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pass_id == 4u) {
-        let nv = vec3<f32>(
-            dot(vn, u.horizontal.xyz),
-            dot(vn, u.vertical.xyz),
-            -dot(vn, u.forward.xyz),
-        );
-        let ncol = clamp(nv * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(apply_guides(ncol, v.position.xy), 1.0);
+        return vec4<f32>(apply_guides(compute_normal_rgb(vn), v.position.xy), 1.0);
     }
 
     var surf_rgb = lit_rgb;

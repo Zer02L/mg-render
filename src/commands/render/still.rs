@@ -178,6 +178,7 @@ pub(super) fn run_still_mode(
         video: None,
         pass_outputs,
         framing,
+        audit: None,
         retained_meshes,
         models_loaded,
         elapsed_seconds: req.started.elapsed().as_secs_f64(),

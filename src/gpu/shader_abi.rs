@@ -139,6 +139,17 @@ pub fn load_and_validate_postprod_shader(path: &Path) -> Result<(String, ShaderV
     Ok((combined, report))
 }
 
+/// Validate and prepend `POSTPROD_WGSL_PRELUDE` to an in-memory `postprod` WGSL shader source.
+pub fn prepare_postprod_shader_source(
+    label: &str,
+    user_src: &str,
+) -> Result<(String, ShaderValidationReport)> {
+    let started = std::time::Instant::now();
+    let report = validate_postprod_shader_source(label, user_src, started)?;
+    let combined = format!("{POSTPROD_WGSL_PRELUDE}{user_src}");
+    Ok((combined, report))
+}
+
 /// Validate a user `postprod` WGSL shader file against syntax, types, safety rules, and ABI.
 pub fn validate_postprod_shader(path: &Path) -> Result<ShaderValidationReport> {
     load_and_validate_postprod_shader(path).map(|(_, rep)| rep)

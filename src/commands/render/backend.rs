@@ -4,6 +4,7 @@ use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
 use crate::gpu::{AdapterReport, FrameConsumer, FrameTag, HeadlessRenderer};
 use crate::scene::{CameraUniforms, RenderPass, SceneInstance, Triangle};
+use crate::video::VideoPixelFormat;
 
 pub(crate) enum FrameRenderer {
     Gpu(Box<HeadlessRenderer>),
@@ -46,23 +47,25 @@ impl FrameRenderer {
         force_cpu_raster: bool,
         requested_msaa: u32,
     ) -> Self {
-        Self::open_with_jobs(
+        Self::open_with_options(
             width,
             height,
             force_software,
             force_cpu_raster,
             requested_msaa,
             1,
+            false,
         )
     }
 
-    pub(crate) fn open_with_jobs(
+    pub(crate) fn open_with_options(
         width: u32,
         height: u32,
         force_software: bool,
         force_cpu_raster: bool,
         requested_msaa: u32,
         jobs: usize,
+        prefer_nv12: bool,
     ) -> Self {
         let make_cpu = || {
             if jobs > 1 {
@@ -74,7 +77,8 @@ impl FrameRenderer {
         if force_cpu_raster {
             return make_cpu();
         }
-        match HeadlessRenderer::new(width, height, force_software, requested_msaa) {
+        match HeadlessRenderer::new_ext(width, height, force_software, requested_msaa, prefer_nv12)
+        {
             Ok(gpu) => Self::Gpu(Box::new(gpu)),
             Err(err) => {
                 eprintln!(
@@ -82,6 +86,17 @@ impl FrameRenderer {
                 );
                 make_cpu()
             }
+        }
+    }
+
+    pub(crate) fn is_gpu(&self) -> bool {
+        matches!(self, Self::Gpu(_))
+    }
+
+    pub(crate) fn pixel_format(&self) -> VideoPixelFormat {
+        match self {
+            Self::Gpu(r) => r.pixel_format(),
+            Self::Cpu(_) | Self::CpuParallel(_) => VideoPixelFormat::Rgba,
         }
     }
 
@@ -120,6 +135,7 @@ impl FrameRenderer {
         let base_shadow = base_uniforms.light[3];
         match self {
             Self::Gpu(gpu) => {
+                gpu.configure_passes(passes);
                 gpu.upload_frame(registry, triangles, instances)?;
                 let mut collector = VecFrameCollector {
                     results: vec![None; passes.len()],

@@ -97,7 +97,9 @@ fn run_cpu_single(
                 lens_mm,
             };
             let mut buf = sink.take_buffer(tag);
-            buf.resize(sink.frame_bytes, 0);
+            if buf.len() != sink.frame_bytes {
+                buf.resize(sink.frame_bytes, 0);
+            }
             cpu.render_into(&u, &sd.triangles, &sd.instances, cfg.registry, &mut buf);
             sink.on_frame(tag, buf)?;
         }
@@ -172,7 +174,9 @@ fn cpu_worker_loop(
             let mut buf = rgba_rx
                 .try_recv()
                 .unwrap_or_else(|_| vec![0u8; frame_bytes]);
-            buf.resize(frame_bytes, 0);
+            if buf.len() != frame_bytes {
+                buf.resize(frame_bytes, 0);
+            }
             worker_cpu.render_into(&u, &pf.triangles, &pf.instances, &reg, &mut buf);
             pass_buffers.push(buf);
         }
@@ -272,6 +276,7 @@ fn run_gpu_single(
     cfg: &SequenceConfig<'_>,
     framing_records: &mut Vec<ShotFraming>,
 ) -> Result<()> {
+    gpu.configure_passes(cfg.passes);
     for i in 0..cfg.count {
         let frame_idx = cfg.start_frame + i;
         let (shot_num, lens_mm) = rt.evaluate_frame(frame_idx, cfg.eval_pass)?;
@@ -358,6 +363,7 @@ fn run_gpu_parallel(
     cfg: &SequenceConfig<'_>,
     framing_records: &mut Vec<ShotFraming>,
 ) -> Result<()> {
+    gpu.configure_passes(cfg.passes);
     let cancel = AtomicBool::new(false);
     let (tri_recycle_tx, tri_recycle_rx) = bounded::<Vec<Triangle>>(cfg.effective_jobs * 2);
     let (inst_recycle_tx, inst_recycle_rx) = bounded::<Vec<SceneInstance>>(cfg.effective_jobs * 2);
