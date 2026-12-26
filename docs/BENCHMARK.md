@@ -93,3 +93,21 @@ Measured with `cargo build --release` (thin LTO, stripped, `0` new Cargo depende
 | `render starter.luau --draft` (`96f`, baseline source) | **`0.433 s`** (**`221.5 fps`**) | MSAA `4×`, `960×540` |
 | `postprod --shader grade.wgsl --draft` (`96f`, 1 pass) | **`0.615 s`** (**`156.0 fps`**) | Decode → GPU WGSL → encode + sheet + `ffprobe` + SHA-256 |
 | `postprod blur_h,blur_v,bloom_composite --params bloom_params.json --draft` (`96f`, 3 passes) | **`0.641 s`** (**`149.9 fps`**) | Ping-pong GPU bloom + `@binding(3) orig_tex` + keyframes (`+26 ms` vs 1 pass) |
+
+---
+
+## 6. Post-`nv12_pack.wgsl` Zero-Copy Benchmarks (RTX 3060 Vulkan + FFmpeg 9.1)
+
+Measured with `cargo build --release` (thin LTO, stripped, `0` new Cargo dependencies, `cs_nv12_pack` tight `u32` compute readback, `zero_copy_readback: true` on all GPU runs):
+
+| Metric | Pre-compute-pack (`PLAN-FUTURE.md`) | Current (`cs_nv12_pack` zero-copy) | Notes |
+| --- | ---: | ---: | --- |
+| Release binary size | `9.6 MiB` | **`10.0 MiB`** (`10,474,288 B`) | Includes `track`, `cs_nv12_pack`, `validate --params` |
+| `courier_run.luau` 1080p `h264_nvenc` (528f) | `2.85 s` (`185.0 fps`) | **`2.25 s`** (**`234.4 fps`**) | **`2.59×`** faster vs `v0.1.3` (`5.83 s`) |
+| `courier_run.luau` 1080p `libx264` (528f) | `6.74 s` (`78.4 fps`) | **`4.04 s`** (**`130.7 fps`**) | **`1.87×`** faster vs `v0.1.3` (`7.54 s`) |
+| `courier_run.luau` `--draft --contact-sheet --cuts --guides` (528f) | `1.30 s` | **`0.78 s`** (**`679.1 fps`**) | Eliminates `960` px row-depad (`padded_bpr=1024`) |
+| `starter.luau` `--draft` (96f) | `0.64 s` | **`0.30 s`** (**`314.9 fps`**) | **`2.10×`** faster vs pre-compute-pack |
+| `starter.luau` 24f 6-pass MRT `--draft` | `0.77 s` | **`0.37 s`** | 6 synchronized MP4s (`zero_copy=true`) |
+| `starter.luau` 24f `--cpu-raster --draft` | `0.269 s` | **`0.31 s`** (`12.9 ms/кадр`) | Software fallback + `libx264` encode |
+| `postprod --preset film-print --draft` (96f) | `0.95 s` | **`0.48 s`** (**`198.6 fps`**) | **`1.97×`** faster vs pre-compute-pack |
+| `postprod --preset bloom --draft` (96f) | `1.03 s` | **`0.47 s`** (**`203.8 fps`**) | **`2.19×`** faster vs pre-compute-pack |

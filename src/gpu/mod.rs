@@ -14,8 +14,8 @@ mod shader_abi;
 pub use context::GpuContext;
 pub use nv12::nv12_to_rgba;
 pub use postprod::{
-    LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
-    PostprodExtras, PostprodRenderer, WipeMode,
+    InlinePostConfig, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode,
+    PostPassSpec, PostprodExtras, PostprodRenderer, WipeMode,
 };
 pub use probe::{AdapterReport, GpuProbe, probe_gpu, validate_builtin_wgsl};
 #[cfg(test)]

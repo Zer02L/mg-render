@@ -3,6 +3,7 @@
 mod passes;
 mod raster;
 mod shading;
+mod shadow_map;
 
 use anyhow::Result;
 use glam::{Mat3, Vec3};
@@ -10,8 +11,9 @@ use glam::{Mat3, Vec3};
 use crate::assets::AssetRegistry;
 use crate::gpu::AdapterReport;
 use crate::scene::{
-    CameraUniforms, INST_FLAG_CAST_SHADOW, INST_FLAG_OVERRIDE_COLOR, MESH_TRI_SMOOTH_NORMAL,
-    SceneInstance, Triangle, aabb_corners, decode_oct_normal, normal_matrix,
+    CPU_SHADOW_MAP_RES, CameraUniforms, INST_FLAG_CAST_SHADOW, INST_FLAG_OVERRIDE_COLOR,
+    MESH_TRI_SMOOTH_NORMAL, SceneInstance, ShadowMode, Triangle, aabb_corners,
+    compute_shadow_uniforms, decode_oct_normal, normal_matrix,
 };
 
 use raster::{
@@ -21,6 +23,7 @@ use raster::{
 use shading::{
     apply_guides, cast_shadow, compose_edge, shade_shadow_rgb, shade_vertex_rgb, unpack_rgb,
 };
+use shadow_map::CpuShadowMap;
 
 /// Pure-Rust software rasterizer matching `src/shader/preview.wgsl` and `edge.wgsl` across all
 /// 7 passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`) plus `--guides`.
@@ -30,6 +33,8 @@ pub struct CpuRasterizer {
     height: u32,
     zbuf: Vec<f32>,
     edge_scratch: Option<[Vec<u8>; 3]>,
+    shadow_map: Option<CpuShadowMap>,
+    shadow_mode: ShadowMode,
     adapter_info: AdapterReport,
 }
 
@@ -41,6 +46,8 @@ impl CpuRasterizer {
             height,
             zbuf: vec![0.0; pixels],
             edge_scratch: None,
+            shadow_map: None,
+            shadow_mode: ShadowMode::Planar,
             adapter_info: AdapterReport {
                 name: "mg-render CPU Rasterizer".to_string(),
                 backend: "CpuRaster".to_string(),
@@ -50,6 +57,10 @@ impl CpuRasterizer {
                 is_fallback: true,
             },
         }
+    }
+
+    pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.shadow_mode = mode;
     }
 
     pub fn adapter_info(&self) -> &AdapterReport {
@@ -114,7 +125,18 @@ impl CpuRasterizer {
 
         let reg_guard = (!instances.is_empty()).then(|| registry.read());
 
-        if ctx.draw_shadows {
+        let use_shadow_map = self.shadow_mode == ShadowMode::Map
+            && ctx.pass_id == 0
+            && !ctx.clean_filter
+            && ctx.draw_shadows;
+        if use_shadow_map {
+            let su = compute_shadow_uniforms(u, CPU_SHADOW_MAP_RES, true);
+            let sm = self.shadow_map.get_or_insert_with(CpuShadowMap::new);
+            sm.clear_and_render(su, ctx.clean_filter, triangles, instances, registry);
+        }
+        let active_shadow_map = use_shadow_map.then_some(self.shadow_map.as_ref()).flatten();
+
+        if ctx.draw_shadows && self.shadow_mode == ShadowMode::Planar {
             for tri in triangles {
                 let g = tri.group;
                 if ctx.clean_filter && (2..=10).contains(&g) {
@@ -193,11 +215,13 @@ impl CpuRasterizer {
                 n = -n;
             }
             let is_ink = tri.color >= 0x0100_0000;
-            let rgb = shade_vertex_rgb(unpack_rgb(tri.color), n, ctx.sun, is_ink);
+            let unlit = unpack_rgb(tri.color);
+            let rgb = shade_vertex_rgb(unlit, n, ctx.sun, is_ink);
             rasterize_clipped_tri(
                 &mut self.zbuf,
                 out,
                 &ctx,
+                active_shadow_map,
                 [
                     ClipVert {
                         pos: a,
@@ -224,6 +248,8 @@ impl CpuRasterizer {
                 true,
                 tri.group,
                 is_ink,
+                n,
+                unlit,
             );
         }
 
@@ -310,6 +336,7 @@ impl CpuRasterizer {
                         &mut self.zbuf,
                         out,
                         &ctx,
+                        active_shadow_map,
                         [
                             ClipVert {
                                 pos: wa,
@@ -336,6 +363,8 @@ impl CpuRasterizer {
                         flat_shading,
                         g,
                         is_ink,
+                        fn_vec,
+                        base_col,
                     );
                 }
             }
@@ -584,6 +613,7 @@ fn try_rasterize_shadow_tri(
         zbuf,
         out,
         ctx,
+        None,
         &TriInput {
             verts: [
                 ClipVert {
@@ -611,6 +641,8 @@ fn try_rasterize_shadow_tri(
             flat_shading: true,
             group: 0,
             is_ink: ctx.ground_is_ink,
+            geom_normal: Vec3::Y,
+            unlit_rgb: ctx.ground_rgb,
         },
     );
 }

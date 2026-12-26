@@ -14,6 +14,26 @@ use super::{check_no_overwrite, parse_slot_name, write_file_atomic};
 const MIN_TRACK_ZNCC: f32 = 0.40;
 const MIN_REACQUIRE_ZNCC: f32 = 0.72;
 const REACQUIRE_RADIUS_PX: usize = 36;
+const REACQUIRE_RADIUS_STEP_PX: usize = 6;
+const REACQUIRE_MAX_RADIUS_PX: usize = 64;
+const REACQUIRE_VEL_MAX_FRAMES: f32 = 6.0;
+
+fn predict_reacquire_window(
+    cur_x: f32,
+    cur_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    lost_streak: usize,
+    width: u32,
+    height: u32,
+) -> (f32, f32, usize) {
+    let lead = (lost_streak as f32).min(REACQUIRE_VEL_MAX_FRAMES);
+    let pred_x = (cur_x + vel_x * lead).clamp(0.0, width.saturating_sub(1) as f32);
+    let pred_y = (cur_y + vel_y * lead).clamp(0.0, height.saturating_sub(1) as f32);
+    let radius = (REACQUIRE_RADIUS_PX + lost_streak.saturating_sub(1) * REACQUIRE_RADIUS_STEP_PX)
+        .min(REACQUIRE_MAX_RADIUS_PX);
+    (pred_x, pred_y, radius)
+}
 
 #[derive(Serialize)]
 struct TrackReport {
@@ -24,6 +44,7 @@ struct TrackReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     debug_out: Option<String>,
     slot: String,
+    mode: &'static str,
     space: &'static str,
     start_frame: usize,
     frame_count: usize,
@@ -32,13 +53,143 @@ struct TrackReport {
     reacquired_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_lost_frame: Option<usize>,
+    template_ok: bool,
     keyframe_count: usize,
     compression_ratio: f64,
     start_point: [f32; 2],
     end_point: [f32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_point2: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_point2: Option<[f32; 2]>,
     max_fb_error: f32,
     track_resolution: [u32; 2],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     example_command: String,
+}
+
+struct PointTracker {
+    x: f32,
+    y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    anchor_tpl: Option<TemplatePatch>,
+    is_lost: bool,
+    lost_streak: usize,
+    tracked_frames: usize,
+    lost_frames: usize,
+    reacquired_count: usize,
+    first_lost_frame: Option<usize>,
+    max_fb_error: f32,
+}
+
+impl PointTracker {
+    fn new(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            anchor_tpl: None,
+            is_lost: false,
+            lost_streak: 0,
+            tracked_frames: 0,
+            lost_frames: 0,
+            reacquired_count: 0,
+            first_lost_frame: None,
+            max_fb_error: 0.0,
+        }
+    }
+
+    fn init_anchor(&mut self, level0: &crate::postprod::GrayLevel, win_radius: usize) -> bool {
+        self.tracked_frames += 1;
+        self.anchor_tpl = TemplatePatch::capture(level0, self.x, self.y, win_radius);
+        self.anchor_tpl.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        prev: &GrayPyramid,
+        pyr: &GrayPyramid,
+        cfg: &TrackConfig,
+        scratch: &mut LkScratch,
+        frame_idx: usize,
+        tw: u32,
+        th: u32,
+    ) {
+        if !self.is_lost {
+            let s = track_pair_fb_with_scratch(prev, pyr, self.x, self.y, cfg, scratch);
+            let drifted = !s.lost
+                && self
+                    .anchor_tpl
+                    .as_ref()
+                    .is_some_and(|tpl| tpl.zncc_at(&pyr.levels[0], s.x, s.y) < MIN_TRACK_ZNCC);
+            if s.lost || drifted {
+                self.is_lost = true;
+                self.lost_frames += 1;
+                self.lost_streak = 1;
+                if self.first_lost_frame.is_none() {
+                    self.first_lost_frame = Some(frame_idx);
+                }
+            } else {
+                let dx = s.x - self.x;
+                let dy = s.y - self.y;
+                self.vel_x = 0.6 * self.vel_x + 0.4 * dx;
+                self.vel_y = 0.6 * self.vel_y + 0.4 * dy;
+                self.x = s.x;
+                self.y = s.y;
+                self.tracked_frames += 1;
+                self.max_fb_error = self.max_fb_error.max(s.fb_error);
+            }
+        } else if let Some(ref tpl) = self.anchor_tpl {
+            let (pred_x, pred_y, search_radius) = predict_reacquire_window(
+                self.x,
+                self.y,
+                self.vel_x,
+                self.vel_y,
+                self.lost_streak,
+                tw,
+                th,
+            );
+            if let Some((rx, ry, _score)) = reacquire_point(
+                &pyr.levels[0],
+                tpl,
+                pred_x,
+                pred_y,
+                search_radius,
+                MIN_REACQUIRE_ZNCC,
+            ) {
+                self.x = rx;
+                self.y = ry;
+                self.vel_x = 0.0;
+                self.vel_y = 0.0;
+                self.lost_streak = 0;
+                self.is_lost = false;
+                self.reacquired_count += 1;
+                self.tracked_frames += 1;
+            } else {
+                self.lost_frames += 1;
+                self.lost_streak += 1;
+            }
+        } else {
+            self.lost_frames += 1;
+            self.lost_streak += 1;
+        }
+    }
+}
+
+fn unwrap_angle_delta(prev_delta: f32, cur_raw: f32, start_angle: f32) -> f32 {
+    let target = cur_raw - start_angle;
+    let mut diff = target - prev_delta;
+    while diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    while diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    prev_delta + diff
 }
 
 fn shell_quote_arg(s: &str) -> String {
@@ -154,6 +305,19 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
         bail!("--start {} outside video range 0..{total}", args.start);
     }
     let (src_px, src_py) = parse_point(&args.point, meta.width, meta.height)?;
+    let src_p2 = match args.point2.as_deref() {
+        Some(spec) => {
+            let (p2x, p2y) = parse_point(spec, meta.width, meta.height)?;
+            let d = ((p2x - src_px).powi(2) + (p2y - src_py).powi(2)).sqrt();
+            if d < 2.0 {
+                bail!(
+                    "--point2 ({p2x},{p2y}) is too close to --point ({src_px},{src_py}) (distance {d:.2} px < 2.0 px)"
+                );
+            }
+            Some((p2x, p2y))
+        }
+        None => None,
+    };
     let (tw, th, scale_needed) = compute_track_size(meta.width, meta.height, args.max_width);
     let sx = tw as f32 / meta.width as f32;
     let sy = th as f32 / meta.height as f32;
@@ -182,93 +346,103 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
     };
     let mut scratch = LkScratch::with_capacity(cfg.win_radius);
 
-    let mut cur_x = src_px * sx;
-    let mut cur_y = src_py * sy;
+    let mut t1 = PointTracker::new(src_px * sx, src_py * sy);
+    let mut t2 = src_p2.map(|(p2x, p2y)| PointTracker::new(p2x * sx, p2y * sy));
     let start_out = if args.pixels {
         [src_px, src_py]
     } else {
         [src_px / meta.width as f32, src_py / meta.height as f32]
     };
+    let start_out2 = src_p2.map(|(p2x, p2y)| {
+        if args.pixels {
+            [p2x, p2y]
+        } else {
+            [p2x / meta.width as f32, p2y / meta.height as f32]
+        }
+    });
+    let init_vec = src_p2.map(|(p2x, p2y)| {
+        let dx = p2x - src_px;
+        let dy = p2y - src_py;
+        (dx.hypot(dy).max(1e-4), dy.atan2(dx))
+    });
+    let mut prev_angle_delta = 0.0_f32;
 
     let mut frames: Vec<usize> = Vec::new();
     let mut values: Vec<[f32; 4]> = Vec::new();
     let mut debug_points: Vec<(f32, f32, bool)> = Vec::new();
+    let mut debug_points2: Vec<(f32, f32, bool)> = Vec::new();
     let mut debug_rgba: Option<Vec<u8>> = None;
 
     let mut prev_pyr: Option<GrayPyramid> = None;
-    let mut anchor_tpl: Option<TemplatePatch> = None;
-    let mut tracked_frames = 0usize;
-    let mut lost_frames = 0usize;
-    let mut reacquired_count = 0usize;
-    let mut first_lost_frame: Option<usize> = None;
-    let mut max_fb_error = 0.0_f32;
+    let mut warnings: Vec<String> = Vec::new();
     let mut local_idx = 0usize;
-    let mut is_lost = false;
 
     while let Some(rgba) = reader.next_frame()? {
         let frame_idx = args.start + local_idx;
         let pyr = GrayPyramid::from_rgba(tw as usize, th as usize, &rgba, cfg.levels);
 
         if let Some(ref prev) = prev_pyr {
-            if !is_lost {
-                let step = track_pair_fb_with_scratch(prev, &pyr, cur_x, cur_y, &cfg, &mut scratch);
-                let drifted = !step.lost
-                    && anchor_tpl.as_ref().is_some_and(|tpl| {
-                        tpl.zncc_at(&pyr.levels[0], step.x, step.y) < MIN_TRACK_ZNCC
-                    });
-                if step.lost || drifted {
-                    is_lost = true;
-                    lost_frames += 1;
-                    if first_lost_frame.is_none() {
-                        first_lost_frame = Some(frame_idx);
-                    }
-                } else {
-                    cur_x = step.x;
-                    cur_y = step.y;
-                    tracked_frames += 1;
-                    max_fb_error = max_fb_error.max(step.fb_error);
-                }
-            } else if let Some(ref tpl) = anchor_tpl {
-                if let Some((rx, ry, _score)) = reacquire_point(
-                    &pyr.levels[0],
-                    tpl,
-                    cur_x,
-                    cur_y,
-                    REACQUIRE_RADIUS_PX,
-                    MIN_REACQUIRE_ZNCC,
-                ) {
-                    cur_x = rx;
-                    cur_y = ry;
-                    is_lost = false;
-                    reacquired_count += 1;
-                    tracked_frames += 1;
-                } else {
-                    lost_frames += 1;
-                }
-            } else {
-                lost_frames += 1;
+            t1.step(prev, &pyr, &cfg, &mut scratch, frame_idx, tw, th);
+            if let Some(ref mut p2) = t2 {
+                p2.step(prev, &pyr, &cfg, &mut scratch, frame_idx, tw, th);
             }
         } else {
-            tracked_frames += 1;
-            anchor_tpl = TemplatePatch::capture(&pyr.levels[0], cur_x, cur_y, cfg.win_radius);
+            if !t1.init_anchor(&pyr.levels[0], cfg.win_radius) {
+                warnings.push(
+                    "initial patch for --point has too little texture contrast; template drift rejection and occlusion re-acquisition are disabled"
+                        .to_string(),
+                );
+            }
+            if let Some(ref mut p2) = t2
+                && !p2.init_anchor(&pyr.levels[0], cfg.win_radius)
+            {
+                warnings.push(
+                    "initial patch for --point2 has too little texture contrast; template drift rejection and occlusion re-acquisition are disabled"
+                        .to_string(),
+                );
+            }
             if args.debug_out.is_some() {
                 debug_rgba = Some(rgba.clone());
             }
         }
 
-        let ox = if args.pixels {
-            cur_x * inv_sx
+        let ox1 = if args.pixels {
+            t1.x * inv_sx
         } else {
-            cur_x / tw as f32
+            t1.x / tw as f32
         };
-        let oy = if args.pixels {
-            cur_y * inv_sy
+        let oy1 = if args.pixels {
+            t1.y * inv_sy
         } else {
-            cur_y / th as f32
+            t1.y / th as f32
         };
-        frames.push(frame_idx);
-        values.push([ox, oy, ox - start_out[0], oy - start_out[1]]);
-        debug_points.push((cur_x, cur_y, is_lost));
+
+        if let (Some(p2), Some((dist0, angle0))) = (&t2, init_vec) {
+            let p1_src_x = t1.x * inv_sx;
+            let p1_src_y = t1.y * inv_sy;
+            let p2_src_x = p2.x * inv_sx;
+            let p2_src_y = p2.y * inv_sy;
+            let vx = p2_src_x - p1_src_x;
+            let vy = p2_src_y - p1_src_y;
+            let dist = vx.hypot(vy);
+            let scale = dist / dist0;
+            let angle = unwrap_angle_delta(prev_angle_delta, vy.atan2(vx), angle0);
+            prev_angle_delta = angle;
+            let mid_x = 0.5 * (p1_src_x + p2_src_x);
+            let mid_y = 0.5 * (p1_src_y + p2_src_y);
+            let (mx, my) = if args.pixels {
+                (mid_x, mid_y)
+            } else {
+                (mid_x / meta.width as f32, mid_y / meta.height as f32)
+            };
+            frames.push(frame_idx);
+            values.push([mx, my, scale, angle]);
+            debug_points2.push((p2.x, p2.y, p2.is_lost));
+        } else {
+            frames.push(frame_idx);
+            values.push([ox1, oy1, ox1 - start_out[0], oy1 - start_out[1]]);
+        }
+        debug_points.push((t1.x, t1.y, t1.is_lost));
 
         prev_pyr = Some(pyr);
         reader.recycle(rgba);
@@ -301,6 +475,21 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             };
             draw_line(&mut img, w, h, x0, y0, x1, y1, color);
         }
+        for win in debug_points2.windows(2) {
+            let (x0, y0, _) = win[0];
+            let (x1, y1, lost) = win[1];
+            let color = if lost {
+                [255, 110, 70, 255]
+            } else {
+                [100, 190, 255, 255]
+            };
+            draw_line(&mut img, w, h, x0, y0, x1, y1, color);
+        }
+        if let (Some(&(ax, ay, _)), Some(&(bx, by, _))) =
+            (debug_points.first(), debug_points2.first())
+        {
+            draw_line(&mut img, w, h, ax, ay, bx, by, [255, 220, 80, 255]);
+        }
         if let Some(&(sx0, sy0, _)) = debug_points.first() {
             draw_crosshair(&mut img, w, h, sx0, sy0, 9, [255, 220, 80, 255]);
         }
@@ -312,16 +501,53 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             };
             draw_crosshair(&mut img, w, h, ex, ey, 9, col);
         }
+        if let Some(&(ex, ey, lost)) = debug_points2.last() {
+            let col = if lost {
+                [255, 60, 60, 255]
+            } else {
+                [160, 120, 255, 255]
+            };
+            draw_crosshair(&mut img, w, h, ex, ey, 9, col);
+        }
         write_png_rgba(dbg_path, tw, th, &img)?;
     }
 
-    let end_vals = values
-        .last()
-        .copied()
-        .unwrap_or([start_out[0], start_out[1], 0.0, 0.0]);
+    let end_p1 = if args.pixels {
+        [t1.x * inv_sx, t1.y * inv_sy]
+    } else {
+        [t1.x / tw as f32, t1.y / th as f32]
+    };
+    let end_p2 = t2.as_ref().map(|p2| {
+        if args.pixels {
+            [p2.x * inv_sx, p2.y * inv_sy]
+        } else {
+            [p2.x / tw as f32, p2.y / th as f32]
+        }
+    });
     let frame_count = frames.len();
     let keyframe_count = simplified.len();
     let compression_ratio = frame_count as f64 / keyframe_count.max(1) as f64;
+    let tracked_frames = t2.as_ref().map_or(t1.tracked_frames, |p2| {
+        t1.tracked_frames.min(p2.tracked_frames)
+    });
+    let lost_frames = t2
+        .as_ref()
+        .map_or(t1.lost_frames, |p2| t1.lost_frames.max(p2.lost_frames));
+    let reacquired_count = t2.as_ref().map_or(t1.reacquired_count, |p2| {
+        t1.reacquired_count + p2.reacquired_count
+    });
+    let first_lost_frame = match (
+        t1.first_lost_frame,
+        t2.as_ref().and_then(|p| p.first_lost_frame),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let template_ok =
+        t1.anchor_tpl.is_some() && t2.as_ref().is_none_or(|p2| p2.anchor_tpl.is_some());
+    let max_fb_error = t2
+        .as_ref()
+        .map_or(t1.max_fb_error, |p2| t1.max_fb_error.max(p2.max_fb_error));
     let example_command = format!(
         "mg-render postprod {} --shader fx.wgsl --params {} --out out.mp4",
         shell_quote_arg(&args.input.display().to_string()),
@@ -335,6 +561,7 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
         out_path: args.out.display().to_string(),
         debug_out: args.debug_out.as_ref().map(|p| p.display().to_string()),
         slot: slot_name.to_string(),
+        mode: if t2.is_some() { "2point" } else { "1point" },
         space: if args.pixels { "pixels" } else { "uv" },
         start_frame: args.start,
         frame_count,
@@ -342,12 +569,16 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
         lost_frames,
         reacquired_count,
         first_lost_frame,
+        template_ok,
         keyframe_count,
         compression_ratio,
         start_point: start_out,
-        end_point: [end_vals[0], end_vals[1]],
+        end_point: end_p1,
+        start_point2: start_out2,
+        end_point2: end_p2,
         max_fb_error,
         track_resolution: [tw, th],
+        warnings,
         example_command,
     };
 
@@ -360,7 +591,8 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             String::new()
         };
         println!(
-            "tracked {tracked_frames}/{frame_count} frames ({} keyframes, {compression_ratio:.1}x RDP) -> {} | ({:.3},{:.3}) -> ({:.3},{:.3}) | max fb_err={max_fb_error:.3}px{}{re_note}",
+            "tracked [{}] {tracked_frames}/{frame_count} frames ({} keyframes, {compression_ratio:.1}x RDP) -> {} | ({:.3},{:.3}) -> ({:.3},{:.3}) | max fb_err={max_fb_error:.3}px{}{re_note}",
+            rep.mode,
             rep.keyframe_count,
             rep.out_path,
             rep.start_point[0],
@@ -373,6 +605,29 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
                 String::new()
             }
         );
+        for w in &rep.warnings {
+            println!("  warning: {w}");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reacquire_window_extrapolates_and_grows_within_bounds() {
+        let (x1, y1, r1) = predict_reacquire_window(100.0, 50.0, 4.0, -2.0, 1, 200, 120);
+        assert!((x1 - 104.0).abs() < 1e-4 && (y1 - 48.0).abs() < 1e-4);
+        assert_eq!(r1, REACQUIRE_RADIUS_PX);
+
+        let (x4, y4, r4) = predict_reacquire_window(100.0, 50.0, 4.0, -2.0, 4, 200, 120);
+        assert!((x4 - 116.0).abs() < 1e-4 && (y4 - 42.0).abs() < 1e-4);
+        assert_eq!(r4, REACQUIRE_RADIUS_PX + 18);
+
+        let (xc, yc, rc) = predict_reacquire_window(190.0, 5.0, 10.0, -10.0, 20, 200, 120);
+        assert_eq!((xc, yc), (199.0, 0.0));
+        assert_eq!(rc, REACQUIRE_MAX_RADIUS_PX);
+    }
 }

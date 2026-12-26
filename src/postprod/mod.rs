@@ -12,9 +12,9 @@ pub use audio::{AudioBand, AudioKeysConfig, analyze_pcm_stream, build_params_jso
 pub use color::{SampleBox, SampleReport, sample_rgba_region, srgb_u8_to_luma_u8};
 pub use keyframes::simplify_keyframes_rdp;
 pub use lut::{CubeLut, LutSpace};
-pub use params::PostParams;
+pub use params::{ParamsValidationReport, PostParams, validate_params_file};
 pub use presets::{PostPreset, all_presets, find_preset, search_presets};
 pub use track::{
-    GrayPyramid, LkScratch, TemplatePatch, TrackConfig, build_track_params_json, reacquire_point,
-    track_pair_fb_with_scratch,
+    GrayLevel, GrayPyramid, LkScratch, TemplatePatch, TrackConfig, build_track_params_json,
+    reacquire_point, track_pair_fb_with_scratch,
 };

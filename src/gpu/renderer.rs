@@ -1,7 +1,10 @@
 use anyhow::Result;
 
 use crate::assets::AssetRegistry;
-use crate::scene::{CameraUniforms, MeshTriangle, RenderPass, SceneInstance, Triangle};
+use crate::scene::{
+    CameraUniforms, GPU_SHADOW_MAP_RES, MeshTriangle, RenderPass, SceneInstance, ShadowMode,
+    ShadowUniforms, Triangle, compute_shadow_uniforms,
+};
 use crate::video::VideoPixelFormat;
 
 use super::batch::{DrawBatch, InstanceBatcher, grow_storage_buffer};
@@ -9,11 +12,14 @@ use super::context::GpuContext;
 use super::nv12::{Nv12Converter, supports_nv12};
 use super::pipeline::{
     PipelineSet, PipelineSpec, create_bind_group_layouts, create_edge_pipeline,
-    create_gbuf_pipelines, create_pipelines, create_target_texture, make_bind_group,
-    make_edge_bind_group, make_instanced_bind_group,
+    create_gbuf_f16_pipelines, create_gbuf_pipelines, create_pipelines, create_shadow_bgls,
+    create_shadow_pipelines, create_target_texture, make_bind_group, make_edge_bind_group,
+    make_instanced_bind_group, make_shadow_sample_bg, make_shadow_write_bg,
 };
+use super::postprod::{InlinePostConfig, InlinePostprod};
 use super::probe::{AdapterReport, EDGE_WGSL, PREVIEW_WGSL};
 use super::readback::{FrameConsumer, FrameTag, RING_SIZE, ReadbackRing};
+use super::shader_abi::PostUniforms;
 
 const INITIAL_TRI_BYTES: u64 = 4 * 1024 * 1024;
 const INITIAL_MESH_TRI_BYTES: u64 = 4 * 1024 * 1024;
@@ -115,6 +121,161 @@ impl EdgeTargets {
     }
 }
 
+struct ShadowMapTargets {
+    _tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    surf_pipeline: wgpu::RenderPipeline,
+    inst_pipeline: wgpu::RenderPipeline,
+    sample_bgs: [wgpu::BindGroup; RING_SIZE],
+    write_bgs: [wgpu::BindGroup; RING_SIZE],
+}
+
+impl ShadowMapTargets {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        scene_bgl: &wgpu::BindGroupLayout,
+        instanced_bgl: &wgpu::BindGroupLayout,
+        shadow_sample_bgl: &wgpu::BindGroupLayout,
+        shadow_write_bgl: &wgpu::BindGroupLayout,
+        shadow_uniforms: &[wgpu::Buffer; RING_SIZE],
+        sampler: &wgpu::Sampler,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let tex = create_target_texture(
+            device,
+            "shadow-map-depth",
+            GPU_SHADOW_MAP_RES,
+            GPU_SHADOW_MAP_RES,
+            1,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth_view = tex.create_view(&Default::default());
+        let (surf_pipeline, inst_pipeline) = create_shadow_pipelines(
+            device,
+            shader,
+            scene_bgl,
+            instanced_bgl,
+            shadow_write_bgl,
+            cache,
+        );
+        let sample_bgs = std::array::from_fn(|i| {
+            make_shadow_sample_bg(
+                device,
+                shadow_sample_bgl,
+                &shadow_uniforms[i],
+                &depth_view,
+                sampler,
+                &format!("shadow-sample-bg-{i}"),
+            )
+        });
+        let write_bgs = std::array::from_fn(|i| {
+            make_shadow_write_bg(
+                device,
+                shadow_write_bgl,
+                &shadow_uniforms[i],
+                &format!("shadow-write-bg-{i}"),
+            )
+        });
+        Self {
+            _tex: tex,
+            depth_view,
+            surf_pipeline,
+            inst_pipeline,
+            sample_bgs,
+            write_bgs,
+        }
+    }
+}
+
+struct GbufF16Targets {
+    _texs: [wgpu::Texture; 3],
+    views: [wgpu::TextureView; 3],
+    pipelines: PipelineSet,
+    uniforms: [wgpu::Buffer; RING_SIZE],
+    scene_bgs: [wgpu::BindGroup; RING_SIZE],
+}
+
+impl GbufF16Targets {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        pipeline_layout: &wgpu::PipelineLayout,
+        instanced_pl: &wgpu::PipelineLayout,
+        preview_shader: &wgpu::ShaderModule,
+        scene_bgl: &wgpu::BindGroupLayout,
+        tri_buffers: &[wgpu::Buffer; RING_SIZE],
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let texs = [
+            create_target_texture(
+                device,
+                "post-gbuf-depth-f16",
+                width,
+                height,
+                1,
+                wgpu::TextureFormat::Rgba16Float,
+                usage,
+            ),
+            create_target_texture(
+                device,
+                "post-gbuf-normal",
+                width,
+                height,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                usage,
+            ),
+            create_target_texture(
+                device,
+                "post-gbuf-matte",
+                width,
+                height,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                usage,
+            ),
+        ];
+        let views: [wgpu::TextureView; 3] =
+            std::array::from_fn(|i| texs[i].create_view(&Default::default()));
+        let pipelines = create_gbuf_f16_pipelines(
+            device,
+            &PipelineSpec {
+                pipeline_layout,
+                instanced_pl,
+                shader: preview_shader,
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                depth_format: wgpu::TextureFormat::Depth32Float,
+                sample_count: 1,
+                tag: "post",
+                cache,
+            },
+        );
+        let uniforms = create_uniform_ring(device, "post-gbuf-u");
+        let scene_bgs = std::array::from_fn(|gs| {
+            make_bind_group(
+                device,
+                scene_bgl,
+                &uniforms[gs],
+                &tri_buffers[gs],
+                &format!("post-gbuf-scene-bg-g{gs}"),
+            )
+        });
+        Self {
+            _texs: texs,
+            views,
+            pipelines,
+            uniforms,
+            scene_bgs,
+        }
+    }
+}
+
 pub struct HeadlessRenderer {
     ctx: GpuContext,
     width: u32,
@@ -122,6 +283,7 @@ pub struct HeadlessRenderer {
     msaa_count: u32,
     pixel_format: VideoPixelFormat,
     use_mrt_gbuf: bool,
+    shadow_mode: ShadowMode,
 
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -133,6 +295,17 @@ pub struct HeadlessRenderer {
     msaa_color_view: Option<wgpu::TextureView>,
     msaa_depth_view: Option<wgpu::TextureView>,
     edge_targets: Option<EdgeTargets>,
+    shadow_sample_bgl: wgpu::BindGroupLayout,
+    shadow_write_bgl: wgpu::BindGroupLayout,
+    shadow_sampler: wgpu::Sampler,
+    shadow_uniforms: [wgpu::Buffer; RING_SIZE],
+    _dummy_shadow_tex: wgpu::Texture,
+    dummy_shadow_bgs: [wgpu::BindGroup; RING_SIZE],
+    shadow_map: Option<ShadowMapTargets>,
+    gbuf_f16: Option<GbufF16Targets>,
+    inline_post: Option<InlinePostprod>,
+    inline_post_uses_gbuf: bool,
+    inline_nv12_bg: Option<wgpu::BindGroup>,
     nv12: Option<Nv12Converter>,
     nv12_bg_color: Option<wgpu::BindGroup>,
 
@@ -320,24 +493,102 @@ fn create_storage_buffer(
     (buf, cap)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_output_copy(
+    encoder: &mut wgpu::CommandEncoder,
+    nv12: Option<(&Nv12Converter, &wgpu::BindGroup)>,
+    src_tex: &wgpu::Texture,
+    readback: &ReadbackRing,
+    slot_idx: usize,
+    width: u32,
+    height: u32,
+) {
+    if let Some((conv, bg)) = nv12 {
+        conv.encode_and_copy(
+            encoder,
+            bg,
+            readback.staging_buffer(slot_idx),
+            readback.padded_bpr(),
+        );
+    } else {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback.staging_buffer(slot_idx),
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(readback.padded_bpr()),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_geometry<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     surf_pl: &'a wgpu::RenderPipeline,
     inst_pl: &'a wgpu::RenderPipeline,
     scene_bg: &'a wgpu::BindGroup,
     inst_bg: &'a wgpu::BindGroup,
+    shadow_bg: &'a wgpu::BindGroup,
     tri_count: u32,
     batches: &[DrawBatch],
 ) {
     if tri_count > 0 {
         pass.set_pipeline(surf_pl);
         pass.set_bind_group(0, scene_bg, &[]);
+        pass.set_bind_group(2, shadow_bg, &[]);
         pass.draw(0..3, 0..tri_count);
     }
     if !batches.is_empty() {
         pass.set_pipeline(inst_pl);
         pass.set_bind_group(0, scene_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);
+        pass.set_bind_group(2, shadow_bg, &[]);
+        for b in batches {
+            let verts = b.mesh_tri_count * 3;
+            pass.draw(
+                0..verts,
+                b.first_instance..(b.first_instance + b.instance_count),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shadow_casters<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    surf_pl: &'a wgpu::RenderPipeline,
+    inst_pl: &'a wgpu::RenderPipeline,
+    scene_bg: &'a wgpu::BindGroup,
+    inst_bg: &'a wgpu::BindGroup,
+    shadow_write_bg: &'a wgpu::BindGroup,
+    tri_count: u32,
+    batches: &[DrawBatch],
+) {
+    if tri_count > 0 {
+        pass.set_pipeline(surf_pl);
+        pass.set_bind_group(0, scene_bg, &[]);
+        pass.set_bind_group(2, shadow_write_bg, &[]);
+        pass.draw(0..3, 0..tri_count);
+    }
+    if !batches.is_empty() {
+        pass.set_pipeline(inst_pl);
+        pass.set_bind_group(0, scene_bg, &[]);
+        pass.set_bind_group(1, inst_bg, &[]);
+        pass.set_bind_group(2, shadow_write_bg, &[]);
         for b in batches {
             let verts = b.mesh_tri_count * 3;
             pass.draw(
@@ -370,20 +621,96 @@ impl HeadlessRenderer {
             });
 
         let (bind_group_layout, instanced_bgl) = create_bind_group_layouts(&ctx.device);
+        let (shadow_sample_bgl, shadow_write_bgl) = create_shadow_bgls(&ctx.device);
         let pipeline_layout = ctx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("scene-pl"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
+                bind_group_layouts: &[Some(&bind_group_layout), None, Some(&shadow_sample_bgl)],
                 immediate_size: 0,
             });
         let instanced_pl = ctx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("instanced-pl"),
-                bind_group_layouts: &[Some(&bind_group_layout), Some(&instanced_bgl)],
+                bind_group_layouts: &[
+                    Some(&bind_group_layout),
+                    Some(&instanced_bgl),
+                    Some(&shadow_sample_bgl),
+                ],
                 immediate_size: 0,
             });
+
+        let shadow_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow-comparison-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_uniform_size = std::mem::size_of::<ShadowUniforms>() as u64;
+        let shadow_uniforms: [wgpu::Buffer; RING_SIZE] = std::array::from_fn(|i| {
+            ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("shadow-uniform-{i}")),
+                size: shadow_uniform_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let disabled_su = ShadowUniforms {
+            light_vp: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            params: [1.0, 0.0, 0.0, 0.0],
+        };
+        for buf in &shadow_uniforms {
+            ctx.queue
+                .write_buffer(buf, 0, bytemuck::bytes_of(&disabled_su));
+        }
+        let dummy_shadow_tex = create_target_texture(
+            &ctx.device,
+            "shadow-dummy-1x1",
+            1,
+            1,
+            1,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let dummy_shadow_view = dummy_shadow_tex.create_view(&Default::default());
+        {
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("shadow-dummy-clear"),
+                });
+            let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow-dummy-clear-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &dummy_shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            ctx.queue.submit([enc.finish()]);
+        }
+        let dummy_shadow_bgs: [wgpu::BindGroup; RING_SIZE] = std::array::from_fn(|i| {
+            make_shadow_sample_bg(
+                &ctx.device,
+                &shadow_sample_bgl,
+                &shadow_uniforms[i],
+                &dummy_shadow_view,
+                &shadow_sampler,
+                &format!("shadow-dummy-bg-{i}"),
+            )
+        });
 
         let (msaa_count, targets) = create_render_targets(
             &ctx.device,
@@ -489,6 +816,7 @@ impl HeadlessRenderer {
             msaa_count,
             pixel_format,
             use_mrt_gbuf: false,
+            shadow_mode: ShadowMode::Planar,
             shader,
             pipeline_layout,
             instanced_pl,
@@ -498,6 +826,17 @@ impl HeadlessRenderer {
             msaa_color_view: targets.msaa_color_view,
             msaa_depth_view: targets.msaa_depth_view,
             edge_targets: None,
+            shadow_sample_bgl,
+            shadow_write_bgl,
+            shadow_sampler,
+            shadow_uniforms,
+            _dummy_shadow_tex: dummy_shadow_tex,
+            dummy_shadow_bgs,
+            shadow_map: None,
+            gbuf_f16: None,
+            inline_post: None,
+            inline_post_uses_gbuf: false,
+            inline_nv12_bg: None,
             nv12,
             nv12_bg_color,
             pipelines_1x: targets.pipelines_1x,
@@ -538,6 +877,49 @@ impl HeadlessRenderer {
 
     pub fn pixel_format(&self) -> VideoPixelFormat {
         self.pixel_format
+    }
+
+    pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.shadow_mode = mode;
+    }
+
+    pub fn configure_inline_post(&mut self, cfg: &InlinePostConfig) -> Result<()> {
+        let uses_gbuf = cfg.uses_gbuffer();
+        if uses_gbuf && self.gbuf_f16.is_none() {
+            self.gbuf_f16 = Some(GbufF16Targets::new(
+                &self.ctx.device,
+                self.width,
+                self.height,
+                &self.pipeline_layout,
+                &self.instanced_pl,
+                &self.shader,
+                &self.bind_group_layout,
+                &self.tri_buffers,
+                self.ctx.pipeline_cache.as_ref(),
+            ));
+        }
+        let gbuf_views = uses_gbuf.then(|| &self.gbuf_f16.as_ref().unwrap().views);
+        let inline = InlinePostprod::new(
+            &self.ctx.device,
+            &self.ctx.queue,
+            self.ctx.pipeline_cache.as_ref(),
+            self.width,
+            self.height,
+            cfg,
+            &self.color_view,
+            gbuf_views,
+        )?;
+        self.inline_nv12_bg = self.nv12.as_ref().map(|conv| {
+            conv.make_bind_group(
+                &self.ctx.device,
+                inline.output_view(),
+                "nv12-bg-inline-post",
+            )
+        });
+        self.inline_post = Some(inline);
+        self.inline_post_uses_gbuf = uses_gbuf;
+        self.ctx.save_pipeline_cache();
+        Ok(())
     }
 
     /// Enable the 1-pass MRT G-buffer cache when rendering `edge` or >=2 of (`depth`,`matte`,`normal`).
@@ -652,6 +1034,15 @@ impl HeadlessRenderer {
                         &format!("gbuf-scene-bg-g{gs}"),
                     );
                 }
+                if let Some(ref mut gf16) = self.gbuf_f16 {
+                    gf16.scene_bgs[gs] = make_bind_group(
+                        &self.ctx.device,
+                        &self.bind_group_layout,
+                        &gf16.uniforms[gs],
+                        &self.tri_buffers[gs],
+                        &format!("post-gbuf-scene-bg-g{gs}"),
+                    );
+                }
             }
             self.ctx.queue.write_buffer(&self.tri_buffers[gs], 0, bytes);
         }
@@ -687,11 +1078,12 @@ impl HeadlessRenderer {
         Ok(())
     }
 
-    /// Submit one render pass into the triple-buffered readback ring using already-uploaded geometry.
-    pub fn submit_pass(
+    /// Submit one render pass, optionally chaining the in-VRAM `InlinePostprod` graph on visual passes.
+    pub fn submit_pass_with_post(
         &mut self,
         tag: FrameTag,
         uniforms: &CameraUniforms,
+        post_uniforms: Option<&PostUniforms>,
         consumer: &mut impl FrameConsumer,
     ) -> Result<()> {
         let slot_idx = self.readback.acquire_slot();
@@ -790,6 +1182,7 @@ impl HeadlessRenderer {
                 });
                 pass.set_pipeline(&edge.gbuf_pipelines.sky);
                 pass.set_bind_group(0, &edge.scene_bgs[gs], &[]);
+                pass.set_bind_group(2, &self.dummy_shadow_bgs[slot_idx], &[]);
                 pass.draw(0..3, 0..1);
                 draw_geometry(
                     &mut pass,
@@ -797,6 +1190,7 @@ impl HeadlessRenderer {
                     &edge.gbuf_pipelines.instanced,
                     &edge.scene_bgs[gs],
                     &self.bg_instanced[gs],
+                    &self.dummy_shadow_bgs[slot_idx],
                     self.current_tri_count,
                     batches,
                 );
@@ -826,72 +1220,35 @@ impl HeadlessRenderer {
                     pass.set_bind_group(0, &edge.edge_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                if let (Some(nv12), Some(bg)) = (&self.nv12, &self.nv12_bg_color) {
-                    nv12.encode_and_copy(
-                        &mut encoder,
-                        bg,
-                        self.readback.staging_buffer(slot_idx),
-                        self.readback.padded_bpr(),
-                    );
-                } else {
-                    encoder.copy_texture_to_buffer(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.color_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: self.readback.staging_buffer(slot_idx),
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(self.readback.padded_bpr()),
-                                rows_per_image: Some(self.height),
-                            },
-                        },
-                        wgpu::Extent3d {
-                            width: self.width,
-                            height: self.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
+                let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
+                encode_output_copy(
+                    &mut encoder,
+                    nv12_pair,
+                    &self.color_tex,
+                    &self.readback,
+                    slot_idx,
+                    self.width,
+                    self.height,
+                );
             } else {
                 let gbuf_idx = match pass_id {
                     2 => 0,
                     4 => 1,
                     _ => 2,
                 };
-                if let (Some(nv12), Some(bgs)) = (&self.nv12, &edge.nv12_bgs) {
-                    nv12.encode_and_copy(
-                        &mut encoder,
-                        &bgs[gbuf_idx],
-                        self.readback.staging_buffer(slot_idx),
-                        self.readback.padded_bpr(),
-                    );
-                } else {
-                    encoder.copy_texture_to_buffer(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &edge.texs[gbuf_idx],
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: self.readback.staging_buffer(slot_idx),
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(self.readback.padded_bpr()),
-                                rows_per_image: Some(self.height),
-                            },
-                        },
-                        wgpu::Extent3d {
-                            width: self.width,
-                            height: self.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
+                let nv12_pair = self
+                    .nv12
+                    .as_ref()
+                    .zip(edge.nv12_bgs.as_ref().map(|bgs| &bgs[gbuf_idx]));
+                encode_output_copy(
+                    &mut encoder,
+                    nv12_pair,
+                    &edge.texs[gbuf_idx],
+                    &self.readback,
+                    slot_idx,
+                    self.width,
+                    self.height,
+                );
             }
             let sub_idx = self.ctx.queue.submit([encoder.finish()]);
             self.readback.schedule_map(slot_idx, tag, sub_idx);
@@ -906,8 +1263,50 @@ impl HeadlessRenderer {
 
         let batches = self.batcher.batches();
         let has_geo = self.current_tri_count > 0 || !batches.is_empty();
-        let draw_shadows = uniforms.light[3] > 0.0 && has_geo;
-        if draw_shadows {
+        let is_guide_pass = uniforms.settings[0] == 0 && (uniforms.settings[3] & 2) == 0;
+        let shadows_active = is_guide_pass && uniforms.light[3] > 0.0 && has_geo;
+        let use_shadow_map =
+            shadows_active && self.shadow_mode == ShadowMode::Map && uniforms.light[1] > 0.01;
+        let draw_planar_shadows = shadows_active && self.shadow_mode == ShadowMode::Planar;
+
+        if use_shadow_map {
+            let mut created_sm = false;
+            let _ = self.shadow_map.get_or_insert_with(|| {
+                created_sm = true;
+                ShadowMapTargets::new(
+                    &self.ctx.device,
+                    &self.shader,
+                    &self.bind_group_layout,
+                    &self.instanced_bgl,
+                    &self.shadow_sample_bgl,
+                    &self.shadow_write_bgl,
+                    &self.shadow_uniforms,
+                    &self.shadow_sampler,
+                    self.ctx.pipeline_cache.as_ref(),
+                )
+            });
+            if created_sm {
+                self.ctx.save_pipeline_cache();
+            }
+            let su = compute_shadow_uniforms(uniforms, GPU_SHADOW_MAP_RES, true);
+            self.ctx.queue.write_buffer(
+                &self.shadow_uniforms[slot_idx],
+                0,
+                bytemuck::bytes_of(&su),
+            );
+        } else {
+            let disabled = ShadowUniforms {
+                light_vp: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                params: [1.0, 0.0, 0.0, 0.0],
+            };
+            self.ctx.queue.write_buffer(
+                &self.shadow_uniforms[slot_idx],
+                0,
+                bytemuck::bytes_of(&disabled),
+            );
+        }
+
+        if draw_planar_shadows {
             let mut shadow_u = *uniforms;
             shadow_u.settings[1] = 1;
             self.ctx.queue.write_buffer(
@@ -938,6 +1337,40 @@ impl HeadlessRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame-encoder"),
             });
+
+        if use_shadow_map && let Some(ref sm) = self.shadow_map {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow-map-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &sm.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            draw_shadow_casters(
+                &mut spass,
+                &sm.surf_pipeline,
+                &sm.inst_pipeline,
+                &self.bg_main[gs][slot_idx],
+                &self.bg_instanced[gs],
+                &sm.write_bgs[slot_idx],
+                self.current_tri_count,
+                batches,
+            );
+        }
+
+        let active_shadow_bg = if use_shadow_map && let Some(ref sm) = self.shadow_map {
+            &sm.sample_bgs[slot_idx]
+        } else {
+            &self.dummy_shadow_bgs[slot_idx]
+        };
 
         {
             let (color_view, resolve_target, depth_view, pls) = match msaa_bundle {
@@ -975,15 +1408,17 @@ impl HeadlessRenderer {
 
             pass.set_pipeline(&pls.sky);
             pass.set_bind_group(0, &self.bg_main[gs][slot_idx], &[]);
+            pass.set_bind_group(2, active_shadow_bg, &[]);
             pass.draw(0..3, 0..1);
 
-            if draw_shadows {
+            if draw_planar_shadows {
                 draw_geometry(
                     &mut pass,
                     &pls.surface,
                     &pls.instanced,
                     &self.bg_shadow[gs][slot_idx],
                     &self.bg_instanced[gs],
+                    &self.dummy_shadow_bgs[slot_idx],
                     self.current_tri_count,
                     batches,
                 );
@@ -994,39 +1429,109 @@ impl HeadlessRenderer {
                 &pls.instanced,
                 &self.bg_main[gs][slot_idx],
                 &self.bg_instanced[gs],
+                active_shadow_bg,
                 self.current_tri_count,
                 batches,
             );
         }
 
-        if let (Some(nv12), Some(bg)) = (&self.nv12, &self.nv12_bg_color) {
-            nv12.encode_and_copy(
+        let run_inline_post =
+            post_uniforms.is_some() && self.inline_post.is_some() && is_guide_pass;
+        if run_inline_post
+            && self.inline_post_uses_gbuf
+            && let Some(ref gf16) = self.gbuf_f16
+        {
+            let mut sub_u = *uniforms;
+            sub_u.settings[0] = 2;
+            sub_u.settings[1] = 0;
+            sub_u.settings[3] = 0;
+            sub_u.light[3] = 0.0;
+            self.ctx
+                .queue
+                .write_buffer(&gf16.uniforms[gs], 0, bytemuck::bytes_of(&sub_u));
+            let mut gpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-gbuf-f16-pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &gf16.views[0],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &gf16.views[1],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &gf16.views[2],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            gpass.set_pipeline(&gf16.pipelines.sky);
+            gpass.set_bind_group(0, &gf16.scene_bgs[gs], &[]);
+            gpass.set_bind_group(2, &self.dummy_shadow_bgs[slot_idx], &[]);
+            gpass.draw(0..3, 0..1);
+            draw_geometry(
+                &mut gpass,
+                &gf16.pipelines.surface,
+                &gf16.pipelines.instanced,
+                &gf16.scene_bgs[gs],
+                &self.bg_instanced[gs],
+                &self.dummy_shadow_bgs[slot_idx],
+                self.current_tri_count,
+                batches,
+            );
+        }
+
+        if let (true, Some(inline), Some(pu)) =
+            (run_inline_post, self.inline_post.as_ref(), post_uniforms)
+        {
+            inline.encode(&mut encoder, &self.ctx.queue, slot_idx, pu)?;
+            let nv12_pair = self.nv12.as_ref().zip(self.inline_nv12_bg.as_ref());
+            encode_output_copy(
                 &mut encoder,
-                bg,
-                self.readback.staging_buffer(slot_idx),
-                self.readback.padded_bpr(),
+                nv12_pair,
+                inline.output_tex(),
+                &self.readback,
+                slot_idx,
+                self.width,
+                self.height,
             );
         } else {
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: self.readback.staging_buffer(slot_idx),
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(self.readback.padded_bpr()),
-                        rows_per_image: Some(self.height),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
+            let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
+            encode_output_copy(
+                &mut encoder,
+                nv12_pair,
+                &self.color_tex,
+                &self.readback,
+                slot_idx,
+                self.width,
+                self.height,
             );
         }
 

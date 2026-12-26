@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::gpu::MaskMode;
 use crate::inspect::SheetMode;
 use crate::postprod::{AudioBand, LutSpace};
-use crate::scene::RenderPass;
+use crate::scene::{RenderPass, ShadowMode};
 use crate::video::HwAccel;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -28,7 +28,7 @@ pub enum Command {
     List(ListArgs),
     /// Create a starter `.luau` scene file.
     New(NewArgs),
-    /// Validate built-in WGSL (naga) and a Luau scene without launching GPU or ffmpeg.
+    /// Validate built-in WGSL (naga), a Luau scene, a postprod WGSL shader, or params.json without GPU/ffmpeg.
     Validate(ValidateArgs),
     /// Print exact integer frame ranges, durations, and cut points for a scene.
     Info(SceneArgs),
@@ -102,11 +102,14 @@ pub struct SceneArgs {
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// Path to a `.luau` scene file (optional when `--shader` is provided).
+    /// Path to a `.luau` scene file (optional when `--shader` or `--params` is provided).
     pub scene: Option<PathBuf>,
     /// Validate a custom `postprod` WGSL shader against syntax, safety rules, and ABI.
     #[arg(long)]
     pub shader: Option<PathBuf>,
+    /// Validate a `postprod` uniform/keyframe `params.json` file.
+    #[arg(long)]
+    pub params: Option<PathBuf>,
     /// Optional additional directory allowed for relative `scene:model("...")` `.glb` paths.
     #[arg(long)]
     pub assets_dir: Option<PathBuf>,
@@ -226,6 +229,30 @@ pub struct RenderArgs {
     /// Write a side-by-side PNG strip of OUT/IN frames for every cut in range.
     #[arg(long)]
     pub cuts: bool,
+
+    /// Shadow rendering strategy for `guide` pass (control passes never receive shadows).
+    #[arg(long, value_enum, default_value_t = ShadowMode::Planar)]
+    pub shadows: ShadowMode,
+
+    /// Encode non-visual data passes (depth, matte, normal, edge) losslessly (libx264 CRF 0, yuv444p) to prevent chroma bleed.
+    #[arg(long)]
+    pub data_lossless: bool,
+
+    /// Optional built-in WGSL preset chained in-VRAM onto the `guide` pass (GPU-only, zero MP4 roundtrip).
+    #[arg(long)]
+    pub post_preset: Option<String>,
+
+    /// One or more custom WGSL fragment shaders chained in-VRAM onto `guide` (supports optional @binding 4..=6 G-buffer: depth_tex/normal_tex/matte_tex).
+    #[arg(long = "post-shader", value_delimiter = ',')]
+    pub post_shaders: Vec<PathBuf>,
+
+    /// Optional JSON params file (static or keyframed) for `--post-preset` / `--post-shader`.
+    #[arg(long)]
+    pub post_params: Option<PathBuf>,
+
+    /// Optional `.cube` 3D LUT applied in-VRAM after `--post-preset` / `--post-shader`.
+    #[arg(long)]
+    pub post_lut: Option<PathBuf>,
 
     /// Overlay composition guides (rule of thirds, 90% safe frame, center crosshair) on visual passes (guide, clean, wire).
     #[arg(long)]
@@ -534,7 +561,11 @@ pub struct TrackArgs {
     #[arg(long)]
     pub point: String,
 
-    /// Output path for generated keyframed `params.json` (`[x, y, dx, dy]`).
+    /// Optional second point `x2,y2` enabling 2-point tracking outputting `[mid_x, mid_y, scale, angle_rad]` keyframes.
+    #[arg(long)]
+    pub point2: Option<String>,
+
+    /// Output path for generated keyframed `params.json` (`[x, y, dx, dy]`, or `[mid_x, mid_y, scale, angle_rad]` with `--point2`).
     #[arg(long)]
     pub out: PathBuf,
 

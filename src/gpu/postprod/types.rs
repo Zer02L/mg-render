@@ -121,12 +121,21 @@ const _: () = assert!(std::mem::size_of::<LutUniforms>() == 48);
 const _: () = assert!(std::mem::size_of::<MaskUniforms>() == 32);
 const _: () = assert!(std::mem::size_of::<WipeUniforms>() == 32);
 
-/// Specification for one fullscreen fragment pass inside `PostprodRenderer`.
+/// Specification for one fullscreen fragment pass inside `PostprodRenderer` or inline `render`.
 #[derive(Clone, Debug)]
 pub struct PostPassSpec {
     pub wgsl: String,
     pub uses_orig_tex: bool,
+    pub uses_depth_tex: bool,
+    pub uses_normal_tex: bool,
+    pub uses_matte_tex: bool,
     pub scale_div: u32,
+}
+
+impl PostPassSpec {
+    pub fn uses_gbuffer(&self) -> bool {
+        self.uses_depth_tex || self.uses_normal_tex || self.uses_matte_tex
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -280,6 +289,119 @@ pub(super) fn make_fullscreen_pipeline(
         },
         multiview_mask: None,
         cache,
+    })
+}
+
+pub(super) fn make_flex_bgl(
+    device: &wgpu::Device,
+    include_orig: bool,
+    include_depth: bool,
+    include_normal: bool,
+    include_matte: bool,
+    label: &str,
+) -> wgpu::BindGroupLayout {
+    let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let mut entries = vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(POST_UNIFORMS_SIZE as u64),
+            },
+            count: None,
+        },
+        tex_entry(1),
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+    if include_orig {
+        entries.push(tex_entry(3));
+    }
+    if include_depth {
+        entries.push(tex_entry(4));
+    }
+    if include_normal {
+        entries.push(tex_entry(5));
+    }
+    if include_matte {
+        entries.push(tex_entry(6));
+    }
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_flex_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    src_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    orig_view: Option<&wgpu::TextureView>,
+    depth_view: Option<&wgpu::TextureView>,
+    normal_view: Option<&wgpu::TextureView>,
+    matte_view: Option<&wgpu::TextureView>,
+    label: &str,
+) -> wgpu::BindGroup {
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::TextureView(src_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        },
+    ];
+    if let Some(v) = orig_view {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(v),
+        });
+    }
+    if let Some(v) = depth_view {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::TextureView(v),
+        });
+    }
+    if let Some(v) = normal_view {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 5,
+            resource: wgpu::BindingResource::TextureView(v),
+        });
+    }
+    if let Some(v) = matte_view {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 6,
+            resource: wgpu::BindingResource::TextureView(v),
+        });
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
     })
 }
 

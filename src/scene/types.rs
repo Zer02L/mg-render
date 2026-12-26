@@ -111,6 +111,39 @@ pub struct CameraUniforms {
 
 const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 160);
 
+/// Shadow rendering strategy for `RenderPass::Guide` (control passes never receive shadows).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShadowMode {
+    /// Fast projected shadows onto the `ground_y` plane (default).
+    #[default]
+    Planar,
+    /// Orthogonal depth shadow map (`2048x2048` GPU / `512x512` CPU) with 2x2 PCF.
+    Map,
+    /// Disable all shadow passes and shadow sampling.
+    Off,
+}
+
+impl ShadowMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planar => "planar",
+            Self::Map => "map",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// GPU-aligned shadow map uniforms bound at `@group(2) @binding(0)` (80 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct ShadowUniforms {
+    pub light_vp: [[f32; 4]; 4], // 64 B: ortho world -> light clip [x:-1..1, y:-1..1, z:0..1]
+    pub params: [f32; 4],        // 16 B: inv_shadow_res, normal_bias, shadow_strength, map_enabled
+}
+
+const _: () = assert!(std::mem::size_of::<ShadowUniforms>() == 80);
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderPass {

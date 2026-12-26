@@ -281,3 +281,74 @@ fn mrt_multipass_matches_standalone_control_passes() {
         );
     }
 }
+
+#[test]
+fn data_lossless_encodes_control_passes_as_yuv444p_lossless() {
+    let doc = doctor_json();
+    if doc["ffmpeg"]["ok"].as_bool() != Some(true) {
+        eprintln!("skipping data-lossless test: ffmpeg unavailable");
+        return;
+    }
+    let ffprobe = doc["ffmpeg"]["ffprobe_path"].as_str().unwrap();
+    let flags = backend_flags(&doc);
+    let tmp = TempDir::new("data-lossless");
+    let base_mp4 = tmp.path().join("dl.mp4");
+
+    let mut args = vec![
+        "render",
+        "examples/starter.luau",
+        "--draft",
+        "--frames",
+        "8",
+        "--passes",
+        "guide,matte,depth",
+        "--data-lossless",
+        "--out",
+        base_mp4.to_str().unwrap(),
+        "--json",
+    ];
+    args.extend_from_slice(&flags);
+    let res = run_cli(&args);
+    assert!(
+        res.status.success(),
+        "data-lossless render failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&res.stdout).expect("parse render json");
+    assert_eq!(rep["data_lossless"].as_bool(), Some(true));
+    assert_eq!(rep["zero_copy_readback"].as_bool(), Some(true));
+
+    let probe_pix_fmt = |p: &str| -> String {
+        let out = std::process::Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=pix_fmt",
+                "-of",
+                "default=nw=1:nk=1",
+                p,
+            ])
+            .output()
+            .expect("ffprobe");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let outputs = rep["pass_outputs"].as_array().expect("pass_outputs");
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(
+        probe_pix_fmt(outputs[0]["video_path"].as_str().unwrap()),
+        "yuv420p"
+    );
+    assert_eq!(
+        probe_pix_fmt(outputs[1]["video_path"].as_str().unwrap()),
+        "yuv444p"
+    );
+    assert_eq!(
+        probe_pix_fmt(outputs[2]["video_path"].as_str().unwrap()),
+        "yuv444p"
+    );
+}

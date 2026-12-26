@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
+use std::time::Instant;
 
+use crate::cli::SCHEMA_VERSION;
 use crate::scene::{ease_in_out, smoothstep};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +26,15 @@ impl Easing {
             other => bail!(
                 "{ctx}: unknown easing {other:?}; expected \"linear\", \"step\", \"smoothstep\", or \"ease_in_out\""
             ),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Step => "step",
+            Self::Smoothstep => "smoothstep",
+            Self::EaseInOut => "ease_in_out",
         }
     }
 
@@ -400,6 +412,83 @@ impl PostParams {
         let _ = frame_idx;
         out
     }
+}
+
+/// Per-slot summary returned by `validate_params_file`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ParamSlotSummary {
+    pub slot: String,
+    pub mode: &'static str,
+    pub keyframe_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub easing: Option<&'static str>,
+}
+
+/// Validation report returned by `mg-render validate --params <params.json>`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ParamsValidationReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub params: String,
+    pub slots_configured: usize,
+    pub total_keyframes: usize,
+    pub slots: Vec<ParamSlotSummary>,
+    pub elapsed_ms: f64,
+}
+
+/// Validate a `PostParams` JSON file without launching GPU or ffmpeg.
+pub fn validate_params_file(path: &Path) -> Result<ParamsValidationReport> {
+    let started = Instant::now();
+    let path_str = path.display().to_string();
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read params file {path_str}"))?;
+    let root: Value =
+        serde_json::from_str(&raw).with_context(|| format!("{path_str}: invalid JSON params"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{path_str}: root JSON must be an object"))?;
+    let parsed = PostParams::parse_json(&raw, &path_str)?;
+
+    let mut slots = Vec::new();
+    let mut total_keyframes = 0usize;
+    for (slot_idx, track) in parsed.slots.iter().enumerate() {
+        let name = format!("params{slot_idx}");
+        if !obj.contains_key(&name) {
+            continue;
+        }
+        let summary = match track {
+            ParamTrack::Static(_) => ParamSlotSummary {
+                slot: name,
+                mode: "static",
+                keyframe_count: 0,
+                easing: None,
+            },
+            ParamTrack::Animated {
+                default_easing,
+                keyframes,
+                ..
+            } => {
+                total_keyframes += keyframes.len();
+                ParamSlotSummary {
+                    slot: name,
+                    mode: "animated",
+                    keyframe_count: keyframes.len(),
+                    easing: Some(default_easing.as_str()),
+                }
+            }
+        };
+        slots.push(summary);
+    }
+
+    Ok(ParamsValidationReport {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        params: path_str,
+        slots_configured: slots.len(),
+        total_keyframes,
+        slots,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 #[cfg(test)]

@@ -152,6 +152,9 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             pass_specs.push(PostPassSpec {
                 wgsl,
                 uses_orig_tex: rep.uses_orig_tex,
+                uses_depth_tex: rep.uses_depth_tex,
+                uses_normal_tex: rep.uses_normal_tex,
+                uses_matte_tex: rep.uses_matte_tex,
                 scale_div: pass.scale_div,
             });
             shader_paths.push(label);
@@ -160,9 +163,19 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     }
     for sp in &args.shaders {
         let (wgsl, rep) = load_and_validate_postprod_shader(sp)?;
+        if rep.uses_gbuffer {
+            bail!(
+                "{}: shader uses G-buffer bindings (@binding 4..=6: depth_tex/normal_tex/matte_tex) which are only available in `mg-render render <scene.luau> --post-shader {}` (direct VRAM handoff)",
+                sp.display(),
+                sp.display()
+            );
+        }
         pass_specs.push(PostPassSpec {
             wgsl,
             uses_orig_tex: rep.uses_orig_tex,
+            uses_depth_tex: false,
+            uses_normal_tex: false,
+            uses_matte_tex: false,
             scale_div: 1,
         });
         shader_paths.push(sp.display().to_string());
@@ -520,6 +533,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             draft: args.draft,
             concurrent_writers: 1,
             pixel_format,
+            lossless_data: false,
             audio_source,
         };
         Some(VideoWriter::spawn(&out_mp4, &video_cfg, &resolved_enc)?)

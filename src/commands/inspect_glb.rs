@@ -110,6 +110,7 @@ pub(crate) fn cmd_inspect_glb(args: InspectGlbArgs) -> Result<()> {
                 &registry,
                 &quad_passes,
                 false,
+                None,
             )?;
             write_quad_view_png(
                 preview,
@@ -130,6 +131,7 @@ pub(crate) fn cmd_inspect_glb(args: InspectGlbArgs) -> Result<()> {
                 &registry,
                 &[RenderPass::Guide],
                 false,
+                None,
             )?;
             write_png_rgba(preview, args.width, args.height, &bufs[0])?;
         }

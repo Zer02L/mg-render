@@ -9,6 +9,7 @@ use crate::gpu::{
 };
 use crate::inspect::diff_pngs;
 use crate::lua_rt::{FilmInfo, SceneRuntime, ValidateConfig};
+use crate::postprod::{ParamsValidationReport, validate_params_file};
 use crate::video::{FfmpegStatus, probe_ffmpeg};
 
 use super::check_no_overwrite;
@@ -55,6 +56,8 @@ struct CombinedValidateReport {
     scene_report: Option<crate::lua_rt::ValidationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shader_report: Option<ShaderValidationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params_report: Option<ParamsValidationReport>,
 }
 
 const STARTER_TEMPLATE: &str = r#"-- Minimal mg-render scene template.
@@ -267,12 +270,18 @@ pub(crate) fn cmd_new(name: &str, dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
-    if args.scene.is_none() && args.shader.is_none() {
-        bail!("provide a `<scene.luau>` path, `--shader <fx.wgsl>`, or both");
+    if args.scene.is_none() && args.shader.is_none() && args.params.is_none() {
+        bail!(
+            "provide a `<scene.luau>` path, `--shader <fx.wgsl>`, `--params <params.json>`, or a combination"
+        );
     }
     let start = Instant::now();
     let shader_report = match args.shader.as_deref() {
         Some(shader_path) => Some(validate_postprod_shader(shader_path)?),
+        None => None,
+    };
+    let params_report = match args.params.as_deref() {
+        Some(params_path) => Some(validate_params_file(params_path)?),
         None => None,
     };
     let scene_report = match args.scene.as_deref() {
@@ -293,15 +302,17 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
     };
 
     if args.json {
-        match (scene_report, shader_report) {
-            (Some(rep), None) => println!("{}", serde_json::to_string_pretty(&rep)?),
-            (None, Some(srep)) => println!("{}", serde_json::to_string_pretty(&srep)?),
-            (scene_report, shader_report) => {
+        match (scene_report, shader_report, params_report) {
+            (Some(rep), None, None) => println!("{}", serde_json::to_string_pretty(&rep)?),
+            (None, Some(srep), None) => println!("{}", serde_json::to_string_pretty(&srep)?),
+            (None, None, Some(prep)) => println!("{}", serde_json::to_string_pretty(&prep)?),
+            (scene_report, shader_report, params_report) => {
                 let combined = CombinedValidateReport {
                     schema_version: SCHEMA_VERSION,
                     ok: true,
                     scene_report,
                     shader_report,
+                    params_report,
                 };
                 println!("{}", serde_json::to_string_pretty(&combined)?);
             }
@@ -310,14 +321,37 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
     }
 
     if let Some(ref srep) = shader_report {
+        let gbuf_note = if srep.uses_gbuffer {
+            ", gbuffer=true — use with `mg-render render <scene.luau> --post-shader`"
+        } else {
+            ""
+        };
         println!(
-            "OK  {}  (entry={}, uniform={} B, bindings={}, validated in {:.1} ms)",
+            "OK  {}  (entry={}, uniform={} B, bindings={}, validated in {:.1} ms{gbuf_note})",
             srep.shader,
             srep.entry_point,
             srep.uniform_bytes,
             srep.bindings_checked,
             srep.elapsed_ms
         );
+    }
+    if let Some(ref prep) = params_report {
+        println!(
+            "OK  {}  (slots={}, keyframes={}, validated in {:.1} ms)",
+            prep.params, prep.slots_configured, prep.total_keyframes, prep.elapsed_ms
+        );
+        for slot in &prep.slots {
+            if slot.mode == "animated" {
+                println!(
+                    "  {}  animated ({} keyframes, easing={})",
+                    slot.slot,
+                    slot.keyframe_count,
+                    slot.easing.unwrap_or("linear")
+                );
+            } else {
+                println!("  {}  static", slot.slot);
+            }
+        }
     }
     if let Some(ref report) = scene_report {
         println!(

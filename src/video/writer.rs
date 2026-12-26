@@ -45,6 +45,7 @@ pub struct VideoConfig {
     pub draft: bool,
     pub concurrent_writers: usize,
     pub pixel_format: VideoPixelFormat,
+    pub lossless_data: bool,
     pub audio_source: Option<AudioPassthrough>,
 }
 
@@ -182,14 +183,34 @@ impl VideoWriter {
             }
             cmd.arg("-i").arg(&audio.source_path);
         }
-        configure_encoder_args_ext(
-            &mut cmd,
-            selected,
-            cfg.draft,
-            libx264_threads_for_concurrent(cfg.concurrent_writers),
-            !allow_audio,
-            input_nv12,
-        );
+        if cfg.lossless_data {
+            cmd.args(["-vf", "format=yuv444p"]);
+            if !allow_audio {
+                cmd.arg("-an");
+            }
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "0",
+                "-pix_fmt",
+                "yuv444p",
+            ]);
+            if let Some(t) = libx264_threads_for_concurrent(cfg.concurrent_writers) {
+                cmd.args(["-threads", &t.to_string()]);
+            }
+        } else {
+            configure_encoder_args_ext(
+                &mut cmd,
+                selected,
+                cfg.draft,
+                libx264_threads_for_concurrent(cfg.concurrent_writers),
+                !allow_audio,
+                input_nv12,
+            );
+        }
         if allow_audio {
             cmd.args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
         }
@@ -255,7 +276,11 @@ impl VideoWriter {
             allow_audio,
             frame_count: cfg.frame_count,
             frame_bytes,
-            encoder: selected.as_str(),
+            encoder: if cfg.lossless_data {
+                "libx264-lossless-444"
+            } else {
+                selected.as_str()
+            },
             finished: false,
         })
     }

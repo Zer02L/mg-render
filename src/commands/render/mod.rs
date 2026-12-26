@@ -12,11 +12,15 @@ use std::time::Instant;
 
 use crate::assets::AssetRegistry;
 use crate::cli::RenderArgs;
-use crate::gpu::AdapterReport;
+use crate::gpu::{
+    AdapterReport, InlinePostConfig, LutPassConfig, MAX_POSTPROD_PASSES, PostPassSpec,
+    load_and_validate_postprod_shader, prepare_postprod_shader_source,
+};
 use crate::inspect::{
     ContactSheetCollector, CutStripCollector, TemporalAuditReport, TemporalAuditor,
 };
 use crate::lua_rt::SceneRuntime;
+use crate::postprod::{CubeLut, LutSpace, PostParams, all_presets, find_preset};
 use crate::scene::RenderPass;
 use crate::sha256::sha256_bytes;
 use crate::telemetry::ShotFraming;
@@ -57,6 +61,10 @@ pub(super) struct RenderReport {
     jobs: usize,
     msaa: u32,
     guides: bool,
+    shadows: String,
+    data_lossless: bool,
+    post_passes: usize,
+    post_uses_gbuffer: bool,
     depth_range: Option<[f32; 2]>,
     zero_copy_readback: bool,
     encoder: Option<String>,
@@ -154,9 +162,97 @@ fn plan_shots(rt: &SceneRuntime, start_frame: usize, end_frame: usize) -> ShotPl
     }
 }
 
+fn build_inline_post_config(args: &RenderArgs, fps: u32) -> Result<Option<InlinePostConfig>> {
+    let wants_post =
+        args.post_preset.is_some() || !args.post_shaders.is_empty() || args.post_lut.is_some();
+    if !wants_post {
+        if args.post_params.is_some() {
+            bail!("--post-params requires --post-preset, --post-shader, or --post-lut");
+        }
+        return Ok(None);
+    }
+    if args.cpu_raster {
+        bail!(
+            "--post-preset / --post-shader / --post-lut require a GPU/Vulkan adapter (remove --cpu-raster or run standalone `mg-render postprod`)"
+        );
+    }
+    let preset_opt = match args.post_preset.as_deref() {
+        Some(name) => {
+            let p = find_preset(name).ok_or_else(|| {
+                let available: Vec<&str> = all_presets().iter().map(|it| it.name).collect();
+                anyhow::anyhow!(
+                    "unknown --post-preset {name:?} (available: {})",
+                    available.join(", ")
+                )
+            })?;
+            Some(p)
+        }
+        None => None,
+    };
+    let total = preset_opt.map_or(0, |p| p.passes.len()) + args.post_shaders.len();
+    if total > MAX_POSTPROD_PASSES {
+        bail!("inline postprod allows at most {MAX_POSTPROD_PASSES} shader passes (got {total})");
+    }
+    let mut specs = Vec::with_capacity(total);
+    if let Some(preset) = preset_opt {
+        for pass in preset.passes {
+            let label = format!("preset:{}:{}", preset.name, pass.file_name);
+            let (wgsl, rep) = prepare_postprod_shader_source(&label, pass.wgsl)?;
+            specs.push(PostPassSpec {
+                wgsl,
+                uses_orig_tex: rep.uses_orig_tex,
+                uses_depth_tex: rep.uses_depth_tex,
+                uses_normal_tex: rep.uses_normal_tex,
+                uses_matte_tex: rep.uses_matte_tex,
+                scale_div: pass.scale_div,
+            });
+        }
+    }
+    for sp in &args.post_shaders {
+        let (wgsl, rep) = load_and_validate_postprod_shader(sp)?;
+        specs.push(PostPassSpec {
+            wgsl,
+            uses_orig_tex: rep.uses_orig_tex,
+            uses_depth_tex: rep.uses_depth_tex,
+            uses_normal_tex: rep.uses_normal_tex,
+            uses_matte_tex: rep.uses_matte_tex,
+            scale_div: 1,
+        });
+    }
+    let mut params = match (preset_opt, args.post_params.as_deref()) {
+        (Some(preset), Some(p)) => {
+            let mut base = PostParams::parse_json(
+                preset.default_params_json,
+                &format!("preset:{}:params.json", preset.name),
+            )?;
+            base.merge_file(p)?;
+            base
+        }
+        (Some(preset), None) => PostParams::parse_json(
+            preset.default_params_json,
+            &format!("preset:{}:params.json", preset.name),
+        )?,
+        (None, Some(p)) => PostParams::load_file(p)?,
+        (None, None) => PostParams::default(),
+    };
+    params.bake(fps.max(1) as f64);
+
+    let lut = match args.post_lut.as_deref() {
+        Some(path) => Some(LutPassConfig {
+            lut: CubeLut::load_file(path)?,
+            mix: 1.0,
+            space: LutSpace::Srgb,
+        }),
+        None => None,
+    };
+
+    Ok(Some(InlinePostConfig { specs, params, lut }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_video_writers(
     args: &RenderArgs,
+    passes: &[RenderPass],
     pass_video_paths: &[PathBuf],
     width: u32,
     height: u32,
@@ -169,19 +265,21 @@ fn spawn_video_writers(
     }
     let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
     let concurrent_writers = pass_video_paths.len();
-    let video_cfg = VideoConfig {
-        width,
-        height,
-        fps,
-        fps_rate: None,
-        frame_count,
-        draft: args.draft,
-        concurrent_writers,
-        pixel_format,
-        audio_source: None,
-    };
     let mut writers = Vec::with_capacity(concurrent_writers);
-    for p_path in pass_video_paths {
+    for (idx, p_path) in pass_video_paths.iter().enumerate() {
+        let lossless_data = args.data_lossless && !passes[idx].is_visual();
+        let video_cfg = VideoConfig {
+            width,
+            height,
+            fps,
+            fps_rate: None,
+            frame_count,
+            draft: args.draft,
+            concurrent_writers,
+            pixel_format,
+            lossless_data,
+            audio_source: None,
+        };
         writers.push(Some(VideoWriter::spawn(p_path, &video_cfg, &resolved_enc)?));
     }
     Ok(writers)
@@ -230,6 +328,12 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let mut rt =
         SceneRuntime::load_source_with_registry(&scene_name, &scene_source, Arc::clone(&registry))?;
     let fps = rt.info.fps;
+    let inline_post = build_inline_post_config(&args, fps)?;
+    if inline_post.is_some() && !passes.contains(&RenderPass::Guide) {
+        bail!(
+            "--post-preset / --post-shader / --post-lut only apply to the `guide` pass (include `guide` in --pass/--passes)"
+        );
+    }
     let scene_stem = args
         .scene
         .file_stem()
@@ -262,6 +366,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
                 is_multi_pass,
                 solo_clean,
                 depth_range,
+                inline_post: inline_post.as_ref(),
                 started,
             },
             &mut rt,
@@ -300,7 +405,9 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     } else {
         RenderPass::Guide
     };
-    let prefer_nv12 = !args.no_video && width.is_multiple_of(2) && height.is_multiple_of(2);
+    let has_data_lossless = args.data_lossless && passes.iter().any(|p| !p.is_visual());
+    let prefer_nv12 =
+        !args.no_video && !has_data_lossless && width.is_multiple_of(2) && height.is_multiple_of(2);
     let mut renderer = FrameRenderer::open_with_options(
         width,
         height,
@@ -310,6 +417,10 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         effective_jobs,
         prefer_nv12,
     );
+    renderer.set_shadow_mode(args.shadows);
+    if let Some(ref ip) = inline_post {
+        renderer.configure_inline_post(ip)?;
+    }
     if args.jobs.is_none() && count >= 30 && renderer.is_gpu() {
         let probe_t0 = Instant::now();
         let _ = rt.evaluate_frame(start_frame, eval_pass)?;
@@ -337,6 +448,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     });
     let writers = spawn_video_writers(
         &args,
+        &passes,
         &paths.pass_video_paths,
         width,
         height,
@@ -380,11 +492,15 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         eval_pass,
         width,
         height,
+        fps,
+        total_frames: rt.info.total_frames,
         start_frame,
         count,
         effective_jobs,
         guides: args.guides,
+        shadow_mode: args.shadows,
         depth_range,
+        post_params: inline_post.as_ref().map(|ip| &ip.params),
     };
     run_sequence(
         &mut renderer,
@@ -421,6 +537,12 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         jobs: effective_jobs,
         msaa,
         guides: args.guides,
+        shadows: args.shadows.as_str().to_string(),
+        data_lossless: args.data_lossless,
+        post_passes: inline_post.as_ref().map_or(0, InlinePostConfig::pass_count),
+        post_uses_gbuffer: inline_post
+            .as_ref()
+            .is_some_and(InlinePostConfig::uses_gbuffer),
         depth_range: depth_range_json,
         zero_copy_readback: zero_copy,
         encoder: encoder_used,
@@ -485,7 +607,7 @@ pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
         return;
     }
     println!(
-        "{} | {}x{} {} | {} frame(s) | jobs={} | msaa={} | {:.2}s | zero_copy={}",
+        "{} | {}x{} {} | {} frame(s) | jobs={} | msaa={} | shadows={} | {:.2}s | zero_copy={}",
         report.adapter.name,
         report.width,
         report.height,
@@ -493,9 +615,19 @@ pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
         report.frame_count,
         report.jobs,
         report.msaa,
+        report.shadows,
         report.elapsed_seconds,
         report.zero_copy_readback
     );
+    if report.post_passes > 0 {
+        println!(
+            "  post:  {} pass(es) inline in VRAM (gbuffer={})",
+            report.post_passes, report.post_uses_gbuffer
+        );
+    }
+    if report.data_lossless {
+        println!("  data:  lossless libx264 CRF 0 (yuv444p) for control passes");
+    }
     if let Some(ref enc) = report.encoder {
         println!("  enc:   {enc}");
     }

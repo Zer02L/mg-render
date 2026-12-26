@@ -3,6 +3,7 @@ use glam::Vec3;
 use crate::scene::CameraUniforms;
 
 use super::passes::{raster_depth, raster_guide, raster_matte, raster_normal, raster_wire};
+use super::shadow_map::CpuShadowMap;
 
 pub(crate) struct FrameContext {
     pub(crate) width: usize,
@@ -95,6 +96,8 @@ pub(crate) struct TriInput {
     pub(crate) flat_shading: bool,
     pub(crate) group: u32,
     pub(crate) is_ink: bool,
+    pub(crate) geom_normal: Vec3,
+    pub(crate) unlit_rgb: [f32; 3],
 }
 
 pub(super) struct TriSetup {
@@ -183,15 +186,19 @@ pub(crate) fn clip_near(input: &[ClipVert; 3], near: f32, output: &mut [ClipVert
 }
 
 /// Clip a triangle against the near plane and rasterize 0, 1, or 2 resulting triangles.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn rasterize_clipped_tri(
     zbuf: &mut [f32],
     out: &mut [u8],
     ctx: &FrameContext,
+    shadow_map: Option<&CpuShadowMap>,
     verts: [ClipVert; 3],
     flat_shading: bool,
     group: u32,
     is_ink: bool,
+    geom_normal: Vec3,
+    unlit_rgb: [f32; 3],
 ) {
     let z0 = verts[0].z_view;
     let z1 = verts[1].z_view;
@@ -204,11 +211,14 @@ pub(crate) fn rasterize_clipped_tri(
             zbuf,
             out,
             ctx,
+            shadow_map,
             &TriInput {
                 verts,
                 flat_shading,
                 group,
                 is_ink,
+                geom_normal,
+                unlit_rgb,
             },
         );
         return;
@@ -220,11 +230,14 @@ pub(crate) fn rasterize_clipped_tri(
             zbuf,
             out,
             ctx,
+            shadow_map,
             &TriInput {
                 verts: [clip_out[0], clip_out[1], clip_out[2]],
                 flat_shading,
                 group,
                 is_ink,
+                geom_normal,
+                unlit_rgb,
             },
         );
     }
@@ -233,11 +246,14 @@ pub(crate) fn rasterize_clipped_tri(
             zbuf,
             out,
             ctx,
+            shadow_map,
             &TriInput {
                 verts: [clip_out[0], clip_out[2], clip_out[3]],
                 flat_shading,
                 group,
                 is_ink,
+                geom_normal,
+                unlit_rgb,
             },
         );
     }
@@ -247,6 +263,7 @@ pub(crate) fn rasterize_screen_tri(
     zbuf: &mut [f32],
     out: &mut [u8],
     ctx: &FrameContext,
+    shadow_map: Option<&CpuShadowMap>,
     tri: &TriInput,
 ) {
     let v0 = tri.verts[0];
@@ -338,11 +355,14 @@ pub(crate) fn rasterize_screen_tri(
                 zbuf,
                 out,
                 ctx,
+                shadow_map,
                 &s,
                 tri.group,
                 tri.flat_shading,
                 tri.is_ink,
                 draw_grid,
+                tri.geom_normal,
+                tri.unlit_rgb,
             );
         }
     }

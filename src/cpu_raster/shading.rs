@@ -64,17 +64,28 @@ pub(crate) fn matte_color_u8(g: u32) -> [u8; 4] {
 }
 
 #[inline]
-pub(crate) fn shade_vertex_rgb(base_rgb: [f32; 3], n: Vec3, sun: Vec3, is_ink: bool) -> [f32; 3] {
+pub(crate) fn shade_vertex_rgb_lit(
+    base_rgb: [f32; 3],
+    n: Vec3,
+    sun: Vec3,
+    is_ink: bool,
+    sun_vis: f32,
+) -> [f32; 3] {
     if is_ink {
         base_rgb
     } else {
-        let s = 0.52 + 0.14 * n.y + 0.47 * n.dot(sun).max(0.0);
+        let s = 0.52 + 0.14 * n.y + 0.47 * n.dot(sun).max(0.0) * sun_vis;
         [
             base_rgb[0] * s + 3.0,
             base_rgb[1] * s + 5.0,
             base_rgb[2] * s + 8.0,
         ]
     }
+}
+
+#[inline]
+pub(crate) fn shade_vertex_rgb(base_rgb: [f32; 3], n: Vec3, sun: Vec3, is_ink: bool) -> [f32; 3] {
+    shade_vertex_rgb_lit(base_rgb, n, sun, is_ink, 1.0)
 }
 
 #[inline]

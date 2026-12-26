@@ -44,11 +44,20 @@ struct InstanceData {
     flags: u32,
 };
 
+struct ShadowUniforms {
+    light_vp: mat4x4<f32>,
+    params: vec4<f32>, // inv_shadow_res, normal_bias, shadow_strength, map_enabled
+};
+
 @group(0) @binding(0) var<uniform> u: CameraUniforms;
 @group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
 
 @group(1) @binding(0) var<storage, read> mesh_triangles: array<MeshTriangle>;
 @group(1) @binding(1) var<storage, read> instances: array<InstanceData>;
+
+@group(2) @binding(0) var<uniform> shadow_u: ShadowUniforms;
+@group(2) @binding(1) var shadow_tex: texture_depth_2d;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -57,6 +66,8 @@ struct VsOut {
     @location(2) weights: vec3<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) @interpolate(flat) flags: u32, // bit0=is_ink, bit1=is_shadow
+    @location(5) world_pos: vec3<f32>,
+    @location(6) @interpolate(flat) geom_normal: vec3<f32>,
 };
 
 fn decode_oct_normal(packed: u32) -> vec3<f32> {
@@ -112,22 +123,53 @@ fn should_reject_shadow_tri(group: u32, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>
     return reject;
 }
 
-fn apply_lighting(col: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let shade = 0.52 + 0.14 * n.y + 0.47 * max(0.0, dot(n, u.light.xyz));
+fn is_shadow_caster_group(g: u32) -> bool {
+    return (g != 0u) && (g != 10u) && (g != 11u) && (g != 13u);
+}
+
+fn sample_shadow_map(world_pos: vec3<f32>, geom_n: vec3<f32>, group: u32, flags: u32) -> f32 {
+    if (shadow_u.params.w <= 0.5 || u.settings.x != 0u || (flags & 3u) != 0u || group > 9u) {
+        return 1.0;
+    }
+    let p_biased = world_pos + geom_n * shadow_u.params.y;
+    let lc = shadow_u.light_vp * vec4<f32>(p_biased, 1.0);
+    let inv_w = select(1.0, 1.0 / lc.w, abs(lc.w) > 1e-8);
+    let uv = vec2<f32>(lc.x * inv_w * 0.5 + 0.5, 0.5 - lc.y * inv_w * 0.5);
+    let z_l = lc.z * inv_w;
+
+    let inv_res = shadow_u.params.x;
+    let o = 0.5 * inv_res;
+    let c0 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-o, -o), z_l);
+    let c1 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(o, -o), z_l);
+    let c2 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-o, o), z_l);
+    let c3 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(o, o), z_l);
+    let pcf = (c0 + c1 + c2 + c3) * 0.25;
+
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let border = smoothstep(0.0, 0.06, edge_d);
+    let z_fade = 1.0 - smoothstep(0.95, 1.0, z_l);
+    let in_front = select(0.0, 1.0, z_l >= 0.0 && z_l <= 1.0);
+    let fade = border * z_fade * in_front;
+    return mix(1.0, pcf, fade);
+}
+
+fn apply_lighting(col: vec3<f32>, n: vec3<f32>, sun_vis: f32) -> vec3<f32> {
+    let direct = 0.47 * max(0.0, dot(n, u.light.xyz)) * sun_vis;
+    let shade = 0.52 + 0.14 * n.y + direct;
     return col * shade + vec3<f32>(3.0, 5.0, 8.0);
 }
 
-fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, flags: u32) -> vec3<f32> {
+fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, flags: u32, sun_vis: f32) -> vec3<f32> {
     let is_ink = (flags & 1u) != 0u;
     let is_shadow = (flags & 2u) != 0u;
     if (is_shadow) {
-        let lit = select(apply_lighting(base_rgb, vec3<f32>(0.0, 1.0, 0.0)), base_rgb, is_ink);
+        let lit = select(apply_lighting(base_rgb, vec3<f32>(0.0, 1.0, 0.0), 1.0), base_rgb, is_ink);
         return lit * 0.42;
     }
     if (is_ink) {
         return base_rgb;
     }
-    return apply_lighting(base_rgb, vn);
+    return apply_lighting(base_rgb, vn, sun_vis);
 }
 
 fn unpack_color(k: u32) -> vec3<f32> {
@@ -248,6 +290,48 @@ fn fs_sky(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 @vertex
+fn vs_shadow_surface(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4<f32> {
+    let tri = triangles[iid];
+    if (is_hidden_in_clean(tri.group) || !is_shadow_caster_group(tri.group)) {
+        return vec4<f32>(0.0, 0.0, -2.0, 1.0);
+    }
+    var p = tri.a;
+    if (vid == 1u) {
+        p = tri.b;
+    } else if (vid == 2u) {
+        p = tri.c;
+    }
+    return shadow_u.light_vp * vec4<f32>(p, 1.0);
+}
+
+@vertex
+fn vs_shadow_instanced(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4<f32> {
+    let inst = instances[iid];
+    if (is_hidden_in_clean(inst.group)
+        || !is_shadow_caster_group(inst.group)
+        || ((inst.flags & 2u) == 0u)) {
+        return vec4<f32>(0.0, 0.0, -2.0, 1.0);
+    }
+    let local_tri = vid / 3u;
+    let corner = vid % 3u;
+    let tri = mesh_triangles[inst.tri_offset + local_tri];
+    var lp = tri.a;
+    if (corner == 1u) {
+        lp = tri.b;
+    } else if (corner == 2u) {
+        lp = tri.c;
+    }
+    let wp = (inst.model * vec4<f32>(lp, 1.0)).xyz;
+    return shadow_u.light_vp * vec4<f32>(wp, 1.0);
+}
+
+@vertex
 fn vs_surface(
     @builtin(vertex_index) vid: u32,
     @builtin(instance_index) iid: u32,
@@ -267,6 +351,8 @@ fn vs_surface(
     out.weights = w;
     out.group = tri.group;
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.geom_normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.world_pos = p;
     out.flags = 0u;
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one geometry upload.
@@ -283,16 +369,20 @@ fn vs_surface(
         if (should_reject_shadow_tri(tri.group, tri.a, tri.b, tri.c)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
-            out.position = project(cast_shadow(p));
+            let sp = cast_shadow(p);
+            out.world_pos = sp;
+            out.position = project(sp);
         }
     } else {
         out.position = project(p);
+        out.world_pos = p;
         var n = cross(tri.b - tri.a, tri.c - tri.a);
         n = n / max(length(n), 1e-10);
         if (dot(n, tri.a - u.origin.xyz) > 0.0) {
             n = -n;
         }
         out.normal = n;
+        out.geom_normal = n;
         out.rgb = unpack_color(tri.color);
         out.flags = select(0u, 1u, tri.color >= 0x01000000u);
     }
@@ -319,6 +409,8 @@ fn vs_instanced(
     out.weights = w;
     out.group = inst.group;
     out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.geom_normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.world_pos = vec3<f32>(0.0);
     out.flags = 0u;
 
     // GPU-side clean-plate filter so multi-pass `--passes ...,clean` shares one upload.
@@ -348,15 +440,19 @@ fn vs_instanced(
         if (((inst.flags & 2u) == 0u) || should_reject_shadow_tri(inst.group, wa, wb, wc)) {
             out.position = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         } else {
-            out.position = project(cast_shadow(p));
+            let sp = cast_shadow(p);
+            out.world_pos = sp;
+            out.position = project(sp);
         }
     } else {
         out.position = project(p);
+        out.world_pos = p;
         var fn_vec = cross(wb - wa, wc - wa);
         fn_vec = fn_vec / max(length(fn_vec), 1e-10);
         if (dot(fn_vec, wa - u.origin.xyz) > 0.0) {
             fn_vec = -fn_vec;
         }
+        out.geom_normal = fn_vec;
         var n = fn_vec;
         if ((tri.flags & 1u) != 0u) {
             let vn = normal_mat3(inst.model) * decode_oct_normal(n_packed);
@@ -431,11 +527,26 @@ fn fs_surface_gbuf(v: VsOut) -> GBufferOut {
 }
 
 @fragment
+fn fs_surface_gbuf_f16(v: VsOut) -> GBufferOut {
+    let z = u.forward.w / max(v.position.z, 1e-12);
+    let vn = v.normal / max(length(v.normal), 1e-10);
+    var o: GBufferOut;
+    // .r = linear view-space depth in metres, .g = normalized depth [0..1], .b = geometry hit flag
+    o.depth = vec4<f32>(z, compute_depth_rgb(z).r, 1.0, 1.0);
+    o.normal = vec4<f32>(compute_normal_rgb(vn), 1.0);
+    o.matte = vec4<f32>(matte_color(v.group), 1.0);
+    return o;
+}
+
+@fragment
 fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let z = u.forward.w / max(v.position.z, 1e-12);
     let pass_id = u.settings.x;
     let vn = v.normal / max(length(v.normal), 1e-10);
-    let lit_rgb = shade_surface(v.rgb, vn, v.flags);
+    let gn = v.geom_normal / max(length(v.geom_normal), 1e-10);
+    let vis = sample_shadow_map(v.world_pos, gn, v.group, v.flags);
+    let sun_vis = mix(1.0 - shadow_u.params.z, 1.0, vis);
+    let lit_rgb = shade_surface(v.rgb, vn, v.flags, sun_vis);
 
     if (pass_id == 1u) {
         // Uniform control flow: fwidth only runs for the wireframe pass.

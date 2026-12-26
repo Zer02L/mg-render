@@ -29,8 +29,9 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
    mg-render info films/my-scene.luau --json
    mg-render validate films/my-scene.luau [--width 1080 --height 1920] [--assets-dir shared_assets] [--all-frames --jobs 4] [--json]
    mg-render validate --shader fx.wgsl --json
+   mg-render validate --params params.json --json
    ```
-   `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` with optional `--jobs N` for exhaustive checks), accepts `--width`/`--height` (or scene-level `width`/`height` fields), emits `suggested_depth_range`, `framing[]` (bbox, clipping, safe-frame, `min_cam_dist`, plus `160×90` CPU occlusion probe `screen_coverage_percent` / `occluded_percent`), and validates custom `postprod` WGSL shaders via `--shader`. All `--json` responses (including errors) include `schema_version: 1`. Fix every reported `file:line: message` before rendering.
+   `validate` checks first, midpoint, and last frames of every shot (pass `--all-frames` with optional `--jobs N` for exhaustive checks), accepts `--width`/`--height` (or scene-level `width`/`height` fields), emits `suggested_depth_range`, `framing[]` (bbox, clipping, safe-frame, `min_cam_dist`, plus `160×90` CPU occlusion probe `screen_coverage_percent` / `occluded_percent`), validates `postprod` WGSL shaders via `--shader` (reporting `uses_gbuffer`), and validates `params.json` via `--params`. All `--json` responses (including errors) include `schema_version: 1`. Fix every reported `file:line: message` before rendering.
 
 4. **Draft visual review & "change one thing at a time" iteration:**
    ```bash
@@ -50,7 +51,12 @@ Turn a brief into an approved shot list, a validated Luau blocking scene, inspec
      --depth-range 1,40 \
      --out renders/my-scene.mp4 --json
    ```
-   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, `normal`, and `edge` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA). Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `schema_version`, `scene_sha256`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, advisory temporal `audit.review_flags` (`black_frame`/`dark_opening`/`held_frames`/`motion_spike`/`weak_cut` on visual passes), and the actual `encoder` used.
+   `--passes` evaluates Luau and uploads geometry **once** per frame into synchronized MP4s (`depth`, `matte`, `normal`, and `edge` stay crisp `1x` while `guide`/`clean`/`wire` get `4x` MSAA).
+   Optional quality/pipeline flags (all off/fast by default):
+   - **`--shadows planar|map|off`** (default **`planar`**): keep `planar` for fast flat-ground blocking; switch to **`map`** (`2048²` GPU / `512²` CPU PCF shadow map) for multi-level scenes (bridges, ramps, roofs, self-shadowing); use `off` for flat technical previs. Isolated strictly to `guide`.
+   - **`--data-lossless`**: encode non-visual control passes (`depth`, `matte`, `normal`, `edge`) losslessly with `libx264` CRF 0 `yuv444p` (prevents chroma bleed when feeding passes into ComfyUI/ControlNet/compositing; visual passes remain compact).
+   - **`--post-preset <name>` / `--post-shader <fx.wgsl>` / `--post-params <p.json>` / `--post-lut <lut.cube>`**: GPU-only in-VRAM post-processing chained directly onto `guide` (zero MP4 roundtrip). Custom `--post-shader` may bind optional G-buffer textures (`@binding(4) depth_tex` `Rgba16Float` with `.r`=metres, `.g`=norm, `.b`=hit; `@binding(5) normal_tex`; `@binding(6) matte_tex`) — standalone `mg-render postprod <mp4>` rejects G-buffer shaders with a hint.
+   Use `--hw nvenc` (or `vaapi`/`videotoolbox`/`qsv`/`amf`/`off`), `--jobs N` for heavy procedural scenes or parallel `--cpu-raster`, and `--cpu-raster` on GPU-less VPS/Docker hosts. Every JSON manifest records `schema_version`, `scene_sha256`, `shadows`, `data_lossless`, `post_passes`, `post_uses_gbuffer`, per-pass `pass_outputs` with `video_sha256`, `framing` telemetry, advisory temporal `audit.review_flags` (`black_frame`/`dark_opening`/`held_frames`/`motion_spike`/`weak_cut` on visual passes), and the actual `encoder` used.
 
    Stop before any paid cloud video generation. Prepare lookdev prompts and the 7-section `[GOAL] / [REFERENCES] / [CONTINUITY] / [TIMED SHOTS] / [VISUAL STYLE] / [AUDIO] / [EXCLUSIONS]` handoff prompt from [workflow.md](references/workflow.md), and report MP4 paths, hashes, shot timings, GPU/CPU adapter, encoder, and export time.
 

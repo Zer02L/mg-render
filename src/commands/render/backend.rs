@@ -2,13 +2,15 @@ use anyhow::{Result, anyhow};
 
 use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
-use crate::gpu::{AdapterReport, FrameConsumer, FrameTag, HeadlessRenderer};
-use crate::scene::{CameraUniforms, RenderPass, SceneInstance, Triangle};
+use crate::gpu::{
+    AdapterReport, FrameConsumer, FrameTag, HeadlessRenderer, InlinePostConfig, PostUniforms,
+};
+use crate::scene::{CameraUniforms, RenderPass, SceneInstance, ShadowMode, Triangle};
 use crate::video::VideoPixelFormat;
 
 pub(crate) enum FrameRenderer {
     Gpu(Box<HeadlessRenderer>),
-    Cpu(CpuRasterizer),
+    Cpu(Box<CpuRasterizer>),
     CpuParallel(AdapterReport),
 }
 
@@ -71,7 +73,7 @@ impl FrameRenderer {
             if jobs > 1 {
                 Self::CpuParallel(cpu_adapter_report())
             } else {
-                Self::Cpu(CpuRasterizer::new(width, height))
+                Self::Cpu(Box::new(CpuRasterizer::new(width, height)))
             }
         };
         if force_cpu_raster {
@@ -123,6 +125,24 @@ impl FrameRenderer {
         }
     }
 
+    pub(crate) fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        match self {
+            Self::Gpu(r) => r.set_shadow_mode(mode),
+            Self::Cpu(r) => r.set_shadow_mode(mode),
+            Self::CpuParallel(_) => {}
+        }
+    }
+
+    pub(crate) fn configure_inline_post(&mut self, cfg: &InlinePostConfig) -> Result<()> {
+        match self {
+            Self::Gpu(r) => r.configure_inline_post(cfg),
+            Self::Cpu(_) | Self::CpuParallel(_) => anyhow::bail!(
+                "--post-preset / --post-shader / --post-lut require a GPU/Vulkan adapter (remove --cpu-raster or run standalone `mg-render postprod`)"
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_passes_one(
         &mut self,
         base_uniforms: &CameraUniforms,
@@ -131,6 +151,7 @@ impl FrameRenderer {
         registry: &AssetRegistry,
         passes: &[RenderPass],
         guides: bool,
+        post_uniforms: Option<&PostUniforms>,
     ) -> Result<Vec<Vec<u8>>> {
         let base_shadow = base_uniforms.light[3];
         match self {
@@ -149,7 +170,7 @@ impl FrameRenderer {
                         shot_num: 1,
                         lens_mm: 35.0,
                     };
-                    gpu.submit_pass(tag, &u, &mut collector)?;
+                    gpu.submit_pass_with_post(tag, &u, post_uniforms, &mut collector)?;
                 }
                 gpu.flush(&mut collector)?;
                 collector

@@ -196,3 +196,161 @@ return {
         );
     }
 }
+
+#[test]
+fn shadow_map_casts_onto_elevated_set_with_parity_and_pass_isolation() {
+    let tmp = TempDir::new("shadow-map");
+    let doc = doctor_json();
+    let has_gpu = doc["gpu"]["available"].as_bool() == Some(true);
+
+    // A wide bright elevated SET deck at y=3.0 and a PROP blocker hovering above it at y=5.5.
+    // Under `planar`, the shadow projects onto y=0.0 (below the deck) so the deck stays unshadowed.
+    // Under `map`, the shadow lands directly on top of the deck!
+    let scene = tmp.path().join("bridge.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "bridge-shadow",
+            frames = 4,
+            stage = function(scene, beat)
+                scene:sky(0xe8ecf0, 0xb8c8d8, vec(0.0, 1.0, 0.25), 120)
+                scene:ground(60, 0x8d959b, 0.0, 0.0)
+                scene:group(SET)
+                scene:box(vec(0, 2.75, 0), vec(10.0, 0.5, 10.0), 0xd8dce0)
+                scene:group(PROP)
+                scene:box(vec(0, 5.5, 0), vec(2.4, 0.8, 2.4), 0xff511b)
+                scene:camera(vec(0.0, 11.0, 9.0), vec(0.0, 3.0, -1.0), 35)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    let count_deck_shadow = |rgba: &[u8]| -> usize {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                let r = px[0] as i32;
+                let g = px[1] as i32;
+                let b = px[2] as i32;
+                // Lit white deck is bright (> 225); shadowed deck is neutral gray (~180..205).
+                r > 130 && r < 215 && g > 130 && g < 215 && b > 130 && b < 218 && (r - b).abs() < 20
+            })
+            .count()
+    };
+
+    let mut backends = vec![("cpu", vec!["--cpu-raster"])];
+    if has_gpu {
+        backends.push(("gpu", backend_flags(&doc)));
+    }
+
+    let mut map_frames = Vec::new();
+    for (label, flags) in &backends {
+        for mode in ["planar", "map", "off"] {
+            let out_png = tmp.path().join(format!("{label}-{mode}.png"));
+            let mut args = vec![
+                "render",
+                scene.to_str().unwrap(),
+                "--still",
+                "0",
+                "--width",
+                "320",
+                "--height",
+                "180",
+                "--msaa",
+                "1",
+                "--shadows",
+                mode,
+                "--out",
+                out_png.to_str().unwrap(),
+            ];
+            args.extend_from_slice(flags);
+            let res = run_cli(&args);
+            assert!(
+                res.status.success(),
+                "{label}/{mode} failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        let (_, _, planar_rgba) = decode_png(&tmp.path().join(format!("{label}-planar.png")));
+        let (_, _, map_rgba) = decode_png(&tmp.path().join(format!("{label}-map.png")));
+        let (_, _, off_rgba) = decode_png(&tmp.path().join(format!("{label}-off.png")));
+
+        let s_planar = count_deck_shadow(&planar_rgba);
+        let s_map = count_deck_shadow(&map_rgba);
+        let s_off = count_deck_shadow(&off_rgba);
+        assert!(
+            s_map > s_planar + 300,
+            "{label}: expected shadow map to darken elevated SET deck (map={s_map}, planar={s_planar}, off={s_off})"
+        );
+        assert!(
+            s_map > s_off + 300,
+            "{label}: expected shadow map to darken deck vs off (map={s_map}, off={s_off})"
+        );
+        // Planar and off match on the elevated deck since planar misses the deck entirely.
+        let planar_vs_off = mean_abs_rgb_diff(&planar_rgba, &off_rgba);
+        assert!(
+            planar_vs_off < 1.5,
+            "{label}: planar should not shadow deck differently from off (mad={planar_vs_off:.2})"
+        );
+        map_frames.push((label, map_rgba));
+    }
+
+    if map_frames.len() == 2 {
+        let mad = mean_abs_rgb_diff(&map_frames[0].1, &map_frames[1].1);
+        assert!(
+            mad < 1.5,
+            "shadow map GPU vs CPU parity diverged: mean_abs_diff={mad:.2}"
+        );
+    }
+
+    // Control passes must remain identical across planar, map, and off.
+    let flags = if has_gpu {
+        backend_flags(&doc)
+    } else {
+        vec!["--cpu-raster"]
+    };
+    for pass in ["depth", "matte", "normal", "wire", "clean", "edge"] {
+        let mut outs = Vec::new();
+        for mode in ["planar", "map", "off"] {
+            let p = tmp.path().join(format!("iso-{pass}-{mode}.png"));
+            let mut args = vec![
+                "render",
+                scene.to_str().unwrap(),
+                "--still",
+                "0",
+                "--width",
+                "240",
+                "--height",
+                "135",
+                "--msaa",
+                "1",
+                "--pass",
+                pass,
+                "--shadows",
+                mode,
+                "--out",
+                p.to_str().unwrap(),
+            ];
+            args.extend_from_slice(&flags);
+            assert!(run_cli(&args).status.success(), "iso {pass}/{mode} failed");
+            outs.push(decode_png(&p).2);
+        }
+        assert_eq!(
+            outs[0], outs[1],
+            "pass `{pass}` changed between planar and map"
+        );
+        assert_eq!(
+            outs[0], outs[2],
+            "pass `{pass}` changed between planar and off"
+        );
+    }
+}

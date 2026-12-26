@@ -2,6 +2,7 @@
 
 mod math;
 mod primitives;
+mod shadow;
 mod types;
 
 use anyhow::{Result, bail};
@@ -13,11 +14,16 @@ pub use math::{
     Frame, aabb_corners, ease_in_out, ease_spring, hex_to_rgb255, ink, look_at_basis, noise_u32,
     pack_rgb, rx, ry, rz, smoothstep,
 };
+pub use shadow::{
+    CPU_SHADOW_MAP_RES, GPU_SHADOW_MAP_RES, compute_shadow_uniforms, is_shadow_caster_group,
+    project_light_uvd,
+};
 pub use types::{
     AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INST_FLAG_CAST_SHADOW,
     INST_FLAG_OVERRIDE_COLOR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES, MAX_INSTANCES,
     MESH_TRI_SMOOTH_NORMAL, MannequinSpec, MeshId, MeshTriangle, RenderPass, SceneInstance,
-    Triangle, TubeSpec, decode_oct_normal, encode_oct_normal, group, normal_matrix,
+    ShadowMode, ShadowUniforms, Triangle, TubeSpec, decode_oct_normal, encode_oct_normal, group,
+    normal_matrix,
 };
 
 #[derive(Debug)]

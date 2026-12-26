@@ -1,5 +1,8 @@
+mod inline;
 mod types;
 
+pub use inline::InlinePostConfig;
+pub(crate) use inline::InlinePostprod;
 pub use types::{
     LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
     PostprodExtras, WipeMode,

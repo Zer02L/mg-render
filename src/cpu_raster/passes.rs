@@ -5,8 +5,9 @@ use crate::scene::smoothstep;
 use super::raster::{FrameContext, TriSetup};
 use super::shading::{
     ground_grid_factor, matte_color, matte_color_u8, normal_to_u8, shade_vertex_rgb,
-    wire_ink_from_red, wire_line_color,
+    shade_vertex_rgb_lit, wire_ink_from_red, wire_line_color,
 };
+use super::shadow_map::CpuShadowMap;
 
 #[inline]
 fn scanline_start_skip(
@@ -405,11 +406,14 @@ pub(super) fn raster_guide(
     zbuf: &mut [f32],
     out: &mut [u8],
     ctx: &FrameContext,
+    shadow_map: Option<&CpuShadowMap>,
     s: &TriSetup,
     group: u32,
     flat_shading: bool,
     is_ink: bool,
     draw_grid: bool,
+    geom_normal: glam::Vec3,
+    unlit_rgb: [f32; 3],
 ) {
     let span_len = s.max_x - s.min_x;
     let mut e0_row = s.e0_start;
@@ -417,8 +421,9 @@ pub(super) fn raster_guide(
     let mut e2_row = s.e2_start;
     let mut inv_z_row = s.inv_z_start;
     let is_ground = group == 0;
+    let use_shadow_map = shadow_map.is_some() && !is_ink && group <= 9;
 
-    if flat_shading && !draw_grid {
+    if flat_shading && !draw_grid && !use_shadow_map {
         let base_rgb = s.rgb[0];
         for y in s.min_y..=s.max_y {
             if let Some(skip) =
@@ -493,8 +498,29 @@ pub(super) fn raster_guide(
                     if depth_rev >= zbuf[px_idx] && depth_rev > 0.0 {
                         zbuf[px_idx] = depth_rev;
                         let z = 1.0 / inv_z.max(1e-12);
+                        let pix_x = (x as f32) - 0.5 * ctx.wf;
+                        let wp = if draw_grid || use_shadow_map {
+                            ctx.origin + ctx.forward * z + ctx.right * (pix_x * z * ctx.inv_focal)
+                                - ctx.up * (pix_y * z * ctx.inv_focal)
+                        } else {
+                            glam::Vec3::ZERO
+                        };
+                        let sun_vis = match (shadow_map, use_shadow_map) {
+                            (Some(sm), true) => sm.sample_sun_vis(wp, geom_normal, group, is_ink),
+                            _ => 1.0,
+                        };
                         let mut surf_rgb = if flat_shading {
-                            s.rgb[0]
+                            if use_shadow_map {
+                                shade_vertex_rgb_lit(
+                                    unlit_rgb,
+                                    geom_normal,
+                                    ctx.sun,
+                                    is_ink,
+                                    sun_vis,
+                                )
+                            } else {
+                                s.rgb[0]
+                            }
                         } else {
                             let b0 = e0 * s.inv_area;
                             let b1 = e1 * s.inv_area;
@@ -509,14 +535,9 @@ pub(super) fn raster_guide(
                             ];
                             let raw_n = (s.n[0] * b0w + s.n[1] * b1w + s.n[2] * b2w) * z;
                             let vn = raw_n / raw_n.length().max(1e-10);
-                            shade_vertex_rgb(base_rgb, vn, ctx.sun, is_ink)
+                            shade_vertex_rgb_lit(base_rgb, vn, ctx.sun, is_ink, sun_vis)
                         };
                         if draw_grid {
-                            let pix_x = (x as f32) - 0.5 * ctx.wf;
-                            let wp = ctx.origin
-                                + ctx.forward * z
-                                + ctx.right * (pix_x * z * ctx.inv_focal)
-                                - ctx.up * (pix_y * z * ctx.inv_focal);
                             let z_px = 1.0 / (inv_z + s.inv_z_dx).max(1e-6);
                             let z_py = 1.0 / (inv_z + s.inv_z_dy).max(1e-6);
                             let wp_dx = ctx.origin

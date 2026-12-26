@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::assets::AssetRegistry;
 use crate::cli::RenderArgs;
+use crate::gpu::InlinePostConfig;
 use crate::inspect::{write_png_rgba, write_quad_view_png};
 use crate::lua_rt::SceneRuntime;
 use crate::scene::RenderPass;
@@ -12,6 +13,7 @@ use crate::telemetry::analyze_frame_framing;
 
 use super::super::{check_no_overwrite, derive_pass_path};
 use super::backend::FrameRenderer;
+use super::pipeline::eval_post_uniforms;
 use super::{PassOutputReport, RenderReport, emit_render_report};
 
 pub(super) struct StillRequest<'a> {
@@ -25,6 +27,7 @@ pub(super) struct StillRequest<'a> {
     pub(super) is_multi_pass: bool,
     pub(super) solo_clean: bool,
     pub(super) depth_range: Option<(f32, f32)>,
+    pub(super) inline_post: Option<&'a InlinePostConfig>,
     pub(super) started: Instant,
 }
 
@@ -99,6 +102,20 @@ pub(super) fn run_still_mode(
 
     let mut renderer =
         FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
+    renderer.set_shadow_mode(args.shadows);
+    let post_u = if let Some(ip) = req.inline_post {
+        renderer.configure_inline_post(ip)?;
+        Some(eval_post_uniforms(
+            &ip.params,
+            width,
+            height,
+            still_frame,
+            fps,
+            rt.info.total_frames,
+        ))
+    } else {
+        None
+    };
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
@@ -110,6 +127,7 @@ pub(super) fn run_still_mode(
         registry,
         &render_passes,
         args.guides,
+        post_u.as_ref(),
     )?;
     let (retained_meshes, models_loaded) = registry.retained_summary();
 
@@ -165,6 +183,10 @@ pub(super) fn run_still_mode(
         jobs: 1,
         msaa,
         guides: args.guides,
+        shadows: args.shadows.as_str().to_string(),
+        data_lossless: args.data_lossless,
+        post_passes: req.inline_post.map_or(0, InlinePostConfig::pass_count),
+        post_uses_gbuffer: req.inline_post.is_some_and(InlinePostConfig::uses_gbuffer),
         depth_range: depth_range_json,
         zero_copy_readback: zero_copy,
         encoder: None,

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
-use crate::gpu::{FrameConsumer, FrameTag, HeadlessRenderer};
+use crate::gpu::{FrameConsumer, FrameTag, HeadlessRenderer, PostUniforms};
 use crate::lua_rt::{EvalFrameConfig, PreparedFrame, SceneRuntime};
-use crate::scene::{RenderPass, SceneInstance, Triangle};
+use crate::postprod::PostParams;
+use crate::scene::{RenderPass, SceneInstance, ShadowMode, Triangle};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 
 use super::backend::{FrameRenderer, uniforms_for_pass};
@@ -22,6 +23,34 @@ struct PreparedCpuFrame {
     pass_buffers: Vec<Vec<u8>>,
 }
 
+pub(super) fn eval_post_uniforms(
+    params: &PostParams,
+    width: u32,
+    height: u32,
+    frame_idx: usize,
+    fps: u32,
+    total_frames: usize,
+) -> PostUniforms {
+    let fps_f = fps.max(1) as f64;
+    let time_s = frame_idx as f64 / fps_f;
+    let duration_s = total_frames as f64 / fps_f;
+    PostUniforms {
+        resolution: [
+            width as f32,
+            height as f32,
+            1.0 / width.max(1) as f32,
+            1.0 / height.max(1) as f32,
+        ],
+        time: [
+            time_s as f32,
+            frame_idx as f32,
+            fps_f as f32,
+            duration_s as f32,
+        ],
+        params: params.eval(frame_idx, time_s, fps_f),
+    }
+}
+
 pub(crate) struct SequenceConfig<'a> {
     pub(crate) scene_name: &'a str,
     pub(crate) scene_source: &'a str,
@@ -31,11 +60,15 @@ pub(crate) struct SequenceConfig<'a> {
     pub(crate) eval_pass: RenderPass,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) fps: u32,
+    pub(crate) total_frames: usize,
     pub(crate) start_frame: usize,
     pub(crate) count: usize,
     pub(crate) effective_jobs: usize,
     pub(crate) guides: bool,
+    pub(crate) shadow_mode: ShadowMode,
     pub(crate) depth_range: Option<(f32, f32)>,
+    pub(crate) post_params: Option<&'a PostParams>,
 }
 
 pub(crate) fn run_sequence(
@@ -128,6 +161,7 @@ fn cpu_worker_loop(
         }
     };
     let mut worker_cpu = CpuRasterizer::new(cfg.width, cfg.height);
+    worker_cpu.set_shadow_mode(cfg.shadow_mode);
     let mut reused_tris: Vec<Triangle> = Vec::new();
     let mut reused_insts: Vec<SceneInstance> = Vec::new();
     let mut i = worker_id;
@@ -300,6 +334,16 @@ fn run_gpu_single(
             ));
         }
         gpu.upload_frame(cfg.registry, &sd.triangles, &sd.instances)?;
+        let post_u = cfg.post_params.map(|p| {
+            eval_post_uniforms(
+                p,
+                cfg.width,
+                cfg.height,
+                frame_idx,
+                cfg.fps,
+                cfg.total_frames,
+            )
+        });
         let base_shadow = base_u.light[3];
         for (pass_idx, &p) in cfg.passes.iter().enumerate() {
             let u = uniforms_for_pass(&base_u, p, base_shadow, cfg.guides);
@@ -309,7 +353,7 @@ fn run_gpu_single(
                 shot_num,
                 lens_mm,
             };
-            gpu.submit_pass(tag, &u, sink)?;
+            gpu.submit_pass_with_post(tag, &u, post_u.as_ref(), sink)?;
         }
     }
     gpu.flush(sink)
@@ -415,6 +459,16 @@ fn run_gpu_parallel(
                 loop_res = Err(e);
                 break;
             }
+            let post_u = cfg.post_params.map(|p| {
+                eval_post_uniforms(
+                    p,
+                    cfg.width,
+                    cfg.height,
+                    prepared.frame_idx,
+                    cfg.fps,
+                    cfg.total_frames,
+                )
+            });
             let base_shadow = prepared.uniforms.light[3];
             for (pass_idx, &p) in cfg.passes.iter().enumerate() {
                 let u = uniforms_for_pass(&prepared.uniforms, p, base_shadow, cfg.guides);
@@ -424,7 +478,7 @@ fn run_gpu_parallel(
                     shot_num: prepared.shot_num,
                     lens_mm: prepared.lens_mm,
                 };
-                if let Err(e) = gpu.submit_pass(tag, &u, sink) {
+                if let Err(e) = gpu.submit_pass_with_post(tag, &u, post_u.as_ref(), sink) {
                     loop_res = Err(e);
                     break;
                 }

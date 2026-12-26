@@ -178,7 +178,7 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render doctor [--json]` | Inspect GPU/Vulkan adapters, CPU fallback, WGSL validity, `ffmpeg`/`ffprobe`, and `hw_encoders`. |
 | `mg-render list [--dir films] [--json]` | Recursively list `.luau` scenes in sorted order. |
 | `mg-render new <name> [--dir films]` | Generate a starter `.luau` scene file. |
-| `mg-render validate [<scene>] [--shader fx.wgsl] [--width W --height H] [--assets-dir <dir>] [--all-frames] [--jobs N] [--json]` | CPU-only WGSL (`naga` + ABI check) and/or Luau validation (first/mid/last or parallel all frames) + occlusion & framing telemetry + `suggested_depth_range`. |
+| `mg-render validate [<scene>] [--shader fx.wgsl] [--params params.json] [--width W --height H] [--assets-dir <dir>] [--all-frames] [--jobs N] [--json]` | CPU-only WGSL (`naga` + ABI check), `params.json`, and/or Luau validation (first/mid/last or parallel all frames) + occlusion & framing telemetry + `suggested_depth_range`. |
 | `mg-render info <scene> [--json]` | Print exact integer frame ranges, timestamps, and cut points. |
 | `mg-render inspect-glb <model.glb> [--preview out.png] [--quad-view] [--json]` | Print `.glb` AABB, mesh/node/triangle counts, normal status, SHA-256, and optional PNG preview. |
 | `mg-render diff <a.png> <b.png> [--out map.png] [--json]` | Compare two PNG frames with changed pixel counts, PSNR, and optional heatmap. |
@@ -187,13 +187,16 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render presets [--find <q> \| --tag <t> \| --show <name> \| --extract <name>]` | Search, inspect (`signature`/`optics`/`risk`/`check`/`bypass`), or extract editable WGSL presets and default `params.json`. |
 | `mg-render sample <input> --at <x,y> \| --box <x,y,w,h> [--frame N] [--json]` | Sample average RGB/OKLab/OKLCH color from a video frame or PNG for `selective-recolor` and grading. |
 | `mg-render audio-keys <input> --out <params.json> [--band all\|bass\|mid\|high\|overall] [--slot paramsN] [--json]` | Analyze an audio track into 3-band RDP-simplified keyframed `params.json` for `postprod`. |
-| `mg-render track <input> --point <x,y> --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | Track a 2D point via pyramidal Lucas–Kanade (with FB + ZNCC drift checks and re-acquire) into `PostParams` keyframes. |
+| `mg-render track <input> --point <x,y> [--point2 <x2,y2>] --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | Track 1 point (`[x,y,dx,dy]`) or 2 points (`[mid_x,mid_y,scale,angle_rad]`) via pyramidal Lucas–Kanade (with FB + ZNCC drift checks, velocity-extrapolated re-acquire, and flat-patch warning). |
 
 Key `render` flags:
-- `--draft` (`960×540`, zero-copy 256 B row alignment, fast encode, auto contact sheet)
+- `--draft` (`960×540`, zero-copy packed NV12 readback, fast encode, auto contact sheet)
 - `--width <u32> --height <u32>` (even dimensions `1..=4096`)
 - `--shot <N>` (1-based) or `--start <frame> --frames <count>`
 - `--pass guide|wire|depth|matte|clean|normal|edge` or `--passes guide,depth,matte,wire,normal,edge` (single upload)
+- `--shadows planar|map|off` (default **`planar`** — fast ground-plane shadows; use **`map`** for multi-level scenes like bridges/roofs/props with `2048²` GPU / `512²` CPU PCF shadow maps; `off` disables shadows; applies only to `guide`)
+- `--data-lossless` (optional lossless `libx264` CRF 0 `yuv444p` encoding for non-visual control passes `depth`/`matte`/`normal`/`edge` — use for ComfyUI/ControlNet/compositing to avoid `yuv420p` chroma bleed)
+- `--post-preset <name>`, `--post-shader <fx.wgsl>` (repeatable), `--post-params <params.json>`, `--post-lut <file.cube>` (optional **GPU-only** in-VRAM post-processing chained onto `guide` with zero MP4 roundtrip; custom `--post-shader` may also bind G-buffer textures `@binding(4) depth_tex` [`Rgba16Float`: `r`=metres, `g`=norm, `b`=hit], `@binding(5) normal_tex`, `@binding(6) matte_tex`)
 - `--still <frame>` (with optional `--quad-view` 2×2 PNG, works without `ffmpeg`)
 - `--contact-sheet`, `--sheet-mode auto|shots|uniform`, `--cuts`, `--guides`, `--no-video`
 - `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal` stay `1x`)
@@ -219,7 +222,7 @@ Key `render` flags:
   - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2-shot `.glb` convoy + instanced bollards demo using [examples/assets/rover.glb](examples/assets/rover.glb).
   - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-pass ping-pong bloom graph (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`), and keyframed `bloom_params.json`.
-- **Tests:** Run `cargo test` (`69` unit tests + `38` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, `PostParams` keyframes, `postprod` PNG/3-pass bloom/audio passthrough/`--no-audio`/`--still`, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and MP4 `ffprobe`/SHA-256 verification).
+- **Tests:** Run `cargo test` (`73` unit tests + `43` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, `PostParams` keyframes, `postprod` PNG/3-pass bloom/audio passthrough/`--no-audio`/`--still`, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and MP4 `ffprobe`/SHA-256 verification).
 - **Project docs:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, dataflow diagram, GPU/CPU invariants, and extension recipes.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & `v0.3.1` numbers.

@@ -1086,3 +1086,179 @@ fn audio_keys_generates_valid_beat_params_and_drives_postprod() {
         "expected loud bass frame 4 to bloom brighter than quiet frame 20"
     );
 }
+
+#[test]
+fn render_inline_postprod_and_gbuffer_shader_work_in_vram() {
+    let doc = doctor_json();
+    if doc["gpu"]["available"].as_bool() != Some(true) {
+        eprintln!("skipping inline postprod/G-buffer test: no Vulkan adapter");
+        return;
+    }
+    let flags = crate::common::backend_flags(&doc);
+    let tmp = TempDir::new("inline-post-gbuf");
+
+    // 1. Plain guide still vs inline --post-preset cinematic-grade.
+    let base_png = tmp.path().join("base.png");
+    let graded_png = tmp.path().join("graded.png");
+    let mut b_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--still",
+        "0",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--out",
+        base_png.to_str().unwrap(),
+    ];
+    b_args.extend_from_slice(&flags);
+    assert!(run_cli(&b_args).status.success());
+
+    let mut g_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--still",
+        "0",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--post-preset",
+        "cinematic-grade",
+        "--out",
+        graded_png.to_str().unwrap(),
+        "--json",
+    ];
+    g_args.extend_from_slice(&flags);
+    let g_res = run_cli(&g_args);
+    assert!(
+        g_res.status.success(),
+        "inline preset failed: {}",
+        String::from_utf8_lossy(&g_res.stderr)
+    );
+    let g_rep: Value = serde_json::from_slice(&g_res.stdout).unwrap();
+    assert!(g_rep["post_passes"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(g_rep["post_uses_gbuffer"].as_bool(), Some(false));
+    let (_, _, base_rgba) = decode_png(&base_png);
+    let (_, _, graded_rgba) = decode_png(&graded_png);
+    let diff = crate::common::mean_abs_rgb_diff(&base_rgba, &graded_rgba);
+    assert!(
+        diff > 3.0,
+        "expected inline grade diff > 3.0, got {diff:.2}"
+    );
+
+    // 2. G-buffer shader reading linear metres depth_tex + normal_tex + matte_tex directly in VRAM.
+    let gbuf_wgsl = tmp.path().join("gbuf_debug.wgsl");
+    std::fs::write(
+        &gbuf_wgsl,
+        r#"@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+@group(0) @binding(4) var depth_tex: texture_2d<f32>;
+@group(0) @binding(5) var normal_tex: texture_2d<f32>;
+@group(0) @binding(6) var matte_tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pos.xy * u.resolution.zw;
+    let d = textureSample(depth_tex, src_samp, uv);
+    let n = textureSample(normal_tex, src_samp, uv);
+    let m = textureSample(matte_tex, src_samp, uv);
+    let dist_vis = clamp(d.r / 40.0, 0.0, 1.0) * d.b;
+    return vec4<f32>(dist_vis, n.g * d.b, max(m.r, m.g) * d.b, 1.0);
+}
+"#,
+    )
+    .unwrap();
+
+    // validate --shader must accept bindings 4..=6 and report uses_gbuffer=true.
+    let v_res = run_cli(&[
+        "validate",
+        "--shader",
+        gbuf_wgsl.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        v_res.status.success(),
+        "validate gbuf shader failed: {}",
+        String::from_utf8_lossy(&v_res.stderr)
+    );
+    let v_rep: Value = serde_json::from_slice(&v_res.stdout).unwrap();
+    assert_eq!(v_rep["uses_gbuffer"].as_bool(), Some(true));
+    assert_eq!(v_rep["uses_depth_tex"].as_bool(), Some(true));
+    assert_eq!(v_rep["uses_normal_tex"].as_bool(), Some(true));
+    assert_eq!(v_rep["uses_matte_tex"].as_bool(), Some(true));
+
+    let gbuf_png = tmp.path().join("gbuf_out.png");
+    let mut gb_args = vec![
+        "render",
+        "examples/starter.luau",
+        "--still",
+        "0",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--post-shader",
+        gbuf_wgsl.to_str().unwrap(),
+        "--out",
+        gbuf_png.to_str().unwrap(),
+        "--json",
+    ];
+    gb_args.extend_from_slice(&flags);
+    let gb_res = run_cli(&gb_args);
+    assert!(
+        gb_res.status.success(),
+        "inline gbuf shader failed: {}",
+        String::from_utf8_lossy(&gb_res.stderr)
+    );
+    let gb_rep: Value = serde_json::from_slice(&gb_res.stdout).unwrap();
+    assert_eq!(gb_rep["post_uses_gbuffer"].as_bool(), Some(true));
+
+    let (_, _, gb_rgba) = decode_png(&gbuf_png);
+    // Top sky pixel (10, 5) has d.b == 0 -> output should be black.
+    let sky_off = (5 * 320 + 10) * 4;
+    assert_eq!(&gb_rgba[sky_off..sky_off + 3], &[0, 0, 0]);
+    // Geometry pixels across the frame must have non-zero depth/normal/matte channels.
+    let lit_geom_px = gb_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 20 && p[1] > 40)
+        .count();
+    assert!(
+        lit_geom_px > 500,
+        "expected geometry pixels with linear metres depth + normal, got {lit_geom_px}"
+    );
+
+    // 3. Standalone `postprod` must reject G-buffer shaders with an actionable hint.
+    let rejected = run_cli(&[
+        "postprod",
+        base_png.to_str().unwrap(),
+        "--shader",
+        gbuf_wgsl.to_str().unwrap(),
+        "--out",
+        tmp.path().join("bad.png").to_str().unwrap(),
+    ]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("render") && stderr.contains("--post-shader"),
+        "expected actionable hint in stderr, got: {stderr}"
+    );
+
+    // 4. Combining --post-preset with --cpu-raster must fail cleanly.
+    let cpu_err = run_cli(&[
+        "render",
+        "examples/starter.luau",
+        "--still",
+        "0",
+        "--cpu-raster",
+        "--post-preset",
+        "cinematic-grade",
+        "--out",
+        tmp.path().join("cpu_post.png").to_str().unwrap(),
+    ]);
+    assert!(!cpu_err.status.success());
+}

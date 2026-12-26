@@ -178,7 +178,7 @@ return {
 | `mg-render doctor [--json]` | Проверка GPU/Vulkan-адаптеров, CPU fallback, WGSL, `ffmpeg`/`ffprobe` и `hw_encoders`. |
 | `mg-render list [--dir films] [--json]` | Рекурсивный отсортированный список `.luau`-сцен. |
 | `mg-render new <name> [--dir films]` | Создание стартового файла сцены `.luau`. |
-| `mg-render validate [<scene>] [--shader fx.wgsl] [--width W --height H] [--assets-dir <dir>] [--all-frames] [--jobs N] [--json]` | CPU-проверка WGSL (`naga` + ABI) и/или Luau (первый/средний/последний или параллельно все кадры) + окклюзии/кадрирование + `suggested_depth_range`. |
+| `mg-render validate [<scene>] [--shader fx.wgsl] [--params params.json] [--width W --height H] [--assets-dir <dir>] [--all-frames] [--jobs N] [--json]` | CPU-проверка WGSL (`naga` + ABI), `params.json` и/или Luau (первый/средний/последний или параллельно все кадры) + окклюзии/кадрирование + `suggested_depth_range`. |
 | `mg-render info <scene> [--json]` | Точные диапазоны кадров, таймкоды и точки склеек. |
 | `mg-render inspect-glb <model.glb> [--preview out.png] [--quad-view] [--json]` | Размеры AABB, число мешей/узлов/треугольников, статус нормалей, SHA-256 и опциональное превью PNG. |
 | `mg-render diff <a.png> <b.png> [--out map.png] [--json]` | Сравнение двух PNG-кадров: число изменённых пикселей, PSNR и тепловая карта. |
@@ -187,13 +187,16 @@ return {
 | `mg-render presets [--find <q> \| --tag <t> \| --show <name> \| --extract <name>]` | Поиск, просмотр метаданных (`signature`/`optics`/`risk`/`check`/`bypass`) или извлечение встроенных WGSL-пресетов и `params.json`. |
 | `mg-render sample <input> --at <x,y> \| --box <x,y,w,h> [--frame N] [--json]` | Пипетка RGB/OKLab/OKLCH по кадру видео или PNG для `selective-recolor` и цветокоррекции. |
 | `mg-render audio-keys <input> --out <params.json> [--band all\|bass\|mid\|high\|overall] [--slot paramsN] [--json]` | Анализ аудиодорожки в RDP-упрощённые keyframed `params.json` для `postprod`. |
-| `mg-render track <input> --point <x,y> --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | 2D-трекинг точки (пирамидальный Lucas–Kanade с проверками FB/ZNCC и re-acquire) в keyframed `params.json`. |
+| `mg-render track <input> --point <x,y> [--point2 <x2,y2>] --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | 2D-трекинг 1 точки (`[x,y,dx,dy]`) или 2 точек (`[mid_x,mid_y,scale,angle_rad]`) пирамидальным Lucas–Kanade (FB + ZNCC, экстраполированный re-acquire, предупреждение на однородном патче). |
 
 Основные флаги `render`:
-- `--draft` (`960×540`, zero-copy выравнивание строк по 256 Б, быстрое кодирование, авто контакт-лист)
+- `--draft` (`960×540`, zero-copy packed NV12 readback, быстрое кодирование, авто контакт-лист)
 - `--width <u32> --height <u32>` (чётные размеры `1..=4096`)
 - `--shot <N>` (1-based) или `--start <frame> --frames <count>`
 - `--pass guide|wire|depth|matte|clean|normal|edge` или `--passes guide,depth,matte,wire,normal,edge` (один проход геометрии)
+- `--shadows planar|map|off` (по умолчанию **`planar`** — быстрые плоские тени; **`map`** — ортогональная карта теней `2048²` GPU / `512²` CPU с `2×2` PCF для многоуровневых сцен: мостов, крыш, `SET`/`PROP`; `off` отключает тени; влияет только на `guide`)
+- `--data-lossless` (опциональное сжатие без потерь `libx264` CRF 0 `yuv444p` для контрольных пассов `depth`/`matte`/`normal`/`edge` — для ComfyUI/ControlNet/композа без мыла `yuv420p`)
+- `--post-preset <name>`, `--post-shader <fx.wgsl>` (можно повторять), `--post-params <params.json>`, `--post-lut <file.cube>` (опциональный **GPU-only** пост-пайплайн прямо в VRAM поверх `guide` без повторного MP4; в `--post-shader` доступны опциональные G-buffer текстуры `@binding(4) depth_tex` [`Rgba16Float`: `r`=метры, `g`=norm, `b`=hit], `@binding(5) normal_tex`, `@binding(6) matte_tex`)
 - `--still <frame>` (с опциональным `--quad-view` 2×2 PNG, работает без `ffmpeg`)
 - `--contact-sheet`, `--sheet-mode auto|shots|uniform`, `--cuts`, `--guides`, `--no-video`
 - `--msaa 1|4` (по умолчанию `4` для `guide`/`clean`/`wire`; `depth`/`matte`/`normal` всегда `1×`)
@@ -219,7 +222,7 @@ return {
   - [examples/courier_run.luau](examples/courier_run.luau) — 11 шотов, 528 кадров (`22.0 s @ 24 fps`), сцена бенчмарка.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2 шота с `.glb`-конвоем и инстансингом столбиков на базе [examples/assets/rover.glb](examples/assets/rover.glb).
   - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-пассовый bloom (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`) и keyframed `bloom_params.json`.
-- **Тесты:** `cargo test` (`69` unit-тестов + `38` пиксельных/интеграционных тестов в [tests/pixel_regression/](tests/pixel_regression/main.rs): центроиды геометрии, загрузка `.glb`/иерархия/зеркальные нормали/DAG+индекс DoS/эмиссия+средний цвет PNG/Draco/песочница/`inspect-glb`, паритет GPU↔CPU по всем 7 пассам с Phong-светом, сглаженными нормалями, барицентрическим `wire` и силуэтным `edge`, тени в цвет грунта с сеткой на произвольном `ground_y`, `OcclusionProbe`, песочный `include()`, `validate --shader` ABI и сдвиг строк ошибок, `PostParams` keyframes, `postprod` PNG/3-pass bloom/копирование аудио/`--no-audio`/`--still`, параллельный `validate --all-frames`, многопассовый экспорт MP4 за один прогон, 2×2 `--quad-view`, `diff`, портретный и 11-шотовый `4×3` контакт-листы, детерминизм `--jobs` и `--cpu-raster`, `h264_nvenc` + fallback, `--guides`, MP4 через `ffprobe` и SHA-256).
+- **Тесты:** `cargo test` (`73` unit-теста + `43` пиксельных/интеграционных теста в [tests/pixel_regression/](tests/pixel_regression/main.rs): центроиды геометрии, загрузка `.glb`/иерархия/зеркальные нормали/DAG+индекс DoS/эмиссия+средний цвет PNG/Draco/песочница/`inspect-glb`, паритет GPU↔CPU по всем 7 пассам с Phong-светом, сглаженными нормалями, барицентрическим `wire` и силуэтным `edge`, тени в цвет грунта с сеткой на произвольном `ground_y`, `OcclusionProbe`, песочный `include()`, `validate --shader` ABI и сдвиг строк ошибок, `PostParams` keyframes, `postprod` PNG/3-pass bloom/копирование аудио/`--no-audio`/`--still`, параллельный `validate --all-frames`, многопассовый экспорт MP4 за один прогон, 2×2 `--quad-view`, `diff`, портретный и 11-шотовый `4×3` контакт-листы, детерминизм `--jobs` и `--cpu-raster`, `h264_nvenc` + fallback, `--guides`, MP4 через `ffprobe` и SHA-256).
 - **Документация и планы:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — карта модулей, схема потока данных, инварианты GPU/CPU и инструкции по расширению.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — стресс-тест на 11 шотов и замеры `v0.3.1`.
