@@ -59,8 +59,22 @@ impl ReadbackRing {
         Self::new_with_layout(device, width, height + height / 2)
     }
 
+    /// Tightly-packed NV12 ring fed by `copy_buffer_to_buffer` (no 256-byte row padding).
+    pub(super) fn new_nv12_packed(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::new_with_exact_layout(device, width, width, height + height / 2)
+    }
+
     fn new_with_layout(device: &wgpu::Device, unpadded_bpr: u32, rows: u32) -> Self {
         let padded_bpr = padded_bytes_per_row_raw(unpadded_bpr);
+        Self::new_with_exact_layout(device, unpadded_bpr, padded_bpr, rows)
+    }
+
+    fn new_with_exact_layout(
+        device: &wgpu::Device,
+        unpadded_bpr: u32,
+        padded_bpr: u32,
+        rows: u32,
+    ) -> Self {
         let staging_size = (padded_bpr as u64) * (rows as u64);
 
         let slots = std::array::from_fn(|i| {

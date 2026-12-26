@@ -1,283 +1,32 @@
-use anyhow::{Context, Result, bail};
+mod helpers;
+
+use anyhow::{Result, bail};
 use fast_image_resize::Resizer;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::cli::{PostprodArgs, SCHEMA_VERSION};
 use crate::gpu::{
-    AdapterReport, FrameConsumer, FrameTag, LutPassConfig, MAX_POSTPROD_PASSES,
-    MaskCompositeConfig, MaskMode, PostPassSpec, PostUniforms, PostprodExtras, PostprodRenderer,
-    WipeMode, load_and_validate_postprod_shader, nv12_to_rgba, prepare_postprod_shader_source,
+    FrameTag, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
+    PostprodExtras, PostprodRenderer, WipeMode, load_and_validate_postprod_shader,
+    prepare_postprod_shader_source,
 };
 use crate::inspect::{
-    ContactSheetCollector, SheetMode, TemporalAuditReport, TemporalAuditor, read_png_rgba,
-    resize_rgba, write_png_rgba,
+    ContactSheetCollector, SheetMode, TemporalAuditor, read_png_rgba, resize_rgba, write_png_rgba,
 };
 use crate::postprod::{CubeLut, PostParams, all_presets, find_preset, srgb_u8_to_luma_u8};
 use crate::sha256::{sha256_bytes, sha256_file};
 use crate::video::{
-    AudioPassthrough, MaskVideoConfig, VideoConfig, VideoPixelFormat, VideoProbeMeta, VideoReader,
-    VideoReaderConfig, VideoWriter, decode_single_frame, find_ffmpeg_ffprobe, probe_input_video,
-    resolve_video_encoder,
+    AudioPassthrough, MaskVideoConfig, VideoConfig, VideoReader, VideoReaderConfig, VideoWriter,
+    decode_single_frame, find_ffmpeg_ffprobe, probe_input_video, resolve_video_encoder,
 };
 
-use super::{check_no_overwrite, sidecar_path, validate_resolution, write_file_atomic};
-
-#[derive(Serialize)]
-struct PostprodReport {
-    schema_version: u32,
-    ok: bool,
-    input: String,
-    input_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    preset: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mask: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mask_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lut: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lut_mix: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wipe: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    show_mask: Option<bool>,
-    shaders: Vec<String>,
-    shader_sha256s: Vec<String>,
-    pass_count: usize,
-    width: u32,
-    height: u32,
-    fps: f64,
-    start_frame: usize,
-    frame_count: usize,
-    zero_copy_readback: bool,
-    audio_copied: bool,
-    encoder: Option<String>,
-    adapter: AdapterReport,
-    video_path: Option<String>,
-    video_sha256: Option<String>,
-    still_path: Option<String>,
-    contact_sheet_path: Option<String>,
-    manifest_path: Option<String>,
-    video: Option<VideoProbeMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    audit: Option<TemporalAuditReport>,
-    elapsed_seconds: f64,
-}
-
-struct SingleFrameSink {
-    out: Option<Vec<u8>>,
-    frame_bytes: usize,
-}
-
-impl FrameConsumer for SingleFrameSink {
-    fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
-        Vec::with_capacity(self.frame_bytes)
-    }
-
-    fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> Result<()> {
-        self.out = Some(buf);
-        Ok(())
-    }
-}
-
-struct PostVideoSink {
-    writer: Option<VideoWriter>,
-    sheet: Option<ContactSheetCollector>,
-    audit: Option<TemporalAuditor>,
-    local_buf: Option<Vec<u8>>,
-    scratch_rgba: Vec<u8>,
-    pixel_format: VideoPixelFormat,
-    width: u32,
-    height: u32,
-    frame_bytes: usize,
-    fps_u32: u32,
-}
-
-impl FrameConsumer for PostVideoSink {
-    fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
-        if let Some(ref w) = self.writer {
-            return w.take_buffer();
-        }
-        self.local_buf
-            .take()
-            .unwrap_or_else(|| Vec::with_capacity(self.frame_bytes))
-    }
-
-    fn on_frame(&mut self, tag: FrameTag, buf: Vec<u8>) -> Result<()> {
-        if self.pixel_format == VideoPixelFormat::Nv12 {
-            let need_sheet = self.sheet.as_ref().is_some_and(|s| s.wants(tag.frame_idx));
-            if need_sheet {
-                nv12_to_rgba(self.width, self.height, &buf, &mut self.scratch_rgba);
-                if let Some(ref mut s) = self.sheet {
-                    s.capture(tag.frame_idx, &self.scratch_rgba, 1, self.fps_u32, 0.0)?;
-                }
-            }
-            if let Some(ref mut a) = self.audit {
-                a.capture_nv12(tag.frame_idx, tag.shot_num, &buf);
-            }
-        } else {
-            if let Some(ref mut s) = self.sheet {
-                s.capture(tag.frame_idx, &buf, 1, self.fps_u32, 0.0)?;
-            }
-            if let Some(ref mut a) = self.audit {
-                a.capture(tag.frame_idx, tag.shot_num, &buf);
-            }
-        }
-        if let Some(ref mut w) = self.writer {
-            w.send_frame(buf)?;
-        } else {
-            self.local_buf = Some(buf);
-        }
-        Ok(())
-    }
-}
-
-fn resolve_post_dims(
-    src_w: u32,
-    src_h: u32,
-    req_w: Option<u32>,
-    req_h: Option<u32>,
-    draft: bool,
-    for_video: bool,
-) -> (u32, u32) {
-    let even = |v: u32| {
-        if for_video {
-            (v.max(2) + 1) & !1
-        } else {
-            v.max(1)
-        }
-    };
-    match (req_w, req_h) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => {
-            let h = ((src_h as f64) * (w as f64) / (src_w.max(1) as f64)).round() as u32;
-            (w, even(h))
-        }
-        (None, Some(h)) => {
-            let w = ((src_w as f64) * (h as f64) / (src_h.max(1) as f64)).round() as u32;
-            (even(w), h)
-        }
-        (None, None) if draft && src_w.max(src_h) > 960 => {
-            if src_w >= src_h {
-                let h = ((src_h as f64) * 960.0 / (src_w as f64)).round() as u32;
-                (960, even(h))
-            } else {
-                let w = ((src_w as f64) * 960.0 / (src_h as f64)).round() as u32;
-                (even(w), 960)
-            }
-        }
-        (None, None) => (src_w, src_h),
-    }
-}
-
-fn build_post_uniforms(
-    width: u32,
-    height: u32,
-    frame_idx: usize,
-    fps: f64,
-    duration_s: f64,
-    params: &PostParams,
-) -> PostUniforms {
-    let time_s = frame_idx as f64 / fps.max(1e-6);
-    PostUniforms {
-        resolution: [
-            width as f32,
-            height as f32,
-            1.0 / width.max(1) as f32,
-            1.0 / height.max(1) as f32,
-        ],
-        time: [
-            time_s as f32,
-            frame_idx as f32,
-            fps as f32,
-            duration_s as f32,
-        ],
-        params: params.eval(frame_idx, time_s, fps),
-    }
-}
-
-fn write_manifest(path: &Path, report: &PostprodReport) -> Result<()> {
-    let json = serde_json::to_string_pretty(report)?;
-    write_file_atomic(path, |tmp| {
-        std::fs::write(tmp, json.as_bytes())
-            .with_context(|| format!("failed to write postprod manifest {}", path.display()))
-    })
-}
-
-fn emit_report(report: &PostprodReport, json: bool) {
-    if json {
-        if let Ok(s) = serde_json::to_string_pretty(report) {
-            println!("{s}");
-        }
-        return;
-    }
-    println!(
-        "{} | {}x{} | {} pass(es) | {} frame(s) | {:.2}s | zero_copy={} | audio_copied={}",
-        report.adapter.name,
-        report.width,
-        report.height,
-        report.pass_count,
-        report.frame_count,
-        report.elapsed_seconds,
-        report.zero_copy_readback,
-        report.audio_copied
-    );
-    if let Some(ref p) = report.preset {
-        println!("  preset: {p}");
-    }
-    if let Some(ref enc) = report.encoder {
-        println!("  enc:   {enc}");
-    }
-    if let Some(ref p) = report.video_path {
-        println!("  video: {p}");
-    }
-    if let Some(ref p) = report.still_path {
-        println!("  still: {p}");
-    }
-    if let Some(ref p) = report.contact_sheet_path {
-        println!("  sheet: {p}");
-    }
-    if let Some(ref audit) = report.audit {
-        for flag in &audit.review_flags {
-            println!(
-                "  audit [{}]: shot {:02} ({}) — {}",
-                flag.kind, flag.shot, flag.name, flag.message
-            );
-        }
-    }
-}
-
-fn is_png_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-}
-
-fn load_png_mask_gray(path: &Path, target_w: u32, target_h: u32, invert: bool) -> Result<Vec<u8>> {
-    let (mw, mh, rgba) = read_png_rgba(path)?;
-    let sized = if (mw, mh) != (target_w, target_h) {
-        let mut resizer = Resizer::new();
-        resize_rgba(&mut resizer, mw, mh, &rgba, target_w, target_h)?
-    } else {
-        rgba
-    };
-    let mut out = Vec::with_capacity((target_w as usize) * (target_h as usize));
-    for px in sized.as_chunks::<4>().0 {
-        let g = srgb_u8_to_luma_u8(px[0], px[1], px[2]);
-        out.push(if invert { 255 - g } else { g });
-    }
-    Ok(out)
-}
-
-fn pack_mask_alpha(rgba: &mut [u8], mask_gray: &[u8]) {
-    for (px, &m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask_gray.iter()) {
-        px[3] = m;
-    }
-}
+use super::{check_no_overwrite, sidecar_path, validate_resolution};
+use helpers::{
+    PostVideoSink, PostprodReport, SingleFrameSink, build_post_uniforms, emit_report, is_png_path,
+    load_png_mask_gray, pack_mask_alpha, resolve_post_dims, write_manifest,
+};
 
 pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     let started = Instant::now();
@@ -733,9 +482,9 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     let zero_copy = renderer.is_zero_copy_readback();
     let pixel_format = renderer.pixel_format();
 
-    let static_mask_gray = if mask_is_png {
+    let static_mask_gray = if mask_is_png && let Some(mask_path) = args.mask.as_deref() {
         Some(load_png_mask_gray(
-            args.mask.as_deref().expect("mask path present"),
+            mask_path,
             width,
             height,
             args.mask_invert,

@@ -1,9 +1,25 @@
 use super::pipeline::create_target_texture;
-use super::probe::NV12_WGSL;
+use super::probe::{NV12_PACK_WGSL, NV12_WGSL};
+use super::readback::ReadbackRing;
+
+pub(crate) fn supports_nv12_packed(adapter: &wgpu::Adapter, width: u32, height: u32) -> bool {
+    cfg!(target_endian = "little")
+        && width > 0
+        && height > 0
+        && width.is_multiple_of(4)
+        && height.is_multiple_of(2)
+        && adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+}
 
 pub(crate) fn supports_nv12(adapter: &wgpu::Adapter, width: u32, height: u32) -> bool {
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) || width == 0 || height == 0 {
         return false;
+    }
+    if supports_nv12_packed(adapter, width, height) {
+        return true;
     }
     let usages = adapter
         .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
@@ -11,17 +27,129 @@ pub(crate) fn supports_nv12(adapter: &wgpu::Adapter, width: u32, height: u32) ->
     usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
 }
 
+enum Nv12Backend {
+    PackedCompute {
+        pipeline: wgpu::ComputePipeline,
+        packed_buf: wgpu::Buffer,
+        packed_bytes: u64,
+        dispatch_x: u32,
+        dispatch_y: u32,
+    },
+    RenderR8 {
+        pipeline: wgpu::RenderPipeline,
+        nv12_tex: wgpu::Texture,
+        nv12_view: wgpu::TextureView,
+    },
+}
+
 pub(crate) struct Nv12Converter {
     bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    nv12_tex: wgpu::Texture,
-    nv12_view: wgpu::TextureView,
+    backend: Nv12Backend,
     width: u32,
     nv12_height: u32,
 }
 
 impl Nv12Converter {
-    pub(crate) fn new(
+    pub(crate) fn new_for_adapter(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        if supports_nv12_packed(adapter, width, height) {
+            Self::new_packed(device, width, height, cache)
+        } else {
+            Self::new_render_r8(device, width, height, cache)
+        }
+    }
+
+    pub(crate) fn make_readback_ring(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> ReadbackRing {
+        match self.backend {
+            Nv12Backend::PackedCompute { .. } => {
+                ReadbackRing::new_nv12_packed(device, width, height)
+            }
+            Nv12Backend::RenderR8 { .. } => ReadbackRing::new_nv12(device, width, height),
+        }
+    }
+
+    fn new_packed(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let nv12_height = height + height / 2;
+        let packed_bytes = (width as u64) * (nv12_height as u64);
+        let packed_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nv12-packed-buf"),
+            size: packed_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nv12_pack.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(NV12_PACK_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nv12-pack-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nv12-pack-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nv12-pack-pipeline"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("cs_nv12_pack"),
+            compilation_options: Default::default(),
+            cache,
+        });
+        let w_div4 = width / 4;
+        Self {
+            bgl,
+            backend: Nv12Backend::PackedCompute {
+                pipeline,
+                packed_buf,
+                packed_bytes,
+                dispatch_x: w_div4.div_ceil(16),
+                dispatch_y: nv12_height.div_ceil(16),
+            },
+            width,
+            nv12_height,
+        }
+    }
+
+    fn new_render_r8(
         device: &wgpu::Device,
         width: u32,
         height: u32,
@@ -94,9 +222,11 @@ impl Nv12Converter {
         let nv12_view = nv12_tex.create_view(&Default::default());
         Self {
             bgl,
-            pipeline,
-            nv12_tex,
-            nv12_view,
+            backend: Nv12Backend::RenderR8 {
+                pipeline,
+                nv12_tex,
+                nv12_view,
+            },
             width,
             nv12_height,
         }
@@ -108,14 +238,32 @@ impl Nv12Converter {
         src_view: &wgpu::TextureView,
         label: &str,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(src_view),
-            }],
-        })
+        match &self.backend {
+            Nv12Backend::PackedCompute { packed_buf, .. } => {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: packed_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            }
+            Nv12Backend::RenderR8 { .. } => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                }],
+            }),
+        }
     }
 
     pub(crate) fn encode_and_copy(
@@ -125,48 +273,74 @@ impl Nv12Converter {
         staging_buf: &wgpu::Buffer,
         padded_bpr: u32,
     ) {
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nv12-pack-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.nv12_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
+        match &self.backend {
+            Nv12Backend::PackedCompute {
+                pipeline,
+                packed_buf,
+                packed_bytes,
+                dispatch_x,
+                dispatch_y,
+            } => {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("nv12-pack-compute"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, src_bg, &[]);
+                    pass.dispatch_workgroups(*dispatch_x, *dispatch_y, 1);
+                }
+                encoder.copy_buffer_to_buffer(packed_buf, 0, staging_buf, 0, *packed_bytes);
+            }
+            Nv12Backend::RenderR8 {
+                pipeline,
+                nv12_tex,
+                nv12_view,
+            } => {
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("nv12-pack-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: nv12_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, src_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: nv12_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, src_bg, &[]);
-            pass.draw(0..3, 0..1);
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging_buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(self.nv12_height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: self.width,
+                        height: self.nv12_height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.nv12_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: staging_buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(self.nv12_height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.nv12_height,
-                depth_or_array_layers: 1,
-            },
-        );
     }
 }
 

@@ -2,14 +2,19 @@
 
 mod audio;
 mod color;
+mod keyframes;
 mod lut;
 mod params;
 mod presets;
+mod track;
 
-pub use audio::{
-    AudioBand, AudioKeysConfig, analyze_pcm_stream, build_params_json, simplify_keyframes_rdp,
-};
+pub use audio::{AudioBand, AudioKeysConfig, analyze_pcm_stream, build_params_json};
 pub use color::{SampleBox, SampleReport, sample_rgba_region, srgb_u8_to_luma_u8};
+pub use keyframes::simplify_keyframes_rdp;
 pub use lut::{CubeLut, LutSpace};
 pub use params::PostParams;
 pub use presets::{PostPreset, all_presets, find_preset, search_presets};
+pub use track::{
+    GrayPyramid, LkScratch, TemplatePatch, TrackConfig, build_track_params_json, reacquire_point,
+    track_pair_fb_with_scratch,
+};

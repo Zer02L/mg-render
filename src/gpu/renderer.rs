@@ -463,17 +463,22 @@ impl HeadlessRenderer {
             )
         });
 
-        let (nv12, nv12_bg_color, pixel_format, readback) = if prefer_nv12
-            && supports_nv12(&ctx.adapter, width, height)
-        {
-            let conv = Nv12Converter::new(&ctx.device, width, height, ctx.pipeline_cache.as_ref());
-            let bg = conv.make_bind_group(&ctx.device, &targets.color_view, "nv12-bg-color");
-            let ring = ReadbackRing::new_nv12(&ctx.device, width, height);
-            (Some(conv), Some(bg), VideoPixelFormat::Nv12, ring)
-        } else {
-            let ring = ReadbackRing::new(&ctx.device, width, height);
-            (None, None, VideoPixelFormat::Rgba, ring)
-        };
+        let (nv12, nv12_bg_color, pixel_format, readback) =
+            if prefer_nv12 && supports_nv12(&ctx.adapter, width, height) {
+                let conv = Nv12Converter::new_for_adapter(
+                    &ctx.adapter,
+                    &ctx.device,
+                    width,
+                    height,
+                    ctx.pipeline_cache.as_ref(),
+                );
+                let bg = conv.make_bind_group(&ctx.device, &targets.color_view, "nv12-bg-color");
+                let ring = conv.make_readback_ring(&ctx.device, width, height);
+                (Some(conv), Some(bg), VideoPixelFormat::Nv12, ring)
+            } else {
+                let ring = ReadbackRing::new(&ctx.device, width, height);
+                (None, None, VideoPixelFormat::Rgba, ring)
+            };
 
         ctx.save_pipeline_cache();
 
@@ -913,10 +918,19 @@ impl HeadlessRenderer {
         }
 
         // Apply 4x MSAA only to visual passes (guide, clean, wire); keep depth/matte/normal/edge crisp 1x.
-        let use_msaa = self.msaa_count == 4
-            && uniforms.settings[0] <= 1
-            && self.msaa_color_view.is_some()
-            && self.msaa_depth_view.is_some();
+        let msaa_bundle = if self.msaa_count == 4 && uniforms.settings[0] <= 1 {
+            match (
+                self.msaa_color_view.as_ref(),
+                self.msaa_depth_view.as_ref(),
+                self.pipelines_msaa.as_ref(),
+            ) {
+                (Some(cv), Some(dv), Some(pls)) => Some((cv, dv, pls)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let use_msaa = msaa_bundle.is_some();
 
         let mut encoder = self
             .ctx
@@ -926,15 +940,9 @@ impl HeadlessRenderer {
             });
 
         {
-            let (color_view, resolve_target, depth_view, pls) = if use_msaa {
-                (
-                    self.msaa_color_view.as_ref().expect("msaa color"),
-                    Some(&self.color_view),
-                    self.msaa_depth_view.as_ref().expect("msaa depth"),
-                    self.pipelines_msaa.as_ref().expect("msaa pipelines"),
-                )
-            } else {
-                (&self.color_view, None, &self.depth_view, &self.pipelines_1x)
+            let (color_view, resolve_target, depth_view, pls) = match msaa_bundle {
+                Some((cv, dv, pls)) => (cv, Some(&self.color_view), dv, pls),
+                None => (&self.color_view, None, &self.depth_view, &self.pipelines_1x),
             };
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

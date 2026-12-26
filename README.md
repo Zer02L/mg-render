@@ -4,7 +4,7 @@
 
 Headless, cross-platform 3D motion-guide & WGSL post-production renderer for AI agents — built with **Rust**, **`wgpu`**, and **Luau** (`v1.0.0`).
 
-`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, 7 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`), and custom multi-pass WGSL `postprod` shader graphs locally in a single **`8.7 MiB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
+`mg-render` lets an AI coding agent block scenes, lock camera trajectories, lens feel, exact frame counts, hard cuts, 7 control passes (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`, `edge`), and custom multi-pass WGSL `postprod` shader graphs locally in a single **`10.0 MiB`** binary — with no Python, no C++ compiler, and no browser runtime required — before spending credits on paid AI video generation models.
 
 ---
 
@@ -26,7 +26,7 @@ Measured on NixOS (x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.1 — f
 
 | Workload | Result |
 | --- | --- |
-| Release binary size (thin LTO, stripped, `v0.4.0`) | **`8.7 MiB`** (`9,108,720 B`) |
+| Release binary size (thin LTO, stripped) | **`10.0 MiB`** (`10,462,384 B`) |
 | `validate --json` (11 shots, occlusion probe, `suggested_depth_range`) | **`19.37 ms`** |
 | `validate --all-frames` (528f) | `48.10 ms` (`--jobs 1`) → **`18.60 ms`** (`--jobs 4`, **`2.59×`**) |
 | `glb_showcase.luau --draft --contact-sheet` (96f, `.glb` + instancing) | **`0.73 s`** |
@@ -41,7 +41,7 @@ Measured on NixOS (x86_64), NVIDIA GeForce RTX 3060 (Vulkan), FFmpeg 9.0.1 — f
 
 | Dimension | `mg-render` (this repo) | [`cth9191/cpp-motion-guide`](https://github.com/cth9191/cpp-motion-guide) | Three.js (headless browser) | Blender / Headless Blender (`blender -b`) |
 | --- | --- | --- | --- | --- |
-| **Runtime & install footprint** | Single **`8.7 MiB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
+| **Runtime & install footprint** | Single **`10.0 MiB`** binary (+ optional `ffmpeg`/`ffprobe` for MP4) | Python + C++17 toolchain (Xcode/Clang or MSVC) + `ffmpeg` | Node/npm + `three` + headless Chromium / Playwright (`~200–400 MB+`) + `ffmpeg` | Full Blender install (`~300 MB–1 GB+`), bundled Python, heavy GPU/OS deps |
 | **Platform / GPU backends** | Single `wgpu` backend (Vulkan/Metal/D3D12) + pure-Rust CPU fallback | Separate native Metal (macOS) & D3D11 (Windows) backends; Linux secondary | WebGL/WebGPU inside Chromium (SwiftShader software fallback can be fragile headless) | OpenGL/Vulkan (`EEVEE`) and `Cycles` (CPU/CUDA/HIP/Metal/OptiX) |
 | **Scene authoring language** | Sandboxed **Luau** (`{ fps, shots }` + procedural functions) | **C++17** compiled per scene | **JS / TypeScript** (best-known syntax for LLMs, rich ecosystem) | **Python (`bpy`)** (steep API churn across versions, stateful scene graph) |
 | **LLM authoring friction** | Low–medium (`~=` vs `!=`, 1-based arrays, `local`; mitigated by hints & docs) | Low–medium (C++ syntax familiar, but boilerplate/headers/compiler errors add churn) | Very low (native JS/TS, huge training corpus) | Medium–high (`bpy` ops/context errors, version-specific API differences) |
@@ -185,6 +185,9 @@ Full API reference (primitives, frames, colors, `catmull_rom`, `cam_orbit`, `cam
 | `mg-render render <scene> [flags]` | Render MP4(s) and/or PNG inspection artifacts. |
 | `mg-render postprod <input> [--preset <name>] [--shader <fx.wgsl>] [...]` | Apply a built-in preset and/or `1..=8` custom WGSL post-processing passes over video (with audio passthrough & temporal `audit`) or PNG input, with keyframed/override `--params`, `--draft`, `--still`, and `--contact-sheet`. |
 | `mg-render presets [--find <q> \| --tag <t> \| --show <name> \| --extract <name>]` | Search, inspect (`signature`/`optics`/`risk`/`check`/`bypass`), or extract editable WGSL presets and default `params.json`. |
+| `mg-render sample <input> --at <x,y> \| --box <x,y,w,h> [--frame N] [--json]` | Sample average RGB/OKLab/OKLCH color from a video frame or PNG for `selective-recolor` and grading. |
+| `mg-render audio-keys <input> --out <params.json> [--band all\|bass\|mid\|high\|overall] [--slot paramsN] [--json]` | Analyze an audio track into 3-band RDP-simplified keyframed `params.json` for `postprod`. |
+| `mg-render track <input> --point <x,y> --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | Track a 2D point via pyramidal Lucas–Kanade (with FB + ZNCC drift checks and re-acquire) into `PostParams` keyframes. |
 
 Key `render` flags:
 - `--draft` (`960×540`, zero-copy 256 B row alignment, fast encode, auto contact sheet)
@@ -207,6 +210,7 @@ Key `render` flags:
 
 - **Agent skill & prompt templates:**
   - [skill/SKILL.md](skill/SKILL.md) — 5-step execution workflow and LLM Luau gotchas.
+  - [skills/](skills/) — specialized companion skills (`mg-camera-continuity`, `mg-geometry-safety`, `mg-lookdev-postprod`, `mg-scene-qa`).
   - [skill/references/workflow.md](skill/references/workflow.md) — copy-paste `shot-list`, greybox limitations, lookdev reference prompts, and 7-section video-model handoff template (with exact `matte` color legend).
   - [skill/references/luau-api.md](skill/references/luau-api.md) — concise Luau API cheat-sheet.
 - **Included examples:**
@@ -215,7 +219,7 @@ Key `render` flags:
   - [examples/courier_run.luau](examples/courier_run.luau) — 11-shot, 528-frame (`22.0 s @ 24 fps`) benchmark film.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2-shot `.glb` convoy + instanced bollards demo using [examples/assets/rover.glb](examples/assets/rover.glb).
   - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-pass ping-pong bloom graph (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`), and keyframed `bloom_params.json`.
-- **Tests:** Run `cargo test` (`39` unit tests + `27` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, `PostParams` keyframes, `postprod` PNG/3-pass bloom/audio passthrough/`--no-audio`/`--still`, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and MP4 `ffprobe`/SHA-256 verification).
+- **Tests:** Run `cargo test` (`69` unit tests + `38` pixel/integration tests in [tests/pixel_regression/](tests/pixel_regression/main.rs) covering geometric centroids, `.glb` loading/hierarchy/mirrored normals/DAG+index DoS/emissive+PNG avg color/Draco/sandbox/`inspect-glb`, instanced 7-pass GPU-vs-CPU parity with per-fragment Phong + smooth normals + barycentric `wire` + silhouette `edge`, ground-tinted shadows preserving grid on custom `ground_y`, `OcclusionProbe`, sandboxed `include()`, `validate --shader` ABI & user-relative line errors, `PostParams` keyframes, `postprod` PNG/3-pass bloom/audio passthrough/`--no-audio`/`--still`, parallel `validate --all-frames`, single-run multi-pass MP4 export, 2×2 `--quad-view`, `diff`, portrait & 11-shot `4×3` contact sheets, parallel `--jobs` and `--cpu-raster` determinism, `h264_nvenc` + fallback, `--guides`, and MP4 `ffprobe`/SHA-256 verification).
 - **Project docs:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map, dataflow diagram, GPU/CPU invariants, and extension recipes.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 11-shot stress test & `v0.3.1` numbers.

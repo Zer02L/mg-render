@@ -55,8 +55,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo run -- doctor --json
+          cargo run -- presets --json > /dev/null
           cargo run -- validate examples/starter.luau --json
           cargo run -- validate --shader examples/shaders/grade.wgsl --json
+          cargo run -- render examples/starter.luau --cpu-raster --still 0 --no-video --out /tmp/ci-smoke.mp4 --force --json > /dev/null
+          cargo run -- sample /tmp/ci-smoke.f0000.png --at 10,10 --json > /dev/null
+          rm -f /tmp/ci-smoke.f0000.png /tmp/ci-smoke.json
+
+      - name: Release binary size check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release
+          ls -lh target/release/mg-render
+          SIZE=$(wc -c < target/release/mg-render)
+          echo "Release binary bytes: $SIZE"
+          test "$SIZE" -lt 15728640
 
   nix-flake-check:
     name: Nix Flake Check

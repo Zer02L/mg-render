@@ -6,4 +6,5 @@ mod parity;
 mod passes;
 mod postprod;
 mod shadows;
+mod track;
 mod video;

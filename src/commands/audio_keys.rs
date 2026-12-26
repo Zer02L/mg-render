@@ -9,7 +9,7 @@ use crate::postprod::{
 };
 use crate::video::{find_ffmpeg_ffprobe, probe_audio_media, spawn_stderr_reader};
 
-use super::{check_no_overwrite, write_file_atomic};
+use super::{check_no_overwrite, parse_slot_index, write_file_atomic};
 
 const AUDIO_SAMPLE_RATE: u32 = 44100;
 
@@ -30,20 +30,6 @@ struct AudioKeysReport {
     compression_ratio: f64,
     audio_start_time: f64,
     example_command: String,
-}
-
-fn parse_slot_index(slot: &str) -> Result<usize> {
-    match slot {
-        "params0" => Ok(0),
-        "params1" => Ok(1),
-        "params2" => Ok(2),
-        "params3" => Ok(3),
-        "params4" => Ok(4),
-        "params5" => Ok(5),
-        "params6" => Ok(6),
-        "params7" => Ok(7),
-        other => bail!("invalid --slot {other:?}; expected params0..params7"),
-    }
 }
 
 fn band_name(band: AudioBand) -> &'static str {

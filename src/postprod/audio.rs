@@ -278,71 +278,6 @@ pub fn analyze_pcm_stream(reader: &mut impl Read, cfg: &AudioKeysConfig) -> Resu
     })
 }
 
-fn rdp_recurse(
-    frames: &[usize],
-    values: &[[f32; 4]],
-    start: usize,
-    end: usize,
-    eps: f32,
-    keep: &mut [bool],
-) {
-    if end <= start + 1 {
-        return;
-    }
-    let f0 = frames[start] as f64;
-    let f1 = frames[end] as f64;
-    let span = (f1 - f0).max(1e-9);
-    let v0 = values[start];
-    let v1 = values[end];
-
-    let mut max_err = -1.0_f32;
-    let mut split_idx = start;
-    for i in (start + 1)..end {
-        let u = ((frames[i] as f64 - f0) / span) as f32;
-        let vi = values[i];
-        let mut err = 0.0_f32;
-        for ch in 0..4 {
-            let interp = v0[ch] + (v1[ch] - v0[ch]) * u;
-            err = err.max((vi[ch] - interp).abs());
-        }
-        if err > max_err {
-            max_err = err;
-            split_idx = i;
-        }
-    }
-    if max_err > eps && split_idx > start && split_idx < end {
-        keep[split_idx] = true;
-        rdp_recurse(frames, values, start, split_idx, eps, keep);
-        rdp_recurse(frames, values, split_idx, end, eps, keep);
-    }
-}
-
-/// Multi-channel Ramer–Douglas–Peucker simplification using max L∞ error across all 4 bands.
-pub fn simplify_keyframes_rdp(
-    frames: &[usize],
-    values: &[[f32; 4]],
-    eps: f32,
-) -> Vec<(usize, [f32; 4])> {
-    let n = frames.len().min(values.len());
-    if n == 0 {
-        return Vec::new();
-    }
-    if n <= 2 || eps <= 0.0 {
-        return (0..n).map(|i| (frames[i], values[i])).collect();
-    }
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    rdp_recurse(frames, values, 0, n - 1, eps, &mut keep);
-    let mut out = Vec::new();
-    for i in 0..n {
-        if keep[i] {
-            out.push((frames[i], values[i]));
-        }
-    }
-    out
-}
-
 fn round4(v: f32) -> f32 {
     (v * 10000.0).round() / 10000.0
 }
@@ -396,6 +331,7 @@ pub fn build_params_json(
 mod tests {
     use super::*;
     use crate::postprod::PostParams;
+    use crate::postprod::keyframes::simplify_keyframes_rdp;
     use std::io::Cursor;
 
     fn sine_pcm(freq_hz: f64, sr: u32, duration_s: f64, amp: f32) -> Vec<u8> {

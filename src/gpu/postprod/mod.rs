@@ -1,10 +1,13 @@
-use anyhow::{Result, bail};
-use bytemuck::{Pod, Zeroable};
-use clap::ValueEnum;
-use std::num::NonZeroU64;
+mod types;
 
-use crate::postprod::{CubeLut, LutSpace};
+pub use types::{
+    LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
+    PostprodExtras, WipeMode,
+};
+
+use crate::postprod::LutSpace;
 use crate::video::VideoPixelFormat;
+use anyhow::{Context, Result, bail};
 
 use super::context::GpuContext;
 use super::nv12::{Nv12Converter, supports_nv12};
@@ -12,142 +15,11 @@ use super::pipeline::create_target_texture;
 use super::probe::AdapterReport;
 use super::readback::{FrameConsumer, FrameTag, RING_SIZE, ReadbackRing};
 use super::shader_abi::{POST_UNIFORMS_SIZE, POSTPROD_VS_WGSL, PostUniforms};
-
-pub const MAX_POSTPROD_PASSES: usize = 8;
-
-const POST_LUT_WGSL: &str = include_str!("../shader/post_lut.wgsl");
-const POST_MASK_COMPOSITE_WGSL: &str = include_str!("../shader/post_mask_composite.wgsl");
-const POST_WIPE_WGSL: &str = include_str!("../shader/post_wipe.wgsl");
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum MaskMode {
-    #[default]
-    Auto,
-    Composite,
-    Shader,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum WipeMode {
-    Static(f32),
-    Sweep,
-}
-
-impl WipeMode {
-    pub fn parse(s: &str) -> Result<Self> {
-        let trimmed = s.trim();
-        if trimmed.eq_ignore_ascii_case("sweep") {
-            return Ok(Self::Sweep);
-        }
-        let x: f32 = trimmed.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "invalid --wipe value {trimmed:?}; expected \"sweep\" or a float in 0..=1"
-            )
-        })?;
-        if !x.is_finite() || !(0.0..=1.0).contains(&x) {
-            bail!("--wipe split position must be in 0.0..=1.0 (got {x})");
-        }
-        Ok(Self::Static(x))
-    }
-
-    pub fn split_x(self, clip_frame_idx: usize, total_frames: usize) -> f32 {
-        match self {
-            Self::Static(x) => x,
-            Self::Sweep => {
-                if total_frames <= 1 {
-                    0.5
-                } else {
-                    let u = clip_frame_idx as f32 / (total_frames - 1) as f32;
-                    0.5 - 0.4 * (std::f32::consts::TAU * u).cos()
-                }
-            }
-        }
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Static(x) => format!("{x:.3}"),
-            Self::Sweep => "sweep".to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct LutPassConfig {
-    pub lut: CubeLut,
-    pub mix: f32,
-    pub space: LutSpace,
-}
-
-#[derive(Copy, Clone, Debug)]
-pub struct MaskCompositeConfig {
-    pub feather_px: f32,
-    pub show_mask: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PostprodExtras {
-    pub lut: Option<LutPassConfig>,
-    pub mask_composite: Option<MaskCompositeConfig>,
-    pub wipe: Option<WipeMode>,
-}
-
-impl PostprodExtras {
-    pub fn pass_count(&self) -> usize {
-        usize::from(self.lut.is_some())
-            + usize::from(self.mask_composite.is_some())
-            + usize::from(self.wipe.is_some())
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct LutUniforms {
-    domain_min_size: [f32; 4],
-    domain_max_mix: [f32; 4],
-    flags: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct MaskUniforms {
-    resolution: [f32; 4],
-    params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct WipeUniforms {
-    resolution: [f32; 4],
-    params: [f32; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<LutUniforms>() == 48);
-const _: () = assert!(std::mem::size_of::<MaskUniforms>() == 32);
-const _: () = assert!(std::mem::size_of::<WipeUniforms>() == 32);
-
-/// Specification for one fullscreen fragment pass inside `PostprodRenderer`.
-#[derive(Clone, Debug)]
-pub struct PostPassSpec {
-    pub wgsl: String,
-    pub uses_orig_tex: bool,
-    pub scale_div: u32,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum TexId {
-    Orig,
-    PingFull,
-    PongFull,
-    PingHalf,
-    PongHalf,
-}
-
-struct PostPass {
-    pipeline: wgpu::RenderPipeline,
-    dst: TexId,
-    bgs: [wgpu::BindGroup; RING_SIZE],
-}
+use types::{
+    LutUniforms, MaskUniforms, POST_LUT_WGSL, POST_MASK_COMPOSITE_WGSL, POST_WIPE_WGSL, PostPass,
+    TexId, WipeUniforms, make_aux_orig_bgl, make_fullscreen_pipeline, make_lut_bgl, make_pass_bg,
+    make_post_bgl,
+};
 
 /// Multi-pass GPU fullscreen post-production renderer using full/half-res ping-pong
 /// `Rgba8Unorm` targets, optional GPU NV12 packing, and triple-buffered rings.
@@ -178,250 +50,6 @@ pub struct PostprodRenderer {
     nv12_bg_final: Option<wgpu::BindGroup>,
 
     readback: ReadbackRing,
-}
-
-fn make_lut_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("postprod-lut-bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<LutUniforms>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
-}
-
-fn make_aux_orig_bgl(
-    device: &wgpu::Device,
-    uniform_bytes: u64,
-    label: &str,
-) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(uniform_bytes),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
-}
-
-fn make_fullscreen_pipeline(
-    device: &wgpu::Device,
-    vs_module: &wgpu::ShaderModule,
-    wgsl: &str,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
-    cache: Option<&wgpu::PipelineCache>,
-    label: &str,
-) -> wgpu::RenderPipeline {
-    let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&format!("{label}-fs")),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: vs_module,
-            entry_point: Some("vs_post"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &fs_module,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState {
-            count: 1,
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache,
-    })
-}
-
-fn make_post_bgl(device: &wgpu::Device, include_orig: bool) -> wgpu::BindGroupLayout {
-    let mut entries = vec![
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(POST_UNIFORMS_SIZE as u64),
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 2,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        },
-    ];
-    if include_orig {
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 3,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        });
-    }
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(if include_orig {
-            "postprod-bgl-4"
-        } else {
-            "postprod-bgl-3"
-        }),
-        entries: &entries,
-    })
-}
-
-fn make_pass_bg(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
-    src_view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
-    orig_view: Option<&wgpu::TextureView>,
-    label: &str,
-) -> wgpu::BindGroup {
-    if let Some(ov) = orig_view {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(ov),
-                },
-            ],
-        })
-    } else {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
-    }
 }
 
 impl PostprodRenderer {
@@ -565,13 +193,19 @@ impl PostprodRenderer {
         let mut half_flip = false;
         let mut passes = Vec::with_capacity(total_passes);
 
-        let view_for = |id: TexId, slot: usize| -> &wgpu::TextureView {
+        let view_for = |id: TexId, slot: usize| -> Result<&wgpu::TextureView> {
             match id {
-                TexId::Orig => &orig_views[slot],
-                TexId::PingFull => &ping_full_view,
-                TexId::PongFull => &pong_full_view,
-                TexId::PingHalf => &half_targets.as_ref().expect("half targets").2,
-                TexId::PongHalf => &half_targets.as_ref().expect("half targets").3,
+                TexId::Orig => Ok(&orig_views[slot]),
+                TexId::PingFull => Ok(&ping_full_view),
+                TexId::PongFull => Ok(&pong_full_view),
+                TexId::PingHalf => Ok(&half_targets
+                    .as_ref()
+                    .context("half-resolution ping target missing")?
+                    .2),
+                TexId::PongHalf => Ok(&half_targets
+                    .as_ref()
+                    .context("half-resolution pong target missing")?
+                    .3),
             }
         };
 
@@ -606,22 +240,29 @@ impl PostprodRenderer {
             };
 
             let u_ring = if is_half {
-                uniforms_half.as_ref().expect("half uniforms allocated")
+                uniforms_half
+                    .as_ref()
+                    .context("half-resolution uniform ring missing")?
             } else {
                 &uniforms_full
             };
             let bgl = if spec.uses_orig_tex { &bgl4 } else { &bgl3 };
-            let bgs = std::array::from_fn(|i| {
-                make_pass_bg(
+            let mut bgs_vec = Vec::with_capacity(RING_SIZE);
+            for i in 0..RING_SIZE {
+                let src_view = view_for(prev_tex, i)?;
+                bgs_vec.push(make_pass_bg(
                     &ctx.device,
                     bgl,
                     &u_ring[i],
-                    view_for(prev_tex, i),
+                    src_view,
                     &sampler,
                     spec.uses_orig_tex.then_some(&orig_views[i]),
                     &format!("pp-pass{idx}-slot{i}"),
-                )
-            });
+                ));
+            }
+            let bgs: [wgpu::BindGroup; RING_SIZE] = bgs_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("bind group ring size mismatch"))?;
 
             passes.push(PostPass { pipeline, dst, bgs });
             prev_tex = dst;
@@ -719,17 +360,21 @@ impl PostprodRenderer {
                 TexId::PongFull
             };
             full_flip = !full_flip;
-            let bgs = std::array::from_fn(|i| {
-                make_pass_bg(
+            let mut bgs_vec = Vec::with_capacity(RING_SIZE);
+            for i in 0..RING_SIZE {
+                bgs_vec.push(make_pass_bg(
                     &ctx.device,
                     &lut_bgl,
                     &lut_buf,
-                    view_for(prev_tex, i),
+                    view_for(prev_tex, i)?,
                     &sampler,
                     Some(&lut_view),
                     &format!("pp-lut-slot{i}"),
-                )
-            });
+                ));
+            }
+            let bgs: [wgpu::BindGroup; RING_SIZE] = bgs_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("bind group ring size mismatch"))?;
             passes.push(PostPass { pipeline, dst, bgs });
             prev_tex = dst;
         }
@@ -784,22 +429,26 @@ impl PostprodRenderer {
                 TexId::PongFull
             };
             full_flip = !full_flip;
-            let bgs = std::array::from_fn(|i| {
-                make_pass_bg(
+            let mut bgs_vec = Vec::with_capacity(RING_SIZE);
+            for (i, ov) in orig_views.iter().enumerate() {
+                bgs_vec.push(make_pass_bg(
                     &ctx.device,
                     &mask_bgl,
                     &mask_buf,
-                    view_for(prev_tex, i),
+                    view_for(prev_tex, i)?,
                     &sampler,
-                    Some(&orig_views[i]),
+                    Some(ov),
                     &format!("pp-mask-slot{i}"),
-                )
-            });
+                ));
+            }
+            let bgs: [wgpu::BindGroup; RING_SIZE] = bgs_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("bind group ring size mismatch"))?;
             passes.push(PostPass { pipeline, dst, bgs });
             prev_tex = dst;
         }
 
-        let wipe_uniforms = extras.wipe.map(|_| {
+        let wipe_uniforms = if extras.wipe.is_some() {
             let w_bufs: [wgpu::Buffer; RING_SIZE] = std::array::from_fn(|i| {
                 ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("postprod-wipe-uniform-{i}")),
@@ -834,21 +483,27 @@ impl PostprodRenderer {
             } else {
                 TexId::PongFull
             };
-            let bgs = std::array::from_fn(|i| {
-                make_pass_bg(
+            let mut bgs_vec = Vec::with_capacity(RING_SIZE);
+            for i in 0..RING_SIZE {
+                bgs_vec.push(make_pass_bg(
                     &ctx.device,
                     &wipe_bgl,
                     &w_bufs[i],
-                    view_for(prev_tex, i),
+                    view_for(prev_tex, i)?,
                     &sampler,
                     Some(&orig_views[i]),
                     &format!("pp-wipe-slot{i}"),
-                )
-            });
+                ));
+            }
+            let bgs: [wgpu::BindGroup; RING_SIZE] = bgs_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("bind group ring size mismatch"))?;
             passes.push(PostPass { pipeline, dst, bgs });
             prev_tex = dst;
-            w_bufs
-        });
+            Some(w_bufs)
+        } else {
+            None
+        };
 
         let final_is_ping = matches!(prev_tex, TexId::PingFull);
         let final_view = if final_is_ping {
@@ -857,17 +512,22 @@ impl PostprodRenderer {
             &pong_full_view
         };
 
-        let (nv12, nv12_bg_final, pixel_format, readback) = if prefer_nv12
-            && supports_nv12(&ctx.adapter, width, height)
-        {
-            let conv = Nv12Converter::new(&ctx.device, width, height, ctx.pipeline_cache.as_ref());
-            let bg = conv.make_bind_group(&ctx.device, final_view, "nv12-bg-postprod");
-            let ring = ReadbackRing::new_nv12(&ctx.device, width, height);
-            (Some(conv), Some(bg), VideoPixelFormat::Nv12, ring)
-        } else {
-            let ring = ReadbackRing::new(&ctx.device, width, height);
-            (None, None, VideoPixelFormat::Rgba, ring)
-        };
+        let (nv12, nv12_bg_final, pixel_format, readback) =
+            if prefer_nv12 && supports_nv12(&ctx.adapter, width, height) {
+                let conv = Nv12Converter::new_for_adapter(
+                    &ctx.adapter,
+                    &ctx.device,
+                    width,
+                    height,
+                    ctx.pipeline_cache.as_ref(),
+                );
+                let bg = conv.make_bind_group(&ctx.device, final_view, "nv12-bg-postprod");
+                let ring = conv.make_readback_ring(&ctx.device, width, height);
+                (Some(conv), Some(bg), VideoPixelFormat::Nv12, ring)
+            } else {
+                let ring = ReadbackRing::new(&ctx.device, width, height);
+                (None, None, VideoPixelFormat::Rgba, ring)
+            };
 
         ctx.save_pipeline_cache();
 
@@ -983,9 +643,21 @@ impl PostprodRenderer {
             let dst_view = match pass_state.dst {
                 TexId::PingFull => &self.ping_full_view,
                 TexId::PongFull => &self.pong_full_view,
-                TexId::PingHalf => &self.half_targets.as_ref().expect("half targets").2,
-                TexId::PongHalf => &self.half_targets.as_ref().expect("half targets").3,
-                TexId::Orig => unreachable!("orig texture is never a render destination"),
+                TexId::PingHalf => {
+                    &self
+                        .half_targets
+                        .as_ref()
+                        .context("half-resolution ping target missing")?
+                        .2
+                }
+                TexId::PongHalf => {
+                    &self
+                        .half_targets
+                        .as_ref()
+                        .context("half-resolution pong target missing")?
+                        .3
+                }
+                TexId::Orig => bail!("internal error: orig texture cannot be a render destination"),
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("postprod-pass"),

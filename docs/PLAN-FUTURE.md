@@ -113,7 +113,7 @@
 
 | Сценарий | Было ([BENCHMARK.md](BENCHMARK.md)) | Стало | Эффект |
 | --- | ---: | ---: | --- |
-| Release binary size | `8.7 MiB` | **`9.6 MiB`** | Включает 12 пресетов (18 WGSL), `TemporalAuditor`, NV12, MRT, `PipelineCache` |
+| Release binary size | `8.7 MiB` | **`9.6 MiB`** | Включает 13 пресетов (18 WGSL), `TemporalAuditor`, NV12, MRT, `PipelineCache` |
 | `courier_run.luau` 1080p `h264_nvenc` (528f) | `5.83 s` (`90.6 fps`) | **`2.85 s` (`185.0 fps`)** | **`2.04×` быстрее** |
 | `courier_run.luau` 1080p `libx264` (528f) | `7.54 s` (`70.0 fps`) | **`6.74 s` (`78.4 fps`)** | **`1.12×` быстрее** |
 | `starter.luau` 24f `960×540` `--cpu-raster` | `25.5 ms/кадр` | **`11.2 ms/кадр`** (`0.269 s`) | **`2.27×` быстрее** |
@@ -123,7 +123,7 @@
 | `postprod --preset film-print --draft` (96f, warm) | `0.64 s` (`bloom`) | `0.95 s` (`film-print`), `1.03 s` (`bloom`) | Включает `TemporalAuditor`, NV12 row-depad и `format=yuv420p` |
 | `wgpu::PipelineCache` (Vulkan) | — | **`779 KiB`** на диске | `~/.cache/mg-render/pipelines/wgpu_pipeline_cache_vulkan_4318_9476` |
 
-> **Заметка на дальнейшую полировку:** ширина `960` не кратна `256` байтам для `R8Unorm` NV12 (`960 % 256 = 192`, поэтому `zero_copy_readback = false`, `padded_bpr = 1024`). На тяжёлых 1080p-роликах выигрыш от `2.67×` меньшего пайпа перекрывает row-depad с огромным запасом (`2.04×` на `h264_nvenc`), а для коротких `--draft` (`960×540`) при желании можно позже добавить опциональный bypass NV12 (либо выравнивание через buffer-copy в compute/staging).
+> **Обновление (compute-pack NV12):** для кратных 4 ширин (включая `960×540` и `1920×1080`) добавлен compute-шейдер [src/shader/nv12_pack.wgsl](../src/shader/nv12_pack.wgsl), упаковывающий NV12 напрямую в плотный `u32` storage-буфер и копируемый через `copy_buffer_to_buffer` — это возвращает zero-copy readback без 256-байтного row-padding. Для не кратных 4 чётных ширин и адаптеров без compute сохраняется fallback на `fs_nv12`.
 
 ---
 

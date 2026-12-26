@@ -89,3 +89,11 @@ Shader contract (`POSTPROD_WGSL_PRELUDE` provides `PostUniforms` 160 B, `srgb_to
 - Pass **`--force`** when intentionally replacing an existing `.mp4`, `.json`, or `.png` output.
 - In `scene:model(path, frame_or_pos, opts?)` and `include("shared/props.luau")`, paths must be relative `.glb` / `.luau` paths inside the scene directory (or `--assets-dir`); `..`, absolute paths, symlink escapes, external URIs, and `KHR_draco_mesh_compression` are rejected. Included modules are cached per VM, depth-limited (`<= 8`), cycle-checked, and recursively frozen read-only.
 - Loops have a 500 ms / 500k-step budget and 64 MiB RAM limit per frame.
+
+## Specialized Companion Skills
+
+Load the focused companion skill in `../skills/` when working on a specific craft area:
+- [mg-camera-continuity](../skills/mg-camera-continuity/SKILL.md) — smooth Catmull-Rom choreography, obstacle clearance, and `motion_spike` prevention.
+- [mg-geometry-safety](../skills/mg-geometry-safety/SKILL.md) — preventing Z-fighting, floating props, shadow acne, and inverted winding.
+- [mg-lookdev-postprod](../skills/mg-lookdev-postprod/SKILL.md) — built-in WGSL presets, `sample`, `--mask`, `.cube` LUTs, `--wipe`, `audio-keys`, and `track`.
+- [mg-scene-qa](../skills/mg-scene-qa/SKILL.md) — pre-render and post-render QA triage using `--all-frames`, `audit.review_flags`, and draft sheets.

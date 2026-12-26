@@ -7,6 +7,7 @@ mod postprod;
 mod presets;
 mod render;
 mod sample;
+mod track;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,26 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Presets(args) => presets::cmd_presets(args),
         Command::Sample(args) => sample::cmd_sample(args),
         Command::AudioKeys(args) => audio_keys::cmd_audio_keys(args),
+        Command::Track(args) => track::cmd_track(args),
+    }
+}
+
+pub(crate) fn parse_slot_name(slot: &str) -> Result<&str> {
+    parse_slot_index(slot)?;
+    Ok(slot)
+}
+
+pub(crate) fn parse_slot_index(slot: &str) -> Result<usize> {
+    match slot {
+        "params0" => Ok(0),
+        "params1" => Ok(1),
+        "params2" => Ok(2),
+        "params3" => Ok(3),
+        "params4" => Ok(4),
+        "params5" => Ok(5),
+        "params6" => Ok(6),
+        "params7" => Ok(7),
+        other => bail!("invalid --slot {other:?}; expected params0..params7"),
     }
 }
 

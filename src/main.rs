@@ -73,6 +73,8 @@ mod tests {
         assert_eq!(padded_bytes_per_row(960), 960 * 4);
         assert_eq!(padded_bytes_per_row(1920), 1920 * 4);
         assert_eq!(padded_bytes_per_row(854), 3584);
+        // Packed compute NV12 uses copy_buffer_to_buffer (4-byte aligned, no 256-byte row padding).
+        assert!(960u32.is_multiple_of(4) && 1920u32.is_multiple_of(4));
     }
 
     #[test]

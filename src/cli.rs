@@ -46,6 +46,8 @@ pub enum Command {
     Sample(SampleArgs),
     /// Analyze audio into 3-band RDP-simplified keyframed `params.json` for `postprod`.
     AudioKeys(AudioKeysArgs),
+    /// Track a 2D point across video frames (pyramidal Lucas–Kanade) into `PostParams` keyframes.
+    Track(TrackArgs),
 }
 
 impl Command {
@@ -63,6 +65,7 @@ impl Command {
             Self::Presets(a) => a.json,
             Self::Sample(a) => a.json,
             Self::AudioKeys(a) => a.json,
+            Self::Track(a) => a.json,
         }
     }
 }
@@ -272,7 +275,6 @@ pub struct RenderArgs {
     #[arg(long)]
     pub json: bool,
 }
-
 #[derive(Args, Debug)]
 pub struct PostprodArgs {
     /// Input video file (e.g. .mp4) or single .png image.
@@ -380,7 +382,6 @@ pub struct PostprodArgs {
     #[arg(long)]
     pub json: bool,
 }
-
 #[derive(Args, Debug)]
 pub struct PresetsArgs {
     /// Search presets by visual clue (material, optics, mood, or name).
@@ -516,6 +517,68 @@ pub struct AudioKeysArgs {
     pub simplify: f32,
 
     /// Allow overwriting an existing `--out` file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TrackArgs {
+    /// Input video file to track.
+    pub input: PathBuf,
+
+    /// Initial point coordinates `x,y` in input video pixels.
+    #[arg(long)]
+    pub point: String,
+
+    /// Output path for generated keyframed `params.json` (`[x, y, dx, dy]`).
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// First frame index (0-based).
+    #[arg(long, default_value_t = 0)]
+    pub start: usize,
+
+    /// Number of frames to track (defaults to remaining video).
+    #[arg(long)]
+    pub frames: Option<usize>,
+
+    /// Target uniform slot (`params0`..`params7`).
+    #[arg(long, default_value = "params0")]
+    pub slot: String,
+
+    /// Maximum tracking width in pixels (frames are downscaled internally for speed; 0 disables).
+    #[arg(long, default_value_t = 640)]
+    pub max_width: u32,
+
+    /// Half-size of square Lucas–Kanade patch window (`2 * window + 1`).
+    #[arg(long, default_value_t = 7)]
+    pub window: usize,
+
+    /// Number of coarse-to-fine pyramid levels (1..=5).
+    #[arg(long, default_value_t = 3)]
+    pub levels: usize,
+
+    /// Maximum allowed forward–backward consistency error in tracking pixels before reporting lost.
+    #[arg(long, default_value_t = 2.0)]
+    pub max_fb_error: f32,
+
+    /// Ramer–Douglas–Peucker simplification tolerance (0 keeps every frame).
+    #[arg(long, default_value_t = 0.002)]
+    pub simplify: f32,
+
+    /// Output input-resolution pixel coordinates `[px, py, dx, dy]` instead of normalized `[u, v, dx, dy]`.
+    #[arg(long)]
+    pub pixels: bool,
+
+    /// Optional PNG path showing the tracked trajectory overlaid on the start frame.
+    #[arg(long)]
+    pub debug_out: Option<PathBuf>,
+
+    /// Allow overwriting existing `--out` / `--debug-out` files.
     #[arg(long)]
     pub force: bool,
 
