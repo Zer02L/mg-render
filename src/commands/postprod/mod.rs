@@ -8,18 +8,20 @@ use std::time::Instant;
 
 use crate::cli::{PostprodArgs, SCHEMA_VERSION};
 use crate::gpu::{
-    FrameTag, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode, PostPassSpec,
-    PostprodExtras, PostprodRenderer, WipeMode, load_and_validate_postprod_shader,
+    AdapterReport, FrameTag, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode,
+    PostPassSpec, PostprodExtras, PostprodRenderer, WipeMode, load_and_validate_postprod_shader,
     prepare_postprod_shader_source,
 };
 use crate::inspect::{
-    ContactSheetCollector, SheetMode, TemporalAuditor, read_png_rgba, resize_rgba, write_png_rgba,
+    ContactSheetCollector, SheetMode, TemporalAuditReport, TemporalAuditor, read_png_rgba,
+    resize_rgba, write_png_rgba,
 };
 use crate::postprod::{CubeLut, PostParams, all_presets, find_preset, srgb_u8_to_luma_u8};
 use crate::sha256::{sha256_bytes, sha256_file};
 use crate::video::{
-    AudioPassthrough, MaskVideoConfig, VideoConfig, VideoReader, VideoReaderConfig, VideoWriter,
-    decode_single_frame, find_ffmpeg_ffprobe, probe_input_video, resolve_video_encoder,
+    AudioPassthrough, MaskVideoConfig, VideoConfig, VideoProbeMeta, VideoReader, VideoReaderConfig,
+    VideoWriter, decode_single_frame, find_ffmpeg_ffprobe, probe_input_video,
+    resolve_video_encoder,
 };
 
 use super::{check_no_overwrite, sidecar_path, validate_resolution};
@@ -28,120 +30,134 @@ use helpers::{
     load_png_mask_gray, pack_mask_alpha, resolve_post_dims, write_manifest,
 };
 
-pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
-    let started = Instant::now();
-    if !args.lut_mix.is_finite() || !(0.0..=1.0).contains(&args.lut_mix) {
-        bail!("--lut-mix must be in 0.0..=1.0 (got {})", args.lut_mix);
-    }
-    if !args.mask_feather.is_finite() || !(0.0..=32.0).contains(&args.mask_feather) {
-        bail!(
-            "--mask-feather must be in 0.0..=32.0 (got {})",
-            args.mask_feather
-        );
-    }
-    let wipe_mode = args.wipe.as_deref().map(WipeMode::parse).transpose()?;
+struct PostprodMeta {
+    input: String,
+    input_sha256: String,
+    preset: Option<String>,
+    mask: Option<String>,
+    mask_mode: Option<String>,
+    lut: Option<String>,
+    lut_mix: Option<f32>,
+    wipe: Option<String>,
+    show_mask: Option<bool>,
+    shaders: Vec<String>,
+    shader_sha256s: Vec<String>,
+    pass_count: usize,
+    started: Instant,
+}
 
-    if !args.input.is_file() {
-        bail!("input file not found: {}", args.input.display());
-    }
-    if let Some(ref mp) = args.mask
-        && !mp.is_file()
-    {
-        bail!("mask file not found: {}", mp.display());
-    }
+#[derive(Default)]
+struct RunOutcome {
+    audio_copied: bool,
+    encoder: Option<String>,
+    video_path: Option<String>,
+    video_sha256: Option<String>,
+    still_path: Option<String>,
+    contact_sheet_path: Option<String>,
+    manifest_path: Option<String>,
+    video: Option<VideoProbeMeta>,
+    audit: Option<TemporalAuditReport>,
+}
 
-    let preset_opt = match args.preset.as_deref() {
-        Some(name) => {
-            let p = find_preset(name).ok_or_else(|| {
-                let available: Vec<&str> = all_presets().iter().map(|it| it.name).collect();
-                anyhow::anyhow!(
-                    "unknown preset {name:?} (available: {})",
-                    available.join(", ")
-                )
-            })?;
-            Some(p)
+impl PostprodMeta {
+    #[allow(clippy::too_many_arguments)]
+    fn build_report(
+        self,
+        width: u32,
+        height: u32,
+        fps: f64,
+        start_frame: usize,
+        frame_count: usize,
+        zero_copy_readback: bool,
+        adapter: AdapterReport,
+        out: RunOutcome,
+    ) -> PostprodReport {
+        PostprodReport {
+            schema_version: SCHEMA_VERSION,
+            ok: true,
+            input: self.input,
+            input_sha256: self.input_sha256,
+            preset: self.preset,
+            mask: self.mask,
+            mask_mode: self.mask_mode,
+            lut: self.lut,
+            lut_mix: self.lut_mix,
+            wipe: self.wipe,
+            show_mask: self.show_mask,
+            shaders: self.shaders,
+            shader_sha256s: self.shader_sha256s,
+            pass_count: self.pass_count,
+            width,
+            height,
+            fps,
+            start_frame,
+            frame_count,
+            zero_copy_readback,
+            audio_copied: out.audio_copied,
+            encoder: out.encoder,
+            adapter,
+            video_path: out.video_path,
+            video_sha256: out.video_sha256,
+            still_path: out.still_path,
+            contact_sheet_path: out.contact_sheet_path,
+            manifest_path: out.manifest_path,
+            video: out.video,
+            audit: out.audit,
+            elapsed_seconds: self.started.elapsed().as_secs_f64(),
         }
-        None => None,
-    };
-
-    let is_recolor_preset = preset_opt.is_some_and(|p| p.name == "selective-recolor");
-    if args.show_mask && args.mask.is_none() && !is_recolor_preset {
-        bail!("--show-mask requires --mask <file> or --preset selective-recolor");
     }
+}
 
-    if args.preset.is_none()
-        && args.shaders.is_empty()
-        && args.lut.is_none()
-        && !(args.show_mask && args.mask.is_some())
-    {
-        bail!(
-            "provide `--preset <name>`, `--shader <fx.wgsl>`, `--lut <file.cube>`, or `--mask <file> --show-mask` (see `mg-render presets`)"
-        );
-    }
-
-    let total_passes = preset_opt.map_or(0, |p| p.passes.len()) + args.shaders.len();
-    if total_passes > MAX_POSTPROD_PASSES {
-        bail!("postprod expects 0..={MAX_POSTPROD_PASSES} shader passes (got {total_passes})");
-    }
-
-    let resolved_mask_mode = if args.mask.is_some() {
-        Some(match args.mask_mode {
-            MaskMode::Auto => {
-                if preset_opt.is_some_and(|p| p.consumes_mask) {
-                    MaskMode::Shader
-                } else {
-                    MaskMode::Composite
-                }
-            }
-            explicit => explicit,
-        })
-    } else {
-        None
+#[allow(clippy::too_many_arguments)]
+fn render_single_frame_png(
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    software: bool,
+    pass_specs: &[PostPassSpec],
+    extras: &PostprodExtras,
+    params: &mut PostParams,
+    rgba: &[u8],
+    frame_idx: usize,
+    fps: f64,
+    duration_s: f64,
+    wipe_mode: Option<WipeMode>,
+) -> Result<(AdapterReport, bool)> {
+    let mut renderer = PostprodRenderer::new(width, height, software, pass_specs, extras, false)?;
+    params.bake(fps);
+    let adapter = renderer.adapter_info().clone();
+    let zero_copy = renderer.is_zero_copy_readback();
+    let u = build_post_uniforms(width, height, frame_idx, fps, duration_s, params);
+    let mut sink = SingleFrameSink {
+        out: None,
+        frame_bytes: (width as usize) * (height as usize) * 4,
     };
+    let wipe_x = wipe_mode.map(|w| w.split_x(0, 1));
+    renderer.submit_frame(
+        FrameTag {
+            frame_idx,
+            pass_idx: 0,
+            shot_num: 1,
+            lens_mm: 0.0,
+        },
+        rgba,
+        &u,
+        wipe_x,
+        &mut sink,
+    )?;
+    renderer.flush(&mut sink)?;
+    let out_rgba = sink
+        .out
+        .ok_or_else(|| anyhow::anyhow!("missing postprod output frame"))?;
+    write_png_rgba(out_path, width, height, &out_rgba)?;
+    Ok((adapter, zero_copy))
+}
 
-    let lut_cfg = match args.lut.as_deref() {
-        Some(path) => Some(LutPassConfig {
-            lut: CubeLut::load_file(path)?,
-            mix: args.lut_mix,
-            space: args.lut_space,
-        }),
-        None => None,
-    };
-
-    let use_shader_show_mask = args.show_mask && is_recolor_preset;
-    let mask_composite = if use_shader_show_mask {
-        None
-    } else if args.show_mask && args.mask.is_some() {
-        Some(MaskCompositeConfig {
-            feather_px: args.mask_feather,
-            show_mask: true,
-        })
-    } else if resolved_mask_mode == Some(MaskMode::Composite) {
-        Some(MaskCompositeConfig {
-            feather_px: args.mask_feather,
-            show_mask: false,
-        })
-    } else {
-        None
-    };
-
-    let extras = PostprodExtras {
-        lut: lut_cfg,
-        mask_composite,
-        wipe: wipe_mode,
-    };
-    let report_pass_count = total_passes + extras.pass_count();
-    let mask_report_str = args.mask.as_ref().map(|p| p.display().to_string());
-    let mask_mode_str = resolved_mask_mode.map(|m| match m {
-        MaskMode::Auto => "auto".to_string(),
-        MaskMode::Composite => "composite".to_string(),
-        MaskMode::Shader => "shader".to_string(),
-    });
-    let lut_report_str = args.lut.as_ref().map(|p| p.display().to_string());
-    let lut_mix_rep = args.lut.as_ref().map(|_| args.lut_mix);
-    let wipe_rep = wipe_mode.map(WipeMode::label);
-    let show_mask_rep = args.show_mask.then_some(true);
-
+fn load_pass_specs(
+    args: &PostprodArgs,
+    preset_opt: Option<&crate::postprod::PostPreset>,
+    total_passes: usize,
+) -> Result<(Vec<PostPassSpec>, Vec<String>, Vec<String>)> {
     let mut pass_specs = Vec::with_capacity(total_passes);
     let mut shader_paths = Vec::with_capacity(total_passes);
     let mut shader_sha256s = Vec::with_capacity(total_passes);
@@ -181,9 +197,15 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         shader_paths.push(sp.display().to_string());
         shader_sha256s.push(sha256_file(sp)?);
     }
-    let preset_name = preset_opt.map(|p| p.name.to_string());
-    let input_sha256 = sha256_file(&args.input)?;
-    let mut params = match (preset_opt, args.params.as_deref()) {
+    Ok((pass_specs, shader_paths, shader_sha256s))
+}
+
+fn load_params(
+    preset_opt: Option<&crate::postprod::PostPreset>,
+    params_path: Option<&Path>,
+    use_shader_show_mask: bool,
+) -> Result<PostParams> {
+    let mut params = match (preset_opt, params_path) {
         (Some(preset), Some(p)) => {
             let mut base = PostParams::parse_json(
                 preset.default_params_json,
@@ -202,15 +224,139 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     if use_shader_show_mask {
         params.set_component_override(3, 2, 1.0);
     }
+    Ok(params)
+}
+
+pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
+    let started = Instant::now();
+    if !args.lut_mix.is_finite() || !(0.0..=1.0).contains(&args.lut_mix) {
+        bail!("--lut-mix must be in 0.0..=1.0 (got {})", args.lut_mix);
+    }
+    if !args.mask_feather.is_finite() || !(0.0..=32.0).contains(&args.mask_feather) {
+        bail!(
+            "--mask-feather must be in 0.0..=32.0 (got {})",
+            args.mask_feather
+        );
+    }
+    let wipe_mode = args.wipe.as_deref().map(WipeMode::parse).transpose()?;
+
+    if !args.input.is_file() {
+        bail!("input file not found: {}", args.input.display());
+    }
+    if let Some(ref mp) = args.mask
+        && !mp.is_file()
+    {
+        bail!("mask file not found: {}", mp.display());
+    }
+
+    let preset_opt = match args.preset.as_deref() {
+        Some(name) => Some(find_preset(name).ok_or_else(|| {
+            let available: Vec<&str> = all_presets().iter().map(|it| it.name).collect();
+            anyhow::anyhow!(
+                "unknown preset {name:?} (available: {})",
+                available.join(", ")
+            )
+        })?),
+        None => None,
+    };
+
+    let is_recolor_preset = preset_opt.is_some_and(|p| p.name == "selective-recolor");
+    if args.show_mask && args.mask.is_none() && !is_recolor_preset {
+        bail!("--show-mask requires --mask <file> or --preset selective-recolor");
+    }
+    if args.preset.is_none()
+        && args.shaders.is_empty()
+        && args.lut.is_none()
+        && !(args.show_mask && args.mask.is_some())
+    {
+        bail!(
+            "provide `--preset <name>`, `--shader <fx.wgsl>`, `--lut <file.cube>`, or `--mask <file> --show-mask` (see `mg-render presets`)"
+        );
+    }
+
+    let total_passes = preset_opt.map_or(0, |p| p.passes.len()) + args.shaders.len();
+    if total_passes > MAX_POSTPROD_PASSES {
+        bail!("postprod expects 0..={MAX_POSTPROD_PASSES} shader passes (got {total_passes})");
+    }
+
+    let resolved_mask_mode = args.mask.as_ref().map(|_| match args.mask_mode {
+        MaskMode::Auto => {
+            if preset_opt.is_some_and(|p| p.consumes_mask) {
+                MaskMode::Shader
+            } else {
+                MaskMode::Composite
+            }
+        }
+        explicit => explicit,
+    });
+
+    let lut_cfg = args
+        .lut
+        .as_deref()
+        .map(|path| {
+            Ok::<_, anyhow::Error>(LutPassConfig {
+                lut: CubeLut::load_file(path)?,
+                mix: args.lut_mix,
+                space: args.lut_space,
+            })
+        })
+        .transpose()?;
+
+    let use_shader_show_mask = args.show_mask && is_recolor_preset;
+    let mask_composite = if use_shader_show_mask {
+        None
+    } else if args.show_mask && args.mask.is_some() {
+        Some(MaskCompositeConfig {
+            feather_px: args.mask_feather,
+            show_mask: true,
+        })
+    } else if resolved_mask_mode == Some(MaskMode::Composite) {
+        Some(MaskCompositeConfig {
+            feather_px: args.mask_feather,
+            show_mask: false,
+        })
+    } else {
+        None
+    };
+
+    let extras = PostprodExtras {
+        lut: lut_cfg,
+        mask_composite,
+        wipe: wipe_mode,
+    };
+    let (pass_specs, shader_paths, shader_sha256s) =
+        load_pass_specs(&args, preset_opt, total_passes)?;
+    let input_sha256 = sha256_file(&args.input)?;
+    let mut params = load_params(preset_opt, args.params.as_deref(), use_shader_show_mask)?;
+
+    let meta_base = PostprodMeta {
+        input: args.input.display().to_string(),
+        input_sha256,
+        preset: preset_opt.map(|p| p.name.to_string()),
+        mask: args.mask.as_ref().map(|p| p.display().to_string()),
+        mask_mode: resolved_mask_mode.map(|m| match m {
+            MaskMode::Auto => "auto".to_string(),
+            MaskMode::Composite => "composite".to_string(),
+            MaskMode::Shader => "shader".to_string(),
+        }),
+        lut: args.lut.as_ref().map(|p| p.display().to_string()),
+        lut_mix: args.lut.as_ref().map(|_| args.lut_mix),
+        wipe: wipe_mode.map(WipeMode::label),
+        show_mask: args.show_mask.then_some(true),
+        shaders: shader_paths,
+        shader_sha256s,
+        pass_count: total_passes + extras.pass_count(),
+        started,
+    };
+
     let input_stem = args
         .input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("post");
-    let is_png = is_png_path(&args.input);
     let mask_is_png = args.mask.as_deref().is_some_and(is_png_path);
 
-    if is_png {
+    if is_png_path(&args.input) {
         if let Some(ref mp) = args.mask
             && !is_png_path(mp)
         {
@@ -240,68 +386,33 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             pack_mask_alpha(&mut rgba, &gray);
         }
 
-        let mut renderer =
-            PostprodRenderer::new(width, height, args.software, &pass_specs, &extras, false)?;
-        params.bake(24.0);
-        let adapter = renderer.adapter_info().clone();
-        let zero_copy = renderer.is_zero_copy_readback();
-        let u = build_post_uniforms(width, height, 0, 24.0, 1.0 / 24.0, &params);
-        let mut sink = SingleFrameSink {
-            out: None,
-            frame_bytes: (width as usize) * (height as usize) * 4,
-        };
-        let wipe_x = wipe_mode.map(|w| w.split_x(0, 1));
-        renderer.submit_frame(
-            FrameTag {
-                frame_idx: 0,
-                pass_idx: 0,
-                shot_num: 1,
-                lens_mm: 0.0,
-            },
-            &rgba,
-            &u,
-            wipe_x,
-            &mut sink,
-        )?;
-        renderer.flush(&mut sink)?;
-        let out_rgba = sink
-            .out
-            .ok_or_else(|| anyhow::anyhow!("missing postprod output frame"))?;
-        write_png_rgba(&out_path, width, height, &out_rgba)?;
-
-        let report = PostprodReport {
-            schema_version: SCHEMA_VERSION,
-            ok: true,
-            input: args.input.display().to_string(),
-            input_sha256,
-            preset: preset_name,
-            mask: mask_report_str,
-            mask_mode: mask_mode_str,
-            lut: lut_report_str,
-            lut_mix: lut_mix_rep,
-            wipe: wipe_rep,
-            show_mask: show_mask_rep,
-            shaders: shader_paths,
-            shader_sha256s,
-            pass_count: report_pass_count,
+        let (adapter, zero_copy) = render_single_frame_png(
+            &out_path,
             width,
             height,
-            fps: 24.0,
-            start_frame: 0,
-            frame_count: 1,
-            zero_copy_readback: zero_copy,
-            audio_copied: false,
-            encoder: None,
+            args.software,
+            &pass_specs,
+            &extras,
+            &mut params,
+            &rgba,
+            0,
+            24.0,
+            1.0 / 24.0,
+            wipe_mode,
+        )?;
+        let report = meta_base.build_report(
+            width,
+            height,
+            24.0,
+            0,
+            1,
+            zero_copy,
             adapter,
-            video_path: None,
-            video_sha256: None,
-            still_path: Some(out_path.display().to_string()),
-            contact_sheet_path: None,
-            manifest_path: None,
-            video: None,
-            audit: None,
-            elapsed_seconds: started.elapsed().as_secs_f64(),
-        };
+            RunOutcome {
+                still_path: Some(out_path.display().to_string()),
+                ..Default::default()
+            },
+        );
         emit_report(&report, args.json);
         return Ok(());
     }
@@ -376,68 +487,33 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             };
             pack_mask_alpha(&mut rgba, &gray);
         }
-        let mut renderer =
-            PostprodRenderer::new(width, height, args.software, &pass_specs, &extras, false)?;
-        params.bake(meta.fps);
-        let adapter = renderer.adapter_info().clone();
-        let zero_copy = renderer.is_zero_copy_readback();
-        let u = build_post_uniforms(width, height, still_frame, meta.fps, meta.duration, &params);
-        let mut sink = SingleFrameSink {
-            out: None,
-            frame_bytes: (width as usize) * (height as usize) * 4,
-        };
-        let wipe_x = wipe_mode.map(|w| w.split_x(0, 1));
-        renderer.submit_frame(
-            FrameTag {
-                frame_idx: still_frame,
-                pass_idx: 0,
-                shot_num: 1,
-                lens_mm: 0.0,
-            },
-            &rgba,
-            &u,
-            wipe_x,
-            &mut sink,
-        )?;
-        renderer.flush(&mut sink)?;
-        let out_rgba = sink
-            .out
-            .ok_or_else(|| anyhow::anyhow!("missing postprod still output"))?;
-        write_png_rgba(&out_path, width, height, &out_rgba)?;
-
-        let report = PostprodReport {
-            schema_version: SCHEMA_VERSION,
-            ok: true,
-            input: args.input.display().to_string(),
-            input_sha256,
-            preset: preset_name,
-            mask: mask_report_str,
-            mask_mode: mask_mode_str,
-            lut: lut_report_str,
-            lut_mix: lut_mix_rep,
-            wipe: wipe_rep,
-            show_mask: show_mask_rep,
-            shaders: shader_paths,
-            shader_sha256s,
-            pass_count: report_pass_count,
+        let (adapter, zero_copy) = render_single_frame_png(
+            &out_path,
             width,
             height,
-            fps: meta.fps,
-            start_frame: still_frame,
-            frame_count: 1,
-            zero_copy_readback: zero_copy,
-            audio_copied: false,
-            encoder: None,
+            args.software,
+            &pass_specs,
+            &extras,
+            &mut params,
+            &rgba,
+            still_frame,
+            meta.fps,
+            meta.duration,
+            wipe_mode,
+        )?;
+        let report = meta_base.build_report(
+            width,
+            height,
+            meta.fps,
+            still_frame,
+            1,
+            zero_copy,
             adapter,
-            video_path: None,
-            video_sha256: None,
-            still_path: Some(out_path.display().to_string()),
-            contact_sheet_path: None,
-            manifest_path: None,
-            video: None,
-            audit: None,
-            elapsed_seconds: started.elapsed().as_secs_f64(),
-        };
+            RunOutcome {
+                still_path: Some(out_path.display().to_string()),
+                ..Default::default()
+            },
+        );
         emit_report(&report, args.json);
         return Ok(());
     }
@@ -505,14 +581,14 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     } else {
         None
     };
-    let mask_video = if !mask_is_png {
-        args.mask.as_ref().map(|p| MaskVideoConfig {
-            path: p.clone(),
-            invert: args.mask_invert,
+    let mask_video = (!mask_is_png)
+        .then(|| {
+            args.mask.as_ref().map(|p| MaskVideoConfig {
+                path: p.clone(),
+                invert: args.mask_invert,
+            })
         })
-    } else {
-        None
-    };
+        .flatten();
 
     let copy_audio = meta.has_audio && !args.no_audio && !args.no_video;
     let writer = if args.no_video {
@@ -621,39 +697,26 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     };
     let audit_report = sink.audit.and_then(TemporalAuditor::finish);
 
-    let report = PostprodReport {
-        schema_version: SCHEMA_VERSION,
-        ok: true,
-        input: args.input.display().to_string(),
-        input_sha256,
-        preset: preset_name,
-        mask: mask_report_str,
-        mask_mode: mask_mode_str,
-        lut: lut_report_str,
-        lut_mix: lut_mix_rep,
-        wipe: wipe_rep,
-        show_mask: show_mask_rep,
-        shaders: shader_paths,
-        shader_sha256s,
-        pass_count: report_pass_count,
+    let report = meta_base.build_report(
         width,
         height,
-        fps: meta.fps,
+        meta.fps,
         start_frame,
-        frame_count: processed,
-        zero_copy_readback: zero_copy,
-        audio_copied: copy_audio,
-        encoder: encoder_used,
+        processed,
+        zero_copy,
         adapter,
-        video_path,
-        video_sha256,
-        still_path: None,
-        contact_sheet_path,
-        manifest_path: Some(manifest_path.display().to_string()),
-        video: video_meta,
-        audit: audit_report,
-        elapsed_seconds: started.elapsed().as_secs_f64(),
-    };
+        RunOutcome {
+            audio_copied: copy_audio,
+            encoder: encoder_used,
+            video_path,
+            video_sha256,
+            contact_sheet_path,
+            manifest_path: Some(manifest_path.display().to_string()),
+            video: video_meta,
+            audit: audit_report,
+            ..Default::default()
+        },
+    );
     write_manifest(&manifest_path, &report)?;
     emit_report(&report, args.json);
     Ok(())

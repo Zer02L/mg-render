@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, anyhow};
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use super::probe::{AdapterReport, adapter_report, create_instance, vulkan_missing_hint};
+use crate::sha256::sha256_bytes;
 
 const MAX_REQUESTED_STORAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PIPELINE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
@@ -18,6 +20,7 @@ pub struct GpuContext {
     pub max_storage_binding_size: u64,
     pub pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
+    saved_cache_digest: RefCell<Option<(usize, String)>>,
 }
 
 fn resolve_pipeline_cache_dir() -> Option<PathBuf> {
@@ -126,7 +129,7 @@ impl GpuContext {
         }))
         .context("failed to request logical wgpu device")?;
 
-        let (pipeline_cache, pipeline_cache_path) =
+        let (pipeline_cache, pipeline_cache_path, initial_digest) =
             if device.features().contains(wgpu::Features::PIPELINE_CACHE)
                 && let Some(key) = wgpu::util::pipeline_cache_key(&raw_info)
                 && let Some(dir) = resolve_pipeline_cache_dir()
@@ -136,6 +139,7 @@ impl GpuContext {
                     .ok()
                     .filter(|m| m.is_file() && m.len() <= MAX_PIPELINE_CACHE_BYTES)
                     .and_then(|_| std::fs::read(&cache_path).ok());
+                let digest = initial.as_deref().map(|b| (b.len(), sha256_bytes(b)));
                 // SAFETY: `fallback: true` allows wgpu/Vulkan to validate header/UUID and discard corrupt or stale cache data safely.
                 let cache = unsafe {
                     device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
@@ -144,9 +148,9 @@ impl GpuContext {
                         fallback: true,
                     })
                 };
-                (Some(cache), Some(cache_path))
+                (Some(cache), Some(cache_path), digest)
             } else {
-                (None, None)
+                (None, None, None)
             };
 
         let max_storage_binding_size = device.limits().max_storage_buffer_binding_size;
@@ -159,11 +163,12 @@ impl GpuContext {
             max_storage_binding_size,
             pipeline_cache,
             pipeline_cache_path,
+            saved_cache_digest: RefCell::new(initial_digest),
         })
     }
 
-    /// Persist the optional driver pipeline cache atomically, silently ignoring I/O errors
-    /// so read-only containers and CI sandboxes never fail.
+    /// Persist the optional driver pipeline cache atomically when its contents changed,
+    /// silently ignoring I/O errors so read-only containers and CI sandboxes never fail.
     pub fn save_pipeline_cache(&self) {
         let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
             return;
@@ -174,6 +179,10 @@ impl GpuContext {
         if data.is_empty() || data.len() as u64 > MAX_PIPELINE_CACHE_BYTES {
             return;
         }
+        let digest = (data.len(), sha256_bytes(&data));
+        if self.saved_cache_digest.borrow().as_ref() == Some(&digest) {
+            return;
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && std::fs::create_dir_all(parent).is_err()
@@ -182,7 +191,9 @@ impl GpuContext {
         }
         let tmp_path = path.with_extension(format!("tmp-{}", std::process::id()));
         if std::fs::write(&tmp_path, &data).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_err() {
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                *self.saved_cache_digest.borrow_mut() = Some(digest);
+            } else {
                 let _ = std::fs::remove_file(&tmp_path);
             }
         } else {

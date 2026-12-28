@@ -77,15 +77,7 @@ impl EdgeTargets {
                 cache,
             },
         );
-        let uniform_size = std::mem::size_of::<CameraUniforms>() as u64;
-        let uniforms: [wgpu::Buffer; RING_SIZE] = std::array::from_fn(|i| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("gbuf-uniform-{i}")),
-                size: uniform_size,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        let uniforms = create_uniform_ring(device, "gbuf-uniform");
         let scene_bgs = std::array::from_fn(|gs| {
             make_bind_group(
                 device,
@@ -299,6 +291,7 @@ pub struct HeadlessRenderer {
     shadow_write_bgl: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     shadow_uniforms: [wgpu::Buffer; RING_SIZE],
+    shadow_slot_dirty: [bool; RING_SIZE],
     _dummy_shadow_tex: wgpu::Texture,
     dummy_shadow_bgs: [wgpu::BindGroup; RING_SIZE],
     shadow_map: Option<ShadowMapTargets>,
@@ -494,7 +487,7 @@ fn create_storage_buffer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_output_copy(
+pub(super) fn encode_output_copy(
     encoder: &mut wgpu::CommandEncoder,
     nv12: Option<(&Nv12Converter, &wgpu::BindGroup)>,
     src_tex: &wgpu::Texture,
@@ -568,35 +561,72 @@ fn draw_geometry<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shadow_casters<'a>(
-    pass: &mut wgpu::RenderPass<'a>,
-    surf_pl: &'a wgpu::RenderPipeline,
-    inst_pl: &'a wgpu::RenderPipeline,
-    scene_bg: &'a wgpu::BindGroup,
-    inst_bg: &'a wgpu::BindGroup,
-    shadow_write_bg: &'a wgpu::BindGroup,
+fn encode_gbuf_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    queue: &wgpu::Queue,
+    label: &str,
+    base_uniforms: &CameraUniforms,
+    uniform_buf: &wgpu::Buffer,
+    views: &[wgpu::TextureView; 3],
+    depth_view: &wgpu::TextureView,
+    pipelines: &PipelineSet,
+    scene_bg: &wgpu::BindGroup,
+    inst_bg: &wgpu::BindGroup,
+    dummy_shadow_bg: &wgpu::BindGroup,
     tri_count: u32,
     batches: &[DrawBatch],
 ) {
-    if tri_count > 0 {
-        pass.set_pipeline(surf_pl);
-        pass.set_bind_group(0, scene_bg, &[]);
-        pass.set_bind_group(2, shadow_write_bg, &[]);
-        pass.draw(0..3, 0..tri_count);
-    }
-    if !batches.is_empty() {
-        pass.set_pipeline(inst_pl);
-        pass.set_bind_group(0, scene_bg, &[]);
-        pass.set_bind_group(1, inst_bg, &[]);
-        pass.set_bind_group(2, shadow_write_bg, &[]);
-        for b in batches {
-            let verts = b.mesh_tri_count * 3;
-            pass.draw(
-                0..verts,
-                b.first_instance..(b.first_instance + b.instance_count),
-            );
-        }
-    }
+    let mut sub_u = *base_uniforms;
+    sub_u.settings[0] = 2;
+    sub_u.settings[1] = 0;
+    sub_u.settings[3] = 0;
+    sub_u.light[3] = 0.0;
+    queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&sub_u));
+
+    let color_att = |view| {
+        Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[
+            color_att(&views[0]),
+            color_att(&views[1]),
+            color_att(&views[2]),
+        ],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipelines.sky);
+    pass.set_bind_group(0, scene_bg, &[]);
+    pass.set_bind_group(2, dummy_shadow_bg, &[]);
+    pass.draw(0..3, 0..1);
+    draw_geometry(
+        &mut pass,
+        &pipelines.surface,
+        &pipelines.instanced,
+        scene_bg,
+        inst_bg,
+        dummy_shadow_bg,
+        tri_count,
+        batches,
+    );
 }
 
 impl HeadlessRenderer {
@@ -830,6 +860,7 @@ impl HeadlessRenderer {
             shadow_write_bgl,
             shadow_sampler,
             shadow_uniforms,
+            shadow_slot_dirty: [false; RING_SIZE],
             _dummy_shadow_tex: dummy_shadow_tex,
             dummy_shadow_bgs,
             shadow_map: None,
@@ -1127,72 +1158,20 @@ impl HeadlessRenderer {
                     });
 
             if need_gbuf {
-                let mut sub_u = *uniforms;
-                sub_u.settings[0] = 2;
-                sub_u.settings[1] = 0;
-                sub_u.settings[3] = 0;
-                sub_u.light[3] = 0.0;
-                self.ctx
-                    .queue
-                    .write_buffer(&edge.uniforms[gs], 0, bytemuck::bytes_of(&sub_u));
-
-                let batches = self.batcher.batches();
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("mrt-gbuf-pass"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &edge.views[0],
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &edge.views[1],
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &edge.views[2],
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&edge.gbuf_pipelines.sky);
-                pass.set_bind_group(0, &edge.scene_bgs[gs], &[]);
-                pass.set_bind_group(2, &self.dummy_shadow_bgs[slot_idx], &[]);
-                pass.draw(0..3, 0..1);
-                draw_geometry(
-                    &mut pass,
-                    &edge.gbuf_pipelines.surface,
-                    &edge.gbuf_pipelines.instanced,
+                encode_gbuf_pass(
+                    &mut encoder,
+                    &self.ctx.queue,
+                    "mrt-gbuf-pass",
+                    uniforms,
+                    &edge.uniforms[gs],
+                    &edge.views,
+                    &self.depth_view,
+                    &edge.gbuf_pipelines,
                     &edge.scene_bgs[gs],
                     &self.bg_instanced[gs],
                     &self.dummy_shadow_bgs[slot_idx],
                     self.current_tri_count,
-                    batches,
+                    self.batcher.batches(),
                 );
                 edge.rendered_frame_id = Some(self.geo_upload_count);
                 edge.rendered_depth_range = depth_range;
@@ -1294,7 +1273,8 @@ impl HeadlessRenderer {
                 0,
                 bytemuck::bytes_of(&su),
             );
-        } else {
+            self.shadow_slot_dirty[slot_idx] = true;
+        } else if self.shadow_slot_dirty[slot_idx] {
             let disabled = ShadowUniforms {
                 light_vp: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 params: [1.0, 0.0, 0.0, 0.0],
@@ -1304,6 +1284,7 @@ impl HeadlessRenderer {
                 0,
                 bytemuck::bytes_of(&disabled),
             );
+            self.shadow_slot_dirty[slot_idx] = false;
         }
 
         if draw_planar_shadows {
@@ -1354,7 +1335,7 @@ impl HeadlessRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            draw_shadow_casters(
+            draw_geometry(
                 &mut spass,
                 &sm.surf_pipeline,
                 &sm.inst_pipeline,
@@ -1441,65 +1422,15 @@ impl HeadlessRenderer {
             && self.inline_post_uses_gbuf
             && let Some(ref gf16) = self.gbuf_f16
         {
-            let mut sub_u = *uniforms;
-            sub_u.settings[0] = 2;
-            sub_u.settings[1] = 0;
-            sub_u.settings[3] = 0;
-            sub_u.light[3] = 0.0;
-            self.ctx
-                .queue
-                .write_buffer(&gf16.uniforms[gs], 0, bytemuck::bytes_of(&sub_u));
-            let mut gpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post-gbuf-f16-pass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &gf16.views[0],
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &gf16.views[1],
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &gf16.views[2],
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            gpass.set_pipeline(&gf16.pipelines.sky);
-            gpass.set_bind_group(0, &gf16.scene_bgs[gs], &[]);
-            gpass.set_bind_group(2, &self.dummy_shadow_bgs[slot_idx], &[]);
-            gpass.draw(0..3, 0..1);
-            draw_geometry(
-                &mut gpass,
-                &gf16.pipelines.surface,
-                &gf16.pipelines.instanced,
+            encode_gbuf_pass(
+                &mut encoder,
+                &self.ctx.queue,
+                "post-gbuf-f16-pass",
+                uniforms,
+                &gf16.uniforms[gs],
+                &gf16.views,
+                &self.depth_view,
+                &gf16.pipelines,
                 &gf16.scene_bgs[gs],
                 &self.bg_instanced[gs],
                 &self.dummy_shadow_bgs[slot_idx],

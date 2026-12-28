@@ -346,6 +346,13 @@ impl Nv12Converter {
 
 /// Pure-Rust BT.709 limited-range NV12 -> RGBA8 decoder used only for sparse inspection tiles.
 pub fn nv12_to_rgba(width: u32, height: u32, nv12: &[u8], out: &mut Vec<u8>) {
+    const INV_219: f32 = 1.0 / 219.0;
+    const INV_224: f32 = 1.0 / 224.0;
+    const R_CR: f32 = 1.5748 * INV_224;
+    const G_CB: f32 = 0.187324 * INV_224;
+    const G_CR: f32 = 0.468124 * INV_224;
+    const B_CB: f32 = 1.8556 * INV_224;
+
     let w = width as usize;
     let h = height as usize;
     let y_plane_len = w * h;
@@ -358,32 +365,22 @@ pub fn nv12_to_rgba(width: u32, height: u32, nv12: &[u8], out: &mut Vec<u8>) {
     if out.capacity() < out_len {
         out.reserve_exact(out_len - out.capacity());
     }
-    out.resize(out_len, 255);
 
     let y_plane = &nv12[..y_plane_len];
     let uv_plane = &nv12[y_plane_len..expected];
     for py in 0..h {
-        let y_row = py * w;
-        let uv_row = (py / 2) * w;
-        for px in 0..w {
-            let y_tv = y_plane[y_row + px] as f32;
-            let uv_idx = uv_row + (px & !1);
-            let cb_tv = uv_plane[uv_idx] as f32;
-            let cr_tv = uv_plane[uv_idx + 1] as f32;
+        let y_row = &y_plane[py * w..(py + 1) * w];
+        let uv_row = &uv_plane[(py / 2) * w..(py / 2 + 1) * w];
+        for (px, &y_tv) in y_row.iter().enumerate() {
+            let uv_idx = px & !1;
+            let cb = uv_row[uv_idx] as f32 - 128.0;
+            let cr = uv_row[uv_idx + 1] as f32 - 128.0;
+            let y = (y_tv as f32 - 16.0) * INV_219;
 
-            let y = (y_tv - 16.0) / 219.0;
-            let cb = (cb_tv - 128.0) / 224.0;
-            let cr = (cr_tv - 128.0) / 224.0;
-
-            let r = y + 1.5748 * cr;
-            let g = y - 0.187324 * cb - 0.468124 * cr;
-            let b = y + 1.8556 * cb;
-
-            let off = (y_row + px) * 4;
-            out[off] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[off + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[off + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[off + 3] = 255;
+            let r = (y + R_CR * cr).clamp(0.0, 1.0) * 255.0;
+            let g = (y - G_CB * cb - G_CR * cr).clamp(0.0, 1.0) * 255.0;
+            let b = (y + B_CB * cb).clamp(0.0, 1.0) * 255.0;
+            out.extend_from_slice(&[r.round() as u8, g.round() as u8, b.round() as u8, 255]);
         }
     }
 }
