@@ -87,6 +87,7 @@ impl InlinePostprod {
                 spec.uses_depth_tex,
                 spec.uses_normal_tex,
                 spec.uses_matte_tex,
+                false,
                 &format!("inline-pp-bgl-{idx}"),
             );
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -136,6 +137,7 @@ impl InlinePostprod {
                     depth_v,
                     normal_v,
                     matte_v,
+                    None,
                     &format!("inline-pp-bg-{idx}-s{i}"),
                 )
             });

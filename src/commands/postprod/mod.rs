@@ -43,6 +43,8 @@ struct PostprodMeta {
     shaders: Vec<String>,
     shader_sha256s: Vec<String>,
     pass_count: usize,
+    uses_history: bool,
+    warmup_frames: usize,
     started: Instant,
 }
 
@@ -87,6 +89,8 @@ impl PostprodMeta {
             shaders: self.shaders,
             shader_sha256s: self.shader_sha256s,
             pass_count: self.pass_count,
+            uses_history: self.uses_history,
+            warmup_frames: self.warmup_frames,
             width,
             height,
             fps,
@@ -119,6 +123,7 @@ fn render_single_frame_png(
     params: &mut PostParams,
     rgba: &[u8],
     frame_idx: usize,
+    warmup_frames: usize,
     fps: f64,
     duration_s: f64,
     wipe_mode: Option<WipeMode>,
@@ -127,12 +132,31 @@ fn render_single_frame_png(
     params.bake(fps);
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
-    let u = build_post_uniforms(width, height, frame_idx, fps, duration_s, params);
     let mut sink = SingleFrameSink {
         out: None,
         frame_bytes: (width as usize) * (height as usize) * 4,
     };
     let wipe_x = wipe_mode.map(|w| w.split_x(0, 1));
+    if renderer.uses_history() && warmup_frames > 0 {
+        for wi in (1..=warmup_frames).rev() {
+            let wf = frame_idx.saturating_sub(wi);
+            let wu = build_post_uniforms(width, height, wf, fps, duration_s, params);
+            renderer.submit_frame(
+                FrameTag {
+                    frame_idx: wf,
+                    pass_idx: 0,
+                    shot_num: 1,
+                    lens_mm: 0.0,
+                },
+                rgba,
+                &wu,
+                wipe_x,
+                &mut sink,
+            )?;
+        }
+        sink.out = None;
+    }
+    let u = build_post_uniforms(width, height, frame_idx, fps, duration_s, params);
     renderer.submit_frame(
         FrameTag {
             frame_idx,
@@ -171,6 +195,7 @@ fn load_pass_specs(
                 uses_depth_tex: rep.uses_depth_tex,
                 uses_normal_tex: rep.uses_normal_tex,
                 uses_matte_tex: rep.uses_matte_tex,
+                uses_prev_tex: rep.uses_prev_tex,
                 scale_div: pass.scale_div,
             });
             shader_paths.push(label);
@@ -192,6 +217,7 @@ fn load_pass_specs(
             uses_depth_tex: false,
             uses_normal_tex: false,
             uses_matte_tex: false,
+            uses_prev_tex: rep.uses_prev_tex,
             scale_div: 1,
         });
         shader_paths.push(sp.display().to_string());
@@ -361,6 +387,8 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         shaders: shader_paths,
         shader_sha256s,
         pass_count: total_passes + extras.pass_count(),
+        uses_history: pass_specs.iter().any(|s| s.uses_prev_tex),
+        warmup_frames: args.warmup,
         started,
     };
 
@@ -421,6 +449,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             &mut params,
             &rgba,
             0,
+            args.warmup,
             24.0,
             1.0 / 24.0,
             wipe_mode,
@@ -528,6 +557,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             &mut params,
             &rgba,
             still_frame,
+            args.warmup,
             meta.fps,
             meta.duration,
             wipe_mode,
@@ -703,6 +733,10 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         },
     )?;
 
+    let mut warmup_sink = SingleFrameSink {
+        out: None,
+        frame_bytes: (width as usize) * (height as usize) * 4,
+    };
     let mut processed = 0usize;
     while processed < count {
         let Some(mut rgba) = reader.next_frame()? else {
@@ -712,6 +746,26 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             pack_mask_alpha(&mut rgba, gray);
         }
         let frame_idx = start_frame + processed;
+        if processed == 0 && renderer.uses_history() && args.warmup > 0 {
+            for wi in (1..=args.warmup).rev() {
+                let wf = frame_idx.saturating_sub(wi);
+                let wu = build_post_uniforms(width, height, wf, meta.fps, meta.duration, &params);
+                renderer.submit_frame(
+                    FrameTag {
+                        frame_idx: wf,
+                        pass_idx: 0,
+                        shot_num: 1,
+                        lens_mm: 0.0,
+                    },
+                    &rgba,
+                    &wu,
+                    wipe_mode.map(|w| w.split_x(0, count)),
+                    &mut warmup_sink,
+                )?;
+            }
+            renderer.flush(&mut warmup_sink)?;
+            warmup_sink.out = None;
+        }
         let u = build_post_uniforms(width, height, frame_idx, meta.fps, meta.duration, &params);
         let wipe_x = wipe_mode.map(|w| w.split_x(processed, count));
         renderer.submit_frame(
@@ -862,6 +916,7 @@ fn run_generate_mode(
             params,
             &blank_rgba,
             still_idx,
+            args.warmup,
             fps,
             duration_s,
             wipe_mode,
@@ -964,6 +1019,30 @@ fn run_generate_mode(
         #[cfg(feature = "overlay-2d")]
         overlay: None,
     };
+
+    if renderer.uses_history() && args.warmup > 0 {
+        let mut warmup_sink = SingleFrameSink {
+            out: None,
+            frame_bytes: (width as usize) * (height as usize) * 4,
+        };
+        for wi in (1..=args.warmup).rev() {
+            let wf = start_frame.saturating_sub(wi);
+            let wu = build_post_uniforms(width, height, wf, fps, duration_s, params);
+            renderer.submit_frame(
+                FrameTag {
+                    frame_idx: wf,
+                    pass_idx: 0,
+                    shot_num: 1,
+                    lens_mm: 0.0,
+                },
+                &blank_rgba,
+                &wu,
+                wipe_mode.map(|w| w.split_x(0, frames)),
+                &mut warmup_sink,
+            )?;
+        }
+        renderer.flush(&mut warmup_sink)?;
+    }
 
     for i in 0..frames {
         let f = start_frame + i;

@@ -34,6 +34,14 @@ impl PostPreset {
                 || pass.wgsl.contains("matte_tex")
         })
     }
+
+    /// Returns `true` when any pass samples the temporal history texture (`prev_tex` at `@binding(7)`),
+    /// which is maintained as an `Rgba16Float` feedback buffer in `mg-render postprod`.
+    pub fn requires_history(&self) -> bool {
+        self.passes
+            .iter()
+            .any(|pass| pass.wgsl.contains("prev_tex"))
+    }
 }
 
 const PRINT_HALO_H: &str = include_str!("../shader/presets/print_halo_h.wgsl");
@@ -64,6 +72,10 @@ const VOLUMETRIC_FOG: &str = include_str!("../shader/presets/volumetric_fog.wgsl
 const SOFT_SMOKE: &str = include_str!("../shader/presets/soft_smoke.wgsl");
 const STYLIZED_FIRE: &str = include_str!("../shader/presets/stylized_fire.wgsl");
 const GOD_RAYS: &str = include_str!("../shader/presets/god_rays.wgsl");
+const MOTION_TRAILS: &str = include_str!("../shader/presets/motion_trails.wgsl");
+const DEFLICKER: &str = include_str!("../shader/presets/deflicker.wgsl");
+const SSGI_RAW: &str = include_str!("../shader/presets/ssgi_raw.wgsl");
+const SSGI_COMPOSITE: &str = include_str!("../shader/presets/ssgi_composite.wgsl");
 
 static BUILTIN_PRESETS: &[PostPreset] = &[
     PostPreset {
@@ -595,6 +607,79 @@ static BUILTIN_PRESETS: &[PostPreset] = &[
             scale_div: 1,
         }],
     },
+    PostPreset {
+        name: "motion-trails",
+        category: "vfx",
+        signature: "Long-exposure temporal light trails and highlight echoes using an Rgba16Float history buffer (auto-resets on hard cuts).",
+        optics: "Decays previous output from prev_tex (@binding(7)), gates by luminance threshold, applies RGB tint and optional vertical drift, and composites with max/screen blend while ignoring cleared (alpha=0) history frames.",
+        risk: "High decay values (>= 0.92) on bright moving backgrounds can wash out dark subjects and obscure silhouettes.",
+        check: "Scrub across a hard cut to confirm history resets cleanly with zero ghost bleed, and check fast-moving highlights.",
+        bypass: "Unprocessed input frame (or params0.z = 0.0).",
+        params_doc: &[
+            "params0 = [decay, threshold, blend, drift_px_y]",
+            "params1 = [tint_r, tint_g, tint_b, mix_mode (0=max+add, 1=max)]",
+        ],
+        default_params_json: r#"{
+  "params0": [0.84, 0.35, 0.9, 0.0],
+  "params1": [0.95, 0.85, 1.0, 0.0]
+}"#,
+        tags: &[
+            "temporal", "trails", "motion", "blur", "echo", "light", "vfx",
+        ],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "motion_trails.wgsl",
+            wgsl: MOTION_TRAILS,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "deflicker",
+        category: "restore",
+        signature: "Motion-aware temporal deflicker and subtle denoise stabilizing static regions via prev_tex without ghosting on motion.",
+        optics: "Compares current frame against prev_tex (@binding(7)) in linear space; blends only where per-channel delta falls below motion_threshold, with optional luma-only mode.",
+        risk: "Setting motion_threshold too high causes trailing ghosts on subtle camera pans or low-contrast textures.",
+        check: "Compare a static textured wall and a fast-moving silhouette side-by-side across consecutive frames.",
+        bypass: "Unprocessed input frame (or params0.x = 0.0).",
+        params_doc: &["params0 = [strength, motion_threshold, luma_only (0=rgb, 1=luma), unused]"],
+        default_params_json: r#"{
+  "params0": [0.55, 0.08, 0.0, 0.0]
+}"#,
+        tags: &["temporal", "deflicker", "denoise", "stabilize", "restore"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "deflicker.wgsl",
+            wgsl: DEFLICKER,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "ssgi",
+        category: "lighting",
+        signature: "Stateless half-resolution screen-space global illumination (color bounce) with bilateral depth/normal upsample.",
+        optics: "Pass 1 (half-res) marches 4 golden-angle rays x 3 steps over depth_tex/normal_tex/src_tex; pass 2 performs a 5-tap depth/normal bilateral upsample and adds indirect bounce onto orig_tex.",
+        risk: "High intensity can lift dark ambient shadows or introduce subtle screen-edge color drop when bright walls leave the frustum.",
+        check: "Compare colored ground bounce near hero walls against the dry guide render with `mg-render diff`.",
+        bypass: "Unprocessed input frame (or params0.x = 0.0).",
+        params_doc: &["params0 = [intensity, radius_px, bias, thickness]"],
+        default_params_json: r#"{
+  "params0": [0.65, 44.0, 0.08, 2.5]
+}"#,
+        tags: &["ssgi", "gi", "bounce", "lighting", "gbuffer", "render-only"],
+        consumes_mask: false,
+        passes: &[
+            PresetPass {
+                file_name: "ssgi_raw.wgsl",
+                wgsl: SSGI_RAW,
+                scale_div: 2,
+            },
+            PresetPass {
+                file_name: "ssgi_composite.wgsl",
+                wgsl: SSGI_COMPOSITE,
+                scale_div: 1,
+            },
+        ],
+    },
 ];
 
 pub fn all_presets() -> &'static [PostPreset] {
@@ -685,7 +770,7 @@ mod tests {
 
     #[test]
     fn all_builtin_presets_validate_and_have_complete_metadata() {
-        assert_eq!(all_presets().len(), 20);
+        assert_eq!(all_presets().len(), 23);
         let mut names = HashSet::new();
         for p in all_presets() {
             assert!(names.insert(p.name), "duplicate preset name: {}", p.name);
@@ -740,9 +825,17 @@ mod tests {
                 "ssr",
                 "sdf-raymarch",
                 "volumetric-fog",
-                "soft-smoke"
+                "soft-smoke",
+                "ssgi"
             ]
         );
+
+        let temp: Vec<&str> = all_presets()
+            .iter()
+            .filter(|p| p.requires_history())
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(temp, vec!["motion-trails", "deflicker"]);
 
         assert!(find_preset("FILM_PRINT").is_some());
     }

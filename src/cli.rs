@@ -246,6 +246,18 @@ pub struct RenderArgs {
     #[arg(long)]
     pub quad_view: bool,
 
+    /// With --still, render via cross-platform compute BVH path tracing on wgpu (soft shadows, multi-bounce GI, GGX).
+    #[arg(long)]
+    pub pathtrace: bool,
+
+    /// Samples per pixel for `--still --pathtrace` (default 32).
+    #[arg(long, default_value_t = 32)]
+    pub spp: u32,
+
+    /// Maximum ray bounces for `--still --pathtrace` (default 4).
+    #[arg(long, default_value_t = 4)]
+    pub bounces: u32,
+
     /// Write a PNG contact sheet with HUD timecodes (enabled automatically with --draft).
     #[arg(long)]
     pub contact_sheet: bool,
@@ -436,6 +448,10 @@ pub struct PostprodArgs {
     /// Process a single frame from a video input and save as PNG.
     #[arg(long)]
     pub still: Option<usize>,
+
+    /// Number of warmup frames to run before output to prime temporal history (`prev_tex`).
+    #[arg(long, default_value_t = 0)]
+    pub warmup: usize,
 
     /// Write a uniform PNG contact sheet with HUD timecodes (enabled automatically with --draft).
     #[arg(long)]

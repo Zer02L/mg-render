@@ -100,6 +100,90 @@ pub(super) fn run_still_mode(
         registry,
     )];
 
+    if args.pathtrace {
+        let out_path = args.out.clone().unwrap_or_else(|| {
+            PathBuf::from("renders").join(format!(
+                "{}-pathtrace-f{still_frame:04}.png",
+                req.scene_stem
+            ))
+        });
+        check_no_overwrite(&[out_path.as_path()], args.force)?;
+        let (buf, adapter, _tri_count) = crate::gpu::render_pathtrace_still(
+            &base_u,
+            &rt.scene_data().triangles,
+            &rt.scene_data().instances,
+            registry,
+            &crate::gpu::PathtraceConfig {
+                spp: args.spp,
+                max_bounces: args.bounces,
+                seed: 42,
+                software: args.software,
+            },
+        )?;
+        let mut final_buf = buf;
+        #[cfg(feature = "overlay-2d")]
+        if rt.has_overlay()
+            && let Some(ov) =
+                rt.render_overlay_for_frame(still_frame, width, height, Some(base_u))?
+        {
+            crate::overlay::composite_pixmap_over_rgba(&mut final_buf, width, height, &ov);
+        }
+        write_png_rgba(&out_path, width, height, &final_buf)?;
+        let (retained_meshes, models_loaded) = registry.retained_summary();
+        let report = RenderReport {
+            schema_version: crate::cli::SCHEMA_VERSION,
+            ok: true,
+            scene: rt.path.clone(),
+            scene_sha256: req.scene_sha256.clone(),
+            pass: "pathtrace".to_string(),
+            width,
+            height,
+            fps,
+            start_frame: still_frame,
+            frame_count: 1,
+            jobs: 1,
+            msaa: 1,
+            guides: args.guides,
+            shadows: "pathtrace".to_string(),
+            data_lossless: false,
+            post_passes: 0,
+            post_uses_gbuffer: false,
+            depth_range: depth_range_json,
+            zero_copy_readback: false,
+            encoder: None,
+            adapter,
+            video_path: None,
+            video_sha256: None,
+            still_path: Some(out_path.display().to_string()),
+            contact_sheet_path: None,
+            cuts_path: None,
+            manifest_path: None,
+            video: None,
+            pass_outputs: vec![PassOutputReport {
+                pass: "pathtrace".to_string(),
+                video_path: None,
+                video_sha256: None,
+                still_path: Some(out_path.display().to_string()),
+                video: None,
+            }],
+            framing,
+            audit: None,
+            audio_audit: None,
+            vars: if rt.vars.is_empty() {
+                None
+            } else {
+                Some(rt.vars.clone())
+            },
+            cache_hit_shots: None,
+            cache_miss_shots: None,
+            retained_meshes,
+            models_loaded,
+            elapsed_seconds: req.started.elapsed().as_secs_f64(),
+        };
+        emit_render_report(&report, args.json);
+        return Ok(());
+    }
+
     let mut renderer =
         FrameRenderer::open(width, height, args.software, args.cpu_raster, args.msaa);
     renderer.set_shadow_mode(args.shadows);

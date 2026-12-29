@@ -17,6 +17,7 @@ categories = ["command-line-utilities", "rendering", "multimedia::video"]
 [features]
 default = ["overlay-2d", "audio-mix"]
 overlay-2d = ["dep:tiny-skia", "dep:ab_glyph", "dep:taffy", "dep:roxmltree"]
+rich-2d = ["overlay-2d", "dep:cosmic-text"]
 audio-mix = []
 
 [dependencies]
@@ -39,6 +40,7 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 ab_glyph = { version = "0.2.32", optional = true }
 taffy = { version = "0.14.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"], optional = true }
 roxmltree = { version = "0.20.0", default-features = false, features = ["std"], optional = true }
+cosmic-text = { version = "0.12.1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["vulkan"] }

@@ -14,6 +14,7 @@ struct PresetSummary {
     category: &'static str,
     pass_count: usize,
     requires_gbuffer: bool,
+    requires_history: bool,
     signature: &'static str,
     tags: &'static [&'static str],
 }
@@ -42,6 +43,7 @@ struct PresetRecipeReport {
     params_doc: &'static [&'static str],
     default_params: Value,
     requires_gbuffer: bool,
+    requires_history: bool,
     tags: &'static [&'static str],
     passes: Vec<&'static str>,
     example_command: String,
@@ -115,6 +117,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             params_doc: preset.params_doc,
             default_params,
             requires_gbuffer: preset.requires_gbuffer(),
+            requires_history: preset.requires_history(),
             tags: preset.tags,
             passes: preset.passes.iter().map(|p| p.file_name).collect(),
             example_command: build_example_cmd(preset, None),
@@ -122,10 +125,11 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
         if args.json {
             println!("{}", serde_json::to_string_pretty(&rep)?);
         } else {
-            let mode_tag = if rep.requires_gbuffer {
-                " [render-only]"
-            } else {
-                ""
+            let mode_tag = match (rep.requires_gbuffer, rep.requires_history) {
+                (true, true) => " [render-only, temporal]",
+                (true, false) => " [render-only]",
+                (false, true) => " [temporal]",
+                (false, false) => "",
             };
             println!(
                 "{} [{}] ({} pass{}){mode_tag}",
@@ -200,6 +204,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             params_doc: preset.params_doc,
             default_params,
             requires_gbuffer: preset.requires_gbuffer(),
+            requires_history: preset.requires_history(),
             tags: preset.tags,
             passes: preset.passes.iter().map(|p| p.file_name).collect(),
             example_command: example_command.clone(),
@@ -244,6 +249,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             category: p.category,
             pass_count: p.passes.len(),
             requires_gbuffer: p.requires_gbuffer(),
+            requires_history: p.requires_history(),
             signature: p.signature,
             tags: p.tags,
         })
@@ -261,10 +267,11 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
         println!("no matching presets found");
     } else {
         for p in &rep.presets {
-            let tag = if p.requires_gbuffer {
-                " [render-only]"
-            } else {
-                ""
+            let tag = match (p.requires_gbuffer, p.requires_history) {
+                (true, true) => " [render-only, temporal]",
+                (true, false) => " [render-only]",
+                (false, true) => " [temporal]",
+                (false, false) => "",
             };
             println!(
                 "{:<18} {:<11} {}p{}  {}",

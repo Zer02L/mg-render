@@ -4,6 +4,7 @@ mod batch;
 mod context;
 mod nv12;
 mod overlay_comp;
+mod pathtrace;
 mod pipeline;
 mod postprod;
 mod probe;
@@ -15,6 +16,7 @@ mod transition;
 #[allow(unused_imports)]
 pub use context::GpuContext;
 pub use nv12::nv12_to_rgba;
+pub use pathtrace::{PathtraceConfig, render_pathtrace_still};
 pub use postprod::{
     InlinePostConfig, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode,
     PostPassSpec, PostprodExtras, PostprodRenderer, WipeMode,

@@ -85,6 +85,7 @@ pub struct ShaderValidationReport {
     pub uses_normal_tex: bool,
     pub uses_matte_tex: bool,
     pub uses_gbuffer: bool,
+    pub uses_prev_tex: bool,
     pub elapsed_ms: f64,
 }
 
@@ -230,6 +231,7 @@ pub fn validate_postprod_shader_source(
     let mut found_depth_tex = false;
     let mut found_normal_tex = false;
     let mut found_matte_tex = false;
+    let mut found_prev_tex = false;
 
     for (_, gv) in module.global_variables.iter() {
         let Some(ref binding) = gv.binding else {
@@ -308,9 +310,17 @@ pub fn validate_postprod_shader_source(
                 }
                 found_matte_tex = true;
             }
+            7 => {
+                if !is_sampled_tex_2d_f32(&ty.inner) {
+                    bail!(
+                        "{path_str}: optional `@group(0) @binding(7)` (`prev_tex`) must be `texture_2d<f32>`"
+                    );
+                }
+                found_prev_tex = true;
+            }
             other => {
                 bail!(
-                    "{path_str}: unsupported `@group(0) @binding({other})` in postprod shader (allowed: 0=PostUniforms, 1=src_tex, 2=sampler, optional 3=orig_tex, optional G-buffer for `render --post-shader`: 4=depth_tex, 5=normal_tex, 6=matte_tex)"
+                    "{path_str}: unsupported `@group(0) @binding({other})` in postprod shader (allowed: 0=PostUniforms, 1=src_tex, 2=sampler, optional 3=orig_tex, optional G-buffer for `render --post-shader`: 4=depth_tex, 5=normal_tex, 6=matte_tex, optional temporal history for `postprod`: 7=prev_tex)"
                 );
             }
         }
@@ -332,7 +342,8 @@ pub fn validate_postprod_shader_source(
         + usize::from(found_orig_tex)
         + usize::from(found_depth_tex)
         + usize::from(found_normal_tex)
-        + usize::from(found_matte_tex);
+        + usize::from(found_matte_tex)
+        + usize::from(found_prev_tex);
 
     Ok(ShaderValidationReport {
         schema_version: SCHEMA_VERSION,
@@ -346,6 +357,7 @@ pub fn validate_postprod_shader_source(
         uses_normal_tex: found_normal_tex,
         uses_matte_tex: found_matte_tex,
         uses_gbuffer,
+        uses_prev_tex: found_prev_tex,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -442,13 +454,21 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         );
 
         let bad_binding =
-            format!("{VALID_FX}\n@group(0) @binding(7) var extra_tex: texture_2d<f32>;\n");
+            format!("{VALID_FX}\n@group(0) @binding(8) var extra_tex: texture_2d<f32>;\n");
         assert!(
             validate_postprod_shader_source("fx.wgsl", &bad_binding, std::time::Instant::now())
                 .unwrap_err()
                 .to_string()
-                .contains("@binding(7)")
+                .contains("@binding(8)")
         );
+
+        let prev_fx = format!("{VALID_FX}\n@group(0) @binding(7) var prev_tex: texture_2d<f32>;\n");
+        let prep =
+            validate_postprod_shader_source("temp.wgsl", &prev_fx, std::time::Instant::now())
+                .unwrap();
+        assert!(prep.uses_prev_tex);
+        assert!(!prep.uses_gbuffer);
+        assert_eq!(prep.bindings_checked, 4);
 
         let gbuf_fx = format!(
             "{VALID_FX}\n@group(0) @binding(4) var depth_tex: texture_2d<f32>;\n@group(0) @binding(5) var normal_tex: texture_2d<f32>;\n@group(0) @binding(6) var matte_tex: texture_2d<f32>;\n"

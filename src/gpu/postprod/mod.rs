@@ -19,14 +19,58 @@ use super::readback::{FrameConsumer, FrameTag, RING_SIZE, ReadbackRing};
 use super::renderer::encode_output_copy;
 use super::shader_abi::{POSTPROD_VS_WGSL, PostUniforms};
 use types::{
-    MaskUniforms, POST_MASK_COMPOSITE_WGSL, POST_WIPE_WGSL, PostPass, PostTargets, TexId,
-    WipeUniforms, build_lut_pass, create_post_sampler, create_post_uniform_ring,
-    encode_post_passes, make_aux_orig_bgl, make_fullscreen_pipeline, make_pass_bg, make_post_bgl,
-    make_ring_bgs, next_ping_pong_dst, resolve_effective_scales, write_post_uniforms,
+    MaskUniforms, POST_HISTORY_BLIT_WGSL, POST_MASK_COMPOSITE_WGSL, POST_WIPE_WGSL, PostPass,
+    PostTargets, TexId, WipeUniforms, build_lut_pass, create_post_sampler,
+    create_post_uniform_ring, encode_post_passes, make_aux_orig_bgl, make_flex_bg, make_flex_bgl,
+    make_fullscreen_pipeline, make_pass_bg, make_ring_bgs, next_ping_pong_dst,
+    resolve_effective_scales, write_post_uniforms,
 };
 
+struct HistoryState {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bg: wgpu::BindGroup,
+    prev_luma_thumb: Option<[u8; 64]>,
+    valid: bool,
+}
+
+fn luma_thumb_8x8(rgba: &[u8], width: u32, height: u32) -> [u8; 64] {
+    let mut thumb = [0u8; 64];
+    if width == 0 || height == 0 {
+        return thumb;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    for gy in 0..8usize {
+        let y = ((gy * 2 + 1) * h / 16).min(h - 1);
+        for gx in 0..8usize {
+            let x = ((gx * 2 + 1) * w / 16).min(w - 1);
+            let idx = (y * w + x) * 4;
+            if idx + 2 < rgba.len() {
+                let r = rgba[idx] as u32;
+                let g = rgba[idx + 1] as u32;
+                let b = rgba[idx + 2] as u32;
+                thumb[gy * 8 + gx] = ((r * 54 + g * 183 + b * 19) >> 8) as u8;
+            }
+        }
+    }
+    thumb
+}
+
+fn is_hard_cut(prev: &[u8; 64], curr: &[u8; 64]) -> bool {
+    let mad: u32 = prev
+        .iter()
+        .zip(curr.iter())
+        .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs())
+        .sum();
+    // Mean abs luma jump > 64/255 (~0.25) indicates a scene cut; reset temporal feedback.
+    mad > 64 * 64
+}
+
 /// Multi-pass GPU fullscreen post-production renderer using full/half-res ping-pong
-/// `Rgba8Unorm` targets, optional GPU NV12 packing, and triple-buffered rings.
+/// `Rgba8Unorm` targets, optional `Rgba16Float` temporal history (`prev_tex`),
+/// optional GPU NV12 packing, and triple-buffered rings.
 pub struct PostprodRenderer {
     ctx: GpuContext,
     targets: PostTargets,
@@ -38,6 +82,7 @@ pub struct PostprodRenderer {
     uniforms_half: Option<[wgpu::Buffer; RING_SIZE]>,
     wipe_uniforms: Option<[wgpu::Buffer; RING_SIZE]>,
     orig_texs: [wgpu::Texture; RING_SIZE],
+    history: Option<HistoryState>,
     nv12: Option<Nv12Converter>,
     nv12_bg_final: Option<wgpu::BindGroup>,
 
@@ -77,22 +122,20 @@ impl PostprodRenderer {
                 label: Some("postprod-vs"),
                 source: wgpu::ShaderSource::Wgsl(POSTPROD_VS_WGSL.into()),
             });
-        let bgl3 = make_post_bgl(&ctx.device, false);
-        let bgl4 = make_post_bgl(&ctx.device, true);
-        let pl3 = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("postprod-pl-3"),
-                bind_group_layouts: &[Some(&bgl3)],
-                immediate_size: 0,
-            });
-        let pl4 = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("postprod-pl-4"),
-                bind_group_layouts: &[Some(&bgl4)],
-                immediate_size: 0,
-            });
+        let uses_history = specs.iter().any(|s| s.uses_prev_tex);
+        let hist_tex_view = uses_history.then(|| {
+            let tex = create_target_texture(
+                &ctx.device,
+                "postprod-history-f16",
+                width,
+                height,
+                1,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        });
 
         let sampler = create_post_sampler(&ctx.device, "postprod-sampler");
         let uniforms_full = create_post_uniform_ring(&ctx.device, "postprod-uniform-full");
@@ -121,11 +164,27 @@ impl PostprodRenderer {
         let mut passes = Vec::with_capacity(total_passes);
 
         for (idx, spec) in specs.iter().enumerate() {
+            let bgl = make_flex_bgl(
+                &ctx.device,
+                spec.uses_orig_tex,
+                false,
+                false,
+                false,
+                spec.uses_prev_tex,
+                &format!("postprod-bgl-{idx}"),
+            );
+            let pl = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(&format!("postprod-pl-{idx}")),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
             let pipeline = make_fullscreen_pipeline(
                 &ctx.device,
                 &vs_module,
                 &spec.wgsl,
-                if spec.uses_orig_tex { &pl4 } else { &pl3 },
+                &pl,
                 format,
                 ctx.pipeline_cache.as_ref(),
                 &format!("postprod-pipeline-{idx}"),
@@ -140,15 +199,22 @@ impl PostprodRenderer {
             } else {
                 &uniforms_full
             };
-            let bgl = if spec.uses_orig_tex { &bgl4 } else { &bgl3 };
+            let hist_v = spec
+                .uses_prev_tex
+                .then(|| hist_tex_view.as_ref().map(|(_, v)| v))
+                .flatten();
             let bgs = make_ring_bgs(|i| {
-                Ok(make_pass_bg(
+                Ok(make_flex_bg(
                     &ctx.device,
-                    bgl,
+                    &bgl,
                     &u_ring[i],
                     targets.view_for(prev_tex, &orig_views[i])?,
                     &sampler,
                     spec.uses_orig_tex.then_some(&orig_views[i]),
+                    None,
+                    None,
+                    None,
+                    hist_v,
                     &format!("pp-pass{idx}-slot{i}"),
                 ))
             })?;
@@ -286,6 +352,70 @@ impl PostprodRenderer {
         let final_is_ping = matches!(prev_tex, TexId::PingFull);
         let final_view = targets.final_view(final_is_ping);
 
+        let history = hist_tex_view.map(|(tex, view)| {
+            let blit_bgl = ctx
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("postprod-hist-blit-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+            let blit_pl = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("postprod-hist-blit-pl"),
+                    bind_group_layouts: &[Some(&blit_bgl)],
+                    immediate_size: 0,
+                });
+            let blit_pipeline = make_fullscreen_pipeline(
+                &ctx.device,
+                &vs_module,
+                POST_HISTORY_BLIT_WGSL,
+                &blit_pl,
+                wgpu::TextureFormat::Rgba16Float,
+                ctx.pipeline_cache.as_ref(),
+                "postprod-hist-blit-pipeline",
+            );
+            let blit_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("postprod-hist-blit-bg"),
+                layout: &blit_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(final_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            HistoryState {
+                _tex: tex,
+                view,
+                blit_pipeline,
+                blit_bg,
+                prev_luma_thumb: None,
+                valid: false,
+            }
+        });
+
         let (nv12, nv12_bg_final, pixel_format, readback) =
             if prefer_nv12 && supports_nv12(&ctx.adapter, width, height) {
                 let conv = Nv12Converter::new_for_adapter(
@@ -315,10 +445,22 @@ impl PostprodRenderer {
             uniforms_half,
             wipe_uniforms,
             orig_texs,
+            history,
             nv12,
             nv12_bg_final,
             readback,
         })
+    }
+
+    pub fn uses_history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    pub fn reset_history(&mut self) {
+        if let Some(ref mut h) = self.history {
+            h.valid = false;
+            h.prev_luma_thumb = None;
+        }
     }
 
     pub fn adapter_info(&self) -> &AdapterReport {
@@ -405,6 +547,34 @@ impl PostprodRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("postprod-encoder"),
             });
+        // Reset Rgba16Float history texture to (0,0,0,0) on first frame or detected hard cut.
+        if let Some(ref mut hist) = self.history {
+            let thumb = luma_thumb_8x8(rgba_in, w, h);
+            let cut = hist
+                .prev_luma_thumb
+                .as_ref()
+                .is_some_and(|prev| is_hard_cut(prev, &thumb));
+            if !hist.valid || cut {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprod-history-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hist.view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            hist.prev_luma_thumb = Some(thumb);
+            hist.valid = true;
+        }
         encode_post_passes(
             &mut encoder,
             &self.targets,
@@ -412,6 +582,28 @@ impl PostprodRenderer {
             slot_idx,
             "postprod-pass",
         )?;
+        // Save final output into Rgba16Float history buffer (alpha=1.0) for the next frame.
+        if let Some(ref hist) = self.history {
+            let mut blit = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("postprod-history-blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &hist.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit.set_pipeline(&hist.blit_pipeline);
+            blit.set_bind_group(0, &hist.blit_bg, &[]);
+            blit.draw(0..3, 0..1);
+        }
 
         let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_final.as_ref());
         encode_output_copy(
@@ -445,6 +637,7 @@ mod tests {
             ("post_lut.wgsl", POST_LUT_WGSL),
             ("post_mask_composite.wgsl", POST_MASK_COMPOSITE_WGSL),
             ("post_wipe.wgsl", POST_WIPE_WGSL),
+            ("post_history_blit.wgsl", POST_HISTORY_BLIT_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name} parse failed: {}", e.emit_to_string(src)));

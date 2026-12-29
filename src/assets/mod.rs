@@ -2,6 +2,12 @@
 
 mod glb;
 mod primitives;
+pub mod sdf_bake;
+
+pub use sdf_bake::{
+    DEFAULT_SDF_RES, MAX_SDF_NODES, MAX_SDF_RES, MIN_SDF_RES, SdfNode, SdfOp, SdfShape,
+    auto_sdf_bounds, bake_sdf_surface_nets, sdf_cache_key,
+};
 
 use anyhow::{Context, Result, bail};
 use glam::{Mat3, Vec3};
@@ -259,6 +265,25 @@ impl LocalAssetCache {
         self.models.insert(key, handle);
         Ok(handle)
     }
+
+    pub fn get_or_create_sdf(
+        &mut self,
+        nodes: &[SdfNode],
+        resolution: usize,
+        bounds: Option<(Vec3, Vec3)>,
+    ) -> Result<MeshHandle> {
+        let (bmin, bmax) = bounds.unwrap_or_else(|| auto_sdf_bounds(nodes));
+        let key = sdf_cache_key(nodes, resolution, bmin, bmax);
+        if let Some(&h) = self.models.get(&key) {
+            return Ok(h);
+        }
+        let mesh = self
+            .registry
+            .get_or_create_sdf(&key, nodes, resolution, Some((bmin, bmax)))?;
+        let handle = MeshHandle::from(mesh.as_ref());
+        self.models.insert(key, handle);
+        Ok(handle)
+    }
 }
 
 pub struct RegistryInner {
@@ -410,6 +435,31 @@ impl AssetRegistry {
             }
         }
         let (tris, aabb_min, aabb_max) = build_extrude_mesh(poly, depth, bevel);
+        let telemetry_points = build_telemetry_points(&tris, aabb_min, aabb_max);
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+            return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+        }
+        let mesh =
+            register_mesh_locked(&mut inner, tris, aabb_min, aabb_max, telemetry_points, None)?;
+        inner.rel_path_cache.insert(cache_key.to_string(), mesh.id);
+        Ok(mesh)
+    }
+
+    pub fn get_or_create_sdf(
+        &self,
+        cache_key: &str,
+        nodes: &[SdfNode],
+        resolution: usize,
+        bounds: Option<(Vec3, Vec3)>,
+    ) -> Result<Arc<RetainedMesh>> {
+        {
+            let inner = self.read();
+            if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+                return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+            }
+        }
+        let (tris, aabb_min, aabb_max) = bake_sdf_surface_nets(nodes, resolution, bounds)?;
         let telemetry_points = build_telemetry_points(&tris, aabb_min, aabb_max);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = inner.rel_path_cache.get(cache_key) {

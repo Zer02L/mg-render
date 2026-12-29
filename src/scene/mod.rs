@@ -23,7 +23,7 @@ pub use shadow::{
 };
 pub use transition::{TransitionKind, TransitionSpec, blend_transition_rgba};
 pub use types::{
-    AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INST_FLAG_CAST_SHADOW,
+    AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INK_FLAG, INST_FLAG_CAST_SHADOW,
     INST_FLAG_OVERRIDE_COLOR, INST_FLAG_PBR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES,
     MAX_INSTANCES, MESH_TRI_SMOOTH_NORMAL, MannequinSpec, MeshId, MeshTriangle, PbrMaterial,
     RenderPass, SceneInstance, ShadowMode, ShadowUniforms, Triangle, TubeSpec, decode_oct_normal,

@@ -245,7 +245,8 @@ fn p0_presets_and_capabilities_flag_gbuffer_presets() {
             "ssr",
             "sdf-raymarch",
             "volumetric-fog",
-            "soft-smoke"
+            "soft-smoke",
+            "ssgi"
         ]
     );
 
@@ -843,4 +844,449 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     assert_eq!(v_mp4["ok"], true);
     assert_eq!(v_mp4["frame_count"], 8);
     assert!(out_mp4.is_file());
+}
+
+#[test]
+fn p2_postprod_temporal_history_trails_cut_reset_and_warmup() {
+    use mg_render::gpu::{
+        FrameConsumer, FrameTag, PostPassSpec, PostUniforms, PostprodExtras, PostprodRenderer,
+        prepare_postprod_shader_source,
+    };
+    use mg_render::postprod::find_preset;
+
+    // 1. Metadata checks: capabilities & presets flag temporal presets accurately.
+    let caps = run_json(&["capabilities", "--json"]);
+    let temp: Vec<&str> = caps["temporal_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(temp.contains(&"motion-trails"));
+    assert!(temp.contains(&"deflicker"));
+
+    let presets = run_json(&["presets", "--json"]);
+    let mt = presets["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "motion-trails")
+        .unwrap();
+    assert_eq!(mt["requires_history"], true);
+    assert_eq!(mt["requires_gbuffer"], false);
+
+    // 2. Direct GPU test of motion-trails persistence and auto hard-cut reset.
+    let preset = find_preset("motion-trails").unwrap();
+    let (wgsl, rep) =
+        prepare_postprod_shader_source("motion_trails", preset.passes[0].wgsl).unwrap();
+    assert!(rep.uses_prev_tex);
+    let specs = vec![PostPassSpec {
+        wgsl,
+        uses_orig_tex: rep.uses_orig_tex,
+        uses_depth_tex: false,
+        uses_normal_tex: false,
+        uses_matte_tex: false,
+        uses_prev_tex: rep.uses_prev_tex,
+        scale_div: 1,
+    }];
+    let (w, h) = (64u32, 64u32);
+    let mut renderer =
+        PostprodRenderer::new(w, h, false, &specs, &PostprodExtras::default(), false).unwrap();
+    assert!(renderer.uses_history());
+
+    struct Capture(Option<Vec<u8>>);
+    impl FrameConsumer for Capture {
+        fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
+            Vec::new()
+        }
+        fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> anyhow::Result<()> {
+            self.0 = Some(buf);
+            Ok(())
+        }
+    }
+    let u = PostUniforms {
+        resolution: [w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32],
+        time: [0.0, 0.0, 24.0, 1.0],
+        params: [
+            [0.85, 0.25, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+        ],
+    };
+    let mk_frame = |bg: u8, sq: u8| -> Vec<u8> {
+        let mut buf = vec![bg; (w * h * 4) as usize];
+        for y in 24..40 {
+            for x in 24..40 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = sq;
+                buf[i + 1] = sq;
+                buf[i + 2] = sq;
+                buf[i + 3] = 255;
+            }
+        }
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        buf
+    };
+    let tag = |f: usize| FrameTag {
+        frame_idx: f,
+        pass_idx: 0,
+        shot_num: 1,
+        lens_mm: 0.0,
+    };
+
+    // Frame 0: small bright square (low mean luma change vs next frame -> NO cut reset).
+    let mut cap = Capture(None);
+    renderer
+        .submit_frame(tag(0), &mk_frame(10, 255), &u, None, &mut cap)
+        .unwrap();
+    renderer.flush(&mut cap).unwrap();
+    // Frame 1: dark frame -> bright square trail MUST persist!
+    renderer
+        .submit_frame(tag(1), &mk_frame(10, 10), &u, None, &mut cap)
+        .unwrap();
+    renderer.flush(&mut cap).unwrap();
+    let f1 = cap.0.take().unwrap();
+    let center_idx = ((32 * w + 32) * 4) as usize;
+    assert!(
+        f1[center_idx] > 120,
+        "expected bright trail persistence at center pixel, got {}",
+        f1[center_idx]
+    );
+
+    // Hard cut: full bright white frame -> full dark frame -> history MUST auto-reset!
+    renderer
+        .submit_frame(tag(2), &mk_frame(250, 250), &u, None, &mut cap)
+        .unwrap();
+    renderer.flush(&mut cap).unwrap();
+    renderer
+        .submit_frame(tag(3), &mk_frame(10, 10), &u, None, &mut cap)
+        .unwrap();
+    renderer.flush(&mut cap).unwrap();
+    let f3 = cap.0.take().unwrap();
+    assert!(
+        f3[center_idx] <= 20,
+        "expected auto hard-cut history reset (dark output), got {}",
+        f3[center_idx]
+    );
+
+    // 3. CLI `--generate --preset motion-trails --warmup 3 --still 2`
+    let dir = TempDir::new("p2-temporal-cli");
+    let out_png = dir.path().join("trails.png");
+    let v = run_json(&[
+        "postprod",
+        "--generate",
+        "--preset",
+        "motion-trails",
+        "--warmup",
+        "3",
+        "--still",
+        "2",
+        "--width",
+        "128",
+        "--height",
+        "72",
+        "--out",
+        out_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["uses_history"], true);
+    assert_eq!(v["warmup_frames"], 3);
+    assert!(out_png.is_file());
+
+    // 4. Inline render rejects temporal presets cleanly.
+    let scene = dir.path().join("s.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        { name = "a", frames = 4, stage = function(s, b) s:ball(vec(0,1,0), 1, 0xffffff); s:camera(vec(0,1,4), vec(0,1,0), 35) end },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let bad = std::process::Command::new(crate::common::bin())
+        .args([
+            "render",
+            scene.to_str().unwrap(),
+            "--post-preset",
+            "motion-trails",
+            "--still",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("prev_tex"),
+        "expected prev_tex error message, got: {stderr}"
+    );
+}
+
+#[test]
+fn p2_pathtrace_still_deterministic_and_differs_from_raster() {
+    let dir = TempDir::new("p2-pathtrace");
+    let scene = dir.path().join("pt_scene.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "hero",
+            frames = 4,
+            stage = function(s, b)
+                s:shading("pbr")
+                s:sky(0xdbe8f4, 0x3b6594, vec(0.55, 0.72, 0.42), 80)
+                s:ground(24, 0xc8c2b8, 2.0)
+                s:box(vec(-1.4, 0.9, 0.0), vec(1.2, 1.8, 1.2), 0xd94f3d)
+                s:ball(vec(0.6, 0.9, 0.3), 0.9, 0xe8e4dc)
+                s:lathe({ {0.0, 0.0}, {0.35, 0.25}, {0.35, 0.65}, {0.0, 0.9} }, vec(2.0, 0.0, -0.5), {
+                    segments = 16,
+                    color = 0xffd27a,
+                    material = { roughness = 0.2, metallic = 0.1, emissive = 0.95 },
+                })
+                s:camera(vec(0.4, 2.1, 6.2), vec(0.0, 0.9, 0.0), 38)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    // Reject --pathtrace without --still.
+    let bad = std::process::Command::new(crate::common::bin())
+        .args(["render", scene.to_str().unwrap(), "--pathtrace"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let pt1 = dir.path().join("pt1.png");
+    let pt2 = dir.path().join("pt2.png");
+    let rast = dir.path().join("rast.png");
+    let v1 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--pathtrace",
+        "--spp",
+        "16",
+        "--bounces",
+        "3",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--out",
+        pt1.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v1["ok"], true);
+    assert_eq!(v1["pass"], "pathtrace");
+    assert_eq!(v1["shadows"], "pathtrace");
+    assert!(pt1.is_file());
+
+    let v2 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--pathtrace",
+        "--spp",
+        "16",
+        "--bounces",
+        "3",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--out",
+        pt2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v2["ok"], true);
+
+    let det = mg_render::inspect::diff_pngs(&pt1, &pt2, 0, None).unwrap();
+    assert_eq!(
+        det.changed_pixels, 0,
+        "pathtrace must be deterministic for fixed seed/spp/bounces"
+    );
+
+    let vr = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--out",
+        rast.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(vr["ok"], true);
+    let vs_rast = mg_render::inspect::diff_pngs(&pt1, &rast, 2, None).unwrap();
+    assert!(
+        vs_rast.mean_abs_diff > 2.0,
+        "pathtraced frame should visibly differ from raster preview (mean_abs_diff={})",
+        vs_rast.mean_abs_diff
+    );
+    let (_, _, rgba) = mg_render::inspect::read_png_rgba(&pt1).unwrap();
+    let avg_luma: u64 = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3)
+        .sum::<u64>()
+        / (160 * 90) as u64;
+    assert!(
+        avg_luma > 25 && avg_luma < 240,
+        "pathtrace output should be well-exposed, got avg_luma={avg_luma}"
+    );
+}
+
+#[test]
+fn p3_sdf_bake_ssgi_preset_and_rust_sdk_work_end_to_end() {
+    use glam::Vec3;
+    use mg_render::assets::{SdfNode, SdfOp};
+    use mg_render::scene::{PbrMaterial, RenderPass};
+    use mg_render::sdk::SdkScene;
+
+    let dir = TempDir::new("p3-sdf-ssgi-sdk");
+    let scene = dir.path().join("sdf_scene.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        {
+            name = "sdf",
+            frames = 4,
+            stage = function(s, b)
+                s:shading("pbr")
+                s:sky(0xe4edf5, 0x3b6594, vec(0.55, 0.72, 0.42), 80)
+                s:ground(24, 0xc8c2b8, 2.0)
+                s:sdf({
+                    { shape = "sphere", center = vec(-0.4, 0, 0), radius = 0.65 },
+                    { shape = "sphere", center = vec(0.4, 0, 0), radius = 0.65, op = "smooth_union", k = 0.35 },
+                    { shape = "box", center = vec(0, 0, 0.55), size = vec(0.6, 0.6, 0.6), op = "subtract" },
+                }, vec(0, 0.9, 0), {
+                    resolution = 28,
+                    color = 0xe86438,
+                    material = { roughness = 0.35, metallic = 0.1 },
+                })
+                s:camera(vec(0.2, 1.5, 4.2), vec(0, 0.9, 0), 38)
+            end,
+        },
+    },
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. SDF renders on both CPU rasterizer and GPU with half-res SSGI G-buffer preset.
+    let cpu_png = dir.path().join("sdf_cpu.png");
+    let gpu_png = dir.path().join("sdf_gpu.png");
+    let ssgi_png = dir.path().join("sdf_ssgi.png");
+    let v_cpu = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--cpu-raster",
+        "--width",
+        "256",
+        "--height",
+        "144",
+        "--out",
+        cpu_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v_cpu["ok"], true);
+
+    let v_gpu = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--width",
+        "256",
+        "--height",
+        "144",
+        "--out",
+        gpu_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v_gpu["ok"], true);
+
+    let v_ssgi = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--post-preset",
+        "ssgi",
+        "--width",
+        "256",
+        "--height",
+        "144",
+        "--out",
+        ssgi_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v_ssgi["ok"], true);
+    assert_eq!(v_ssgi["post_uses_gbuffer"], true);
+    let ssgi_diff = mg_render::inspect::diff_pngs(&gpu_png, &ssgi_png, 2, None).unwrap();
+    assert!(
+        ssgi_diff.changed_pixels > 100,
+        "half-res SSGI preset should visibly alter lit geometry pixels (changed={})",
+        ssgi_diff.changed_pixels
+    );
+
+    // 2. Typed Rust SDK builds and renders an SDF scene without Luau.
+    let sdk_png = dir.path().join("sdk_cpu.png");
+    let mut sdk = SdkScene::new();
+    sdk.pbr(true)
+        .sky(0xe4edf5, 0x3b6594, Vec3::new(0.5, 0.8, 0.4), 80.0)
+        .ground(20.0, 0xc8c2b8, 0.0, Some(2.0))
+        .unwrap()
+        .sdf_at(
+            &[
+                SdfNode::sphere(Vec3::new(-0.35, 0.0, 0.0), 0.6),
+                SdfNode::torus(Vec3::new(0.35, 0.0, 0.0), 0.45, 0.16)
+                    .with_op(SdfOp::SmoothUnion, 0.2),
+            ],
+            Vec3::new(0.0, 0.8, 0.0),
+            24,
+            0x3b82f6,
+            Some(PbrMaterial {
+                roughness: 0.25,
+                metallic: 0.4,
+                ao: 1.0,
+                emissive: 0.0,
+            }),
+        )
+        .unwrap()
+        .camera(Vec3::new(0.0, 1.4, 4.0), Vec3::new(0.0, 0.8, 0.0), 38.0);
+    sdk.render_still_png(&sdk_png, 160, 90, RenderPass::Guide, true, false)
+        .unwrap();
+    assert!(sdk_png.is_file());
+    let (w, h, _) = mg_render::inspect::read_png_rgba(&sdk_png).unwrap();
+    assert_eq!((w, h), (160, 90));
 }

@@ -213,24 +213,38 @@ fn build_inline_post_config(args: &RenderArgs, fps: u32) -> Result<Option<Inline
         for pass in preset.passes {
             let label = format!("preset:{}:{}", preset.name, pass.file_name);
             let (wgsl, rep) = prepare_postprod_shader_source(&label, pass.wgsl)?;
+            if rep.uses_prev_tex {
+                bail!(
+                    "--post-preset {} uses temporal history binding (@binding(7): prev_tex), which is only available in `mg-render postprod`",
+                    preset.name
+                );
+            }
             specs.push(PostPassSpec {
                 wgsl,
                 uses_orig_tex: rep.uses_orig_tex,
                 uses_depth_tex: rep.uses_depth_tex,
                 uses_normal_tex: rep.uses_normal_tex,
                 uses_matte_tex: rep.uses_matte_tex,
+                uses_prev_tex: false,
                 scale_div: pass.scale_div,
             });
         }
     }
     for sp in &args.post_shaders {
         let (wgsl, rep) = load_and_validate_postprod_shader(sp)?;
+        if rep.uses_prev_tex {
+            bail!(
+                "{}: shader uses temporal history binding (@binding(7): prev_tex), which is only available in `mg-render postprod`",
+                sp.display()
+            );
+        }
         specs.push(PostPassSpec {
             wgsl,
             uses_orig_tex: rep.uses_orig_tex,
             uses_depth_tex: rep.uses_depth_tex,
             uses_normal_tex: rep.uses_normal_tex,
             uses_matte_tex: rep.uses_matte_tex,
+            uses_prev_tex: false,
             scale_div: 1,
         });
     }
@@ -319,6 +333,23 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let depth_range_json = depth_range.map(|(n, f)| [n, f]);
     if args.quad_view && args.still.is_none() {
         bail!("--quad-view requires --still <frame>");
+    }
+    if args.pathtrace {
+        if args.still.is_none() {
+            bail!("--pathtrace requires --still <frame> (hero/lookdev single-frame mode)");
+        }
+        if args.quad_view {
+            bail!("--pathtrace cannot be combined with --quad-view");
+        }
+        if args.cpu_raster {
+            bail!("--pathtrace requires a wgpu compute adapter (use --software for lavapipe)");
+        }
+        if args.spp == 0 || args.spp > 4096 {
+            bail!("--spp must be in 1..=4096 (got {})", args.spp);
+        }
+        if args.bounces == 0 || args.bounces > 12 {
+            bail!("--bounces must be in 1..=12 (got {})", args.bounces);
+        }
     }
 
     let passes = resolve_passes(args.pass, args.passes.clone());

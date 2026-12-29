@@ -11,13 +11,13 @@
 | Поле | Значение |
 | --- | --- |
 | **Дата последней проверки** | `2026-12-29` |
-| **Базовый коммит `mg-render`** | `337ed31` (`main`, поверх `v1.0.0` + v2 + v3) |
-| **Размер release-бинарей** | `mg-render`: `11.93 МБ` (`11,931,376 B`) · `mg-studio`: `12.13 МБ` (`12,127,536 B`) — актуальные сборки |
-| **Тесты в репозитории** | `148` тестов (`89` unit + `59` pixel/integration, все зелёные) |
-| **Встроенные WGSL-пресеты** | `20` в коде и в `target/release/mg-render` (`15` standalone + `5` `[render-only]` G-buffer) |
+| **Базовый коммит `mg-render`** | `26a907b+wip` (`main`, поверх `v1.0.0` + v2 + v3 + P0..P2) |
+| **Размер release-бинарей** | `mg-render`: `12.09 МБ` (`12,090,256 B`) · `mg-studio`: `12.17 МБ` (`12,167,824 B`) — актуальные сборки |
+| **Тесты в репозитории** | `154` тестов в default (`92` unit + `62` pixel/integration) + `rich-2d` unit-тест (все зелёные) |
+| **Встроенные WGSL-пресеты** | `23` в коде и в `target/release/mg-render` (`15` standalone + `6` `[render-only]` G-buffer + `2` `[temporal]`) |
 | **Референс `fframes`** | `dmtrKovalenko/fframes` (Rust 2024, `svgr!`, Skia/`tiny-skia`, `fframes-editor` WASM/React, MIT core + GPL для `h264`) |
 | **Референс `bloodshot`** | `anomalyco/bloodshot` (Blood lang, `~5 МБ`, MetalRT path tracing, Sparse SDF `1024³`, BS.1770-4, BeatGrid, shard render, MIT, `v0.1.x`) |
-| **Общий счёт (из 50)** | `mg-render`: **`41/50`** · `fframes`: **`33/50`** · `bloodshot`: **`34/50`** · Цель после P3: **`48/50`** |
+| **Общий счёт (из 50)** | `mg-render`: **`44/50`** · `fframes`: **`33/50`** · `bloodshot`: **`34/50`** · Цель после P3: **`48/50`** |
 
 ### Как обновлять этот файл (короткий ритуал)
 
@@ -47,12 +47,12 @@
 | 3 | **Скорость итерации, кэш и кодирование** | **5** | 4 | 4 | **`mg-render`** | **5** | удерживать |
 | 4 | **Control Passes, QA и постобработка** | **5** | 2 | 2 | `mg-render` | **5** | удерживать |
 | 5 | **Аудио, BeatGrid и мастеринг** | **5** | 3 | 4 | **`mg-render`** | **5** | удерживать |
-| 6 | **2D / SVG / типографика и субтитры** | **3** | **5** | 3 | `fframes` | **5** | `P1-1` (`cosmic-text`, `+2`) |
+| 6 | **2D / SVG / типографика и субтитры** | **4** | **5** | 3 | `fframes` | **5** | `P1-1` (`cosmic-text` за `--features rich-2d`, опц. `resvg` для SVG `<text>`) |
 | 7 | **Видео-слои и композитинг в сцене** | **4** | **4** | 3 | паритет с `fframes` | **5** | `P3` (`+1`) |
-| 8 | **3D-рендер, освещение и материалы** | **3** | 2 | **5** | `bloodshot` | **4** | `P2-4` (`+1`) |
-| 9 | **3D-геометрия, ассеты и анимации** | **3** | 2 | **5** | `bloodshot` | **4** | `P3-2` (`+1`) |
+| 8 | **3D-рендер, освещение и материалы** | **4** | 2 | **5** | `bloodshot` | **4** | `P2-4` (выполнено) |
+| 9 | **3D-геометрия, ассеты и анимации** | **4** | 2 | **5** | `bloodshot` | **4** | `P3-2` (выполнено) |
 | 10 | **Интерактивное превью, редактор и масштаб** | **3** | **5** | 3 | `fframes` | **5** | `P1-3` (`+1`), `P3-1` (`+1`) |
-| | **ИТОГО** | **`41 / 50`** | **`33 / 50`** | **`34 / 50`** | **`mg-render` (+7)** | **`48 / 50`** | — |
+| | **ИТОГО** | **`44 / 50`** | **`33 / 50`** | **`34 / 50`** | **`mg-render` (+10)** | **`48 / 50`** | — |
 
 **Прогноз динамики по фазам:**
 - Сейчас (`337ed31`): **`32 / 50`**
@@ -73,7 +73,7 @@
 | **Headless Linux / Docker / CPU fallback** | ✅ `wgpu` + pure-Rust `--cpu-raster` | ✅ `tiny-skia` CPU | 🟡 Нужны `/dev/dri` + EGL, Win экспериментальный | Полный паритет фич там, где физически возможно, честные теги для GPU-only |
 | **Control Passes (AI/ControlNet)** | ✅ 7 пассов + `--data-lossless` | 🔴 нет | 🔴 нет | Сохранить абсолютную чистоту `depth`/`matte`/`normal`/`edge` |
 | **Визуальный и темпоральный QA** | ✅ `OcclusionProbe`, `TemporalAuditor`, `diff`, `--cuts`, `--quad-view` | 🔴 нет | 🟡 базовый CLI | Единый JSON-отчёт QA по видео + аудио + 2D safe-area |
-| **Трекер и цветокоррекция** | ✅ `track` (LK 1/2pt), `sample` (OKLab), `.cube` LUT, `--mask`, `--wipe`, 20 пресетов | 🟡 Skia-шейдеры | 🟡 2D-композитинг | Маркировка G-buffer пресетов + `--generate` + `prev_tex` history |
+| **Трекер и цветокоррекция** | ✅ `track` (LK 1/2pt), `sample` (OKLab), `.cube` LUT, `--mask`, `--wipe`, **`--generate`**, **`prev_tex` (`Rgba16Float`, auto-cut reset, `--warmup`)**, 22 пресета | 🟡 Skia-шейдеры | 🟡 2D-композитинг | Готово (`motion-trails`, `deflicker`, `[render-only]`/`[temporal]` теги) |
 | **GPU-кодирование / NV12** | ✅ `cs_nv12_pack` + GPU premultiplied overlay-композит (`zero_copy_readback: true` с `overlay-2d`) | 🟡 VideoToolbox/NVENC | ✅ быстрый Metal/Vulkan | Сохранить zero-copy NV12 и для переходов |
 | **Контент-адресный кэш шотов** | ✅ `--cache` с муксингом аудио, `transition_sha256`, хэшем `.cube` LUT и `first`/`mid`/`last` deps | 🟡 compile-time SVG | ✅ детерминированные чанки | Поддержка multi-pass `--cache` при спросе |
 | **Распределённый рендер** | ✅ `--shard I/N` + `mg-render concat` (с опциональным `--audio-scene`) | 🔴 нет | ✅ multi-machine shards | Готово на Linux/macOS/Windows |
@@ -81,12 +81,12 @@
 | **BS.1770-4 (LUFS/True Peak) + BeatGrid** | ✅ `loudness.rs` + `bpm`/`beat_offset`/`at_beat` | 🔴 нет встроенного LUFS | ✅ BS.1770-4 + 120 BPM BeatGrid | Добавить авто-маркеры `audio_pop`/`cut_off_beat` на таймлайн |
 | **Переходы между шотами** | ✅ `crossfade`, `wipe`, `dip_black`, **реальный GPU `wgsl`** (`GpuTransitionRunner`) | ✅ программные | ✅ программные | Готово на GPU (+ fallback crossfade на CPU) |
 | **SVG-движок** | 🟡 `roxmltree` + `tiny-skia` (+ **дуги `A/a`, `<linearGradient>`/`<radialGradient>`, `<clipPath>`**; без `<text>`/фильтров) | ✅ полный SVG (Skia + `svgr!`) | 🟡 2D primitives | Опц. feature `rich-2d` на **`resvg`** (если понадобятся фильтры/`<text>`) |
-| **Типографика / текст** | 🟡 `ab_glyph` (нет shaping, RTL, emoji, CJK fallback) | ✅ Skia shaping (нюансы Thai/Lao) | 🟡 базовая | Опц. feature `rich-2d` на **`cosmic-text`** (полный shaping, RTL, fallback, emoji) |
+| **Типографика / текст** | 🟡 `ab_glyph` в default · **✅ `--features rich-2d` (`cosmic-text`: shaping, ligatures, RTL/BiDi, system fallback, shaped karaoke)** | ✅ Skia shaping (нюансы Thai/Lao) | 🟡 базовая | Опц. `resvg` для полного SVG `<text>`/фильтров |
 | **Субтитры** | ✅ `.srt`/`.vtt`/word-JSON + karaoke | ✅ + `subtitles.fframes.studio` | 🟡 вручную | Плюс авто-проверка safe-area/overlap и переносимости стилей |
 | **Видео-клипы в сцене (`<video>`)** | ✅ `ui:video(path, opts)` (`cover`/`contain`/`stretch`, `radius`, `loop`, `trim_start`, `duration`, `playback_rate`, bounded-кэш без утечек FD) | ✅ есть (но бывают утечки декодеров) | 🟡 композитинг | Опц. 3D UV video-screen текстуры |
-| **PBR / освещение** | ✅ GGX+IBL + per-instance `material = { roughness, metallic, ao, emissive }` в `InstanceData.flags` (80 B!) + 8-tap Vogel PCF на GPU и CPU | 🟡 Skia-шейдеры | ✅ MetalRT OpenPBR, SSS, дисперсия, DOF | Добавить опц. `--still --pathtrace` |
+| **PBR / освещение** | ✅ GGX+IBL + per-instance `material = { roughness, metallic, ao, emissive }` (80 B) + 8-tap Vogel PCF на GPU и CPU + **`--still --pathtrace` compute BVH path tracer на `wgpu`** | 🟡 Skia-шейдеры | ✅ MetalRT OpenPBR, SSS, дисперсия, DOF | Готово кроссплатформенно (Vulkan/Metal/DX12) |
 | **`.glb` текстуры и анимации** | 🟡 **per-triangle UV-сэмплинг PNG `baseColorTexture` + stateless glTF TRS-анимации (`anim`, `time`, `O(1)` seek)**; без GPU texture-atlas/скиннинга/morph/Draco | 🔴 базовые 3D | ✅ SDF/procedural | При спросе — GPU texture-atlas и skeletal skinning |
-| **Процедурная геометрия / SDF** | 🟡 `lathe`/`extrude`, particles, `sdf-raymarch` (G-buffer) | 🔴 SVG-ориентирован | ✅ Sparse SDF `1024³` | Опц. разовый bake SDF→Mesh (`128³`) при загрузке сцены |
+| **Процедурная геометрия / SDF** | ✅ `lathe`/`extrude`, particles, **`scene:sdf` разовый bake Surface Nets → `MeshId` (smooth CSG, все 7 пассов + CPU + pathtrace)**, `sdf-raymarch` | 🔴 SVG-ориентирован | ✅ Sparse SDF `1024³` | Готово (чистый Rust, без второго мира геометрии) |
 | **Live-preview плеер** | 🟡 `mg-studio`: рекурсивный watcher + `AssetRegistry` deps, маркеры шотов, `R` Export MP4, waveform; **нет живого звука (`cpal`)** | ✅ Skia-плеер + таймлайн | 🟡 CLI + `--set` | Добавить опциональный `cpal` и панель QA-маркеров |
 | **Web / WASM-редактор** | 🔴 нет | ✅ `fframes-editor` (React/ReScript/WASM) | 🔴 нет | Опц. лёгкий WASM-плеер `mg-core` (после стабилизации P1–P2) |
 | **Онбординг / шаблоны / skills** | ✅ 5 шаблонов, 5 skills, `mg-render skills`, `doctor`, `capabilities`, `cargo-dist`, Nix | ✅ `cargo-fframes`, `fframes.studio`, `npx skills add` | 🟡 README + CLI | Поддерживать актуальность доков |
@@ -141,9 +141,9 @@
 ### Фаза `P1` — Обогнать `fframes` в 2D, видео-слоях, Studio и масштабировании (`1–3 недели`)
 *Цель: `34 → 42 / 50`. Закрывает все главные причины выбрать `fframes` вместо `mg-render`.*
 
-- [~] **`P1-1` (vs `fframes`, SVG-часть сделана без новых крейтов):**
+- [x] **`P1-1` (vs `fframes`, default без раздувания + опц. `--features rich-2d`):**
   - [x] pure-Rust SVG в [svg.rs](../src/overlay/svg.rs): дуги `A`/`a` (SVG spec F.6.5), `<linearGradient>`/`<radialGradient>` (`url(#id)`), `<clipPath>` (`Mask`). Тест `renders_gradients_arcs_and_clip_path` зелёный;
-  - [ ] опциональная feature **`rich-2d`** (`cosmic-text` для сложного shaping/RTL/CJK/emoji fallback и опциональный `resvg`).
+  - [x] опциональная feature **`rich-2d`** на **`cosmic-text`** (`0.12.1`) в [text.rs](../src/overlay/text.rs): `rustybuzz` shaping, ligatures, RTL/BiDi, system font fallback, shaped karaoke (`Buffer::set_rich_text`), флаг `"rich-2d"` в `capabilities --json`. Тест `cosmic_text_shapes_latin_cyrillic_rtl_and_karaoke` зелёный; дефолтный бинарь не растёт. *(Опц. `resvg` — при спросе на SVG `<text>`/фильтры.)*
 - [x] **`P1-2` (vs `fframes`):** **Видео-слои внутри сцены** (`ui:video(path, opts)`):
   - stateless `O(1)` seek через `decode_single_frame` + bounded FIFO-кэш (`16` кадров, гарантированно без утечки FD);
   - `trim_start`, `duration`, `loop`, `playback_rate`, `fit = "cover"|"contain"|"stretch"`, `opacity`, `radius` (скруглённая маска), sandbox-проверки и `record_dependency_file`.
@@ -175,21 +175,22 @@
   - stateless playback glTF TRS-анимаций (`Linear`/`Step`/`CubicSpline`, автолуп `O(1)` seek) через `scene:model(path, pos, { anim = "walk", time = beat.time })` + `animations`/`animation_count` в `GlbMeta` / `inspect-glb`.
   - *Файлы:* `src/assets/glb.rs`, `src/assets/mod.rs`, `src/lua_rt/convert.rs`, `src/scene/primitives.rs`.
   - *Приёмка:* тест `uv_sampled_png_texture_and_stateless_trs_animation` зелёный. *(GPU texture-atlas и skeletal skinning — опциональный `P3`.)*
-- [~] **`P2-3` (vs `bloodshot`, `--generate` готово):** **Опциональные режимы `postprod`:**
+- [x] **`P2-3` (vs `bloodshot`, zero-dep):** **Опциональные режимы `postprod`:**
   - [x] `--generate --frames N --fps F --width W --height H` (генеративный WGSL/SDF без входного видео/PNG, поддерживает `--still`, MP4, `TemporalAuditor`, `--contact-sheet`). Тест `p2_postprod_generate_mode_still_and_mp4` зелёный;
-  - [ ] опциональный темпоральный `prev_tex` (`Rgba16Float` history + авто-сброс на склейках + `--warmup N`) для motion blur, light trails и deflicker.
-- [ ] **`P2-4` (vs `bloodshot`):** **Опциональный «фото-режим» `--still <N> --pathtrace`:**
-  - лёгкий compute BVH path tracer на `wgpu` (работает на NVIDIA/AMD/Intel/Apple, не только MetalRT!) **только** для одиночных hero/lookdev/cover-кадров, не затрагивая основной `200+ fps` пайплайн.
+  - [x] темпоральный `prev_tex` (`@binding(7)`, `Rgba16Float` history + авто-сброс на склейках + `--warmup N`) + пресеты `motion-trails` и `deflicker` (`[temporal]` в `presets`, `temporal_presets` в `capabilities --json`). Тест `p2_postprod_temporal_history_trails_cut_reset_and_warmup` зелёный.
+- [x] **`P2-4` (vs `bloodshot`, zero-dep):** **Опциональный «фото-режим» `--still <N> --pathtrace [--spp N] [--bounces N]`:**
+  - кроссплатформенный compute BVH path tracer на `wgpu` ([src/gpu/pathtrace.rs](../src/gpu/pathtrace.rs), [src/shader/pathtrace.wgsl](../src/shader/pathtrace.wgsl)): работает на Vulkan/Metal/DX12, мягкие тени солнца (NEE), GGX + diffuse multi-bounce GI, emissive, sky/IBL, чанки по 8 spp (без TDR), 100% детерминирован; основной `200+ fps` пайплайн не затронут.
+  - *Приёмка:* тест `p2_pathtrace_still_deterministic_and_differs_from_raster` зелёный.
 
 ---
 
 ### Фаза `P3` — Отрыв в своей категории (`45 → 48 / 50`, по реальному спросу)
 
 - [ ] **`P3-1` (vs `fframes`):** Лёгкий **WASM-просмотрщик `mg-core`** (просмотр `.luau` сцен и шаринг ссылок прямо в браузере, без тяжёлого ReScript-редактора).
-- [ ] **`P3-2` (vs `bloodshot`):** Разовый **SDF → Mesh bake (`64³–128³` Surface Nets)** при загрузке сцены — гладкие булевы формы как обычный `MeshId` со всеми 7 пассами и `--cpu-raster` паритетом.
-- [ ] **`P3-3` (vs `fframes`):** **Ускоренная 2D-графика (`vello`)** за отдельной feature, если `tiny-skia`/`resvg` упрётся в тысячи анимированных кривых.
-- [ ] **`P3-4`:** **Half-res SSGI** поверх `depth_tex` + `normal_tex` + color (stateless, 2–4 луча + bilateral blur).
-- [ ] **`P3-5`:** **Опциональный Rust SDK** поверх `mg-render` lib-крейта для разработчиков, которым нужна статическая типизация сцен вместо Luau.
+- [x] **`P3-2` (vs `bloodshot`, zero-dep, в ядре):** Разовый **SDF → Mesh bake (Surface Nets, `12..=96` grid, default `36`)** ([src/assets/sdf_bake.rs](../src/assets/sdf_bake.rs)) + `scene:sdf(nodes, pos, opts)` в Luau — гладкие CSG булевы формы (`sphere`, `box`/`round_box`, `cylinder`, `torus`, `capsule`, `union`/`smooth_union`/`subtract`/`smooth_subtract`/`intersect`/`smooth_intersect`) как обычный `MeshId` со всеми 7 пассами, `--cpu-raster` и `--pathtrace`.
+- [ ] **`P3-3` (vs `fframes`, опц. feature `vello-2d`):** **Ускоренная 2D-графика (`vello`)** за отдельной feature, если `tiny-skia`/`resvg` упрётся в тысячи анимированных кривых.
+- [x] **`P3-4` (zero-dep, в ядре):** **Half-res SSGI** (`ssgi` `[render-only]` G-buffer пресет: [ssgi_raw.wgsl](../src/shader/presets/ssgi_raw.wgsl) half-res 4×3 луча + [ssgi_composite.wgsl](../src/shader/presets/ssgi_composite.wgsl) 5-tap bilateral upsample).
+- [x] **`P3-5` (zero-dep, в ядре):** **Типизированный Rust SDK** ([src/sdk.rs](../src/sdk.rs): `SdkScene`, `sdf_at`, `model_at`, `render_still_png`, `render_pathtrace_png`) поверх lib-крейта `mg-render`. *Приёмка:* тест `p3_sdf_bake_ssgi_preset_and_rust_sdk_work_end_to_end` зелёный.
 
 ---
 
@@ -213,6 +214,9 @@
 | `2026-12-29` | `337ed31+wip` | `11.81 МБ` | `144` | `20` / `20` | **`36/50`** | `33/50` | `34/50` | Закрыты `P0-1..5`, `BUG-1..8`, `DOC-1..2`, `P1-4`, `P1-5`, часть `P1-3` (маркеры + `R`), `P2-1` (per-material PBR + фикс `uniforms_for_pass` + CPU Vogel PCF) |
 | `2026-12-29` | `337ed31+wip2` | `11.88 МБ` | `147` | `20` / `20` | **`40/50`** | `33/50` | `34/50` | `P1-2` (`ui:video` без утечек FD), `P2-3a` (`postprod --generate`), pure-Rust SVG (`A/a`, градиенты, `<clipPath>`) — всё с `0` новых Cargo-крейтов |
 | `2026-12-29` | `337ed31+wip3` | `11.93 МБ` | `148` | `20` / `20` | **`41/50`** | `33/50` | `34/50` | `P2-2` (per-triangle UV-сэмплинг PNG `baseColorTexture` + stateless glTF TRS-анимации `anim`/`time`) — по-прежнему `0` новых Cargo-крейтов |
+| `2026-12-29` | `26a907b+wip` | `12.04 МБ` | `152` | `22` / `22` | **`42/50`** | `33/50` | `34/50` | Закрыта вся фаза `P2`: `P2-3` (`prev_tex` `Rgba16Float`, авто-сброс на склейках, `--warmup`, пресеты `motion-trails`/`deflicker`) и `P2-4` (`--still --pathtrace` compute BVH path tracer на `wgpu`) — по-прежнему `0` новых Cargo-крейтов |
+| `2026-12-29` | `26a907b+wip2` | `12.09 МБ` | `154` | `23` / `23` | **`43/50`** | `33/50` | `34/50` | Закрыты zero-dep задачи `P3`: `P3-2` (Surface Nets SDF→Mesh bake + `scene:sdf`), `P3-4` (half-res bilateral `ssgi`), `P3-5` (Rust SDK `src/sdk.rs`) — по-прежнему `0` новых Cargo-крейтов |
+| `2026-12-29` | `26a907b+wip3` | `12.09 МБ` | `154+1` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | Закрыт `P1-1` (опц. `--features rich-2d` на `cosmic-text` 0.12.1: shaping, ligatures, RTL/BiDi, fallback, shaped karaoke; default бинарь не вырос) |
 
 ---
 

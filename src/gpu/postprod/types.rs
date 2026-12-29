@@ -14,6 +14,7 @@ pub(super) const POST_LUT_WGSL: &str = include_str!("../../shader/post_lut.wgsl"
 pub(super) const POST_MASK_COMPOSITE_WGSL: &str =
     include_str!("../../shader/post_mask_composite.wgsl");
 pub(super) const POST_WIPE_WGSL: &str = include_str!("../../shader/post_wipe.wgsl");
+pub(super) const POST_HISTORY_BLIT_WGSL: &str = include_str!("../../shader/post_history_blit.wgsl");
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum MaskMode {
@@ -130,6 +131,7 @@ pub struct PostPassSpec {
     pub uses_depth_tex: bool,
     pub uses_normal_tex: bool,
     pub uses_matte_tex: bool,
+    pub uses_prev_tex: bool,
     pub scale_div: u32,
 }
 
@@ -293,12 +295,14 @@ pub(super) fn make_fullscreen_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn make_flex_bgl(
     device: &wgpu::Device,
     include_orig: bool,
     include_depth: bool,
     include_normal: bool,
     include_matte: bool,
+    include_prev: bool,
     label: &str,
 ) -> wgpu::BindGroupLayout {
     let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -342,6 +346,9 @@ pub(super) fn make_flex_bgl(
     if include_matte {
         entries.push(tex_entry(6));
     }
+    if include_prev {
+        entries.push(tex_entry(7));
+    }
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries: &entries,
@@ -359,6 +366,7 @@ pub(super) fn make_flex_bg(
     depth_view: Option<&wgpu::TextureView>,
     normal_view: Option<&wgpu::TextureView>,
     matte_view: Option<&wgpu::TextureView>,
+    prev_view: Option<&wgpu::TextureView>,
     label: &str,
 ) -> wgpu::BindGroup {
     let mut entries = vec![
@@ -399,60 +407,15 @@ pub(super) fn make_flex_bg(
             resource: wgpu::BindingResource::TextureView(v),
         });
     }
+    if let Some(v) = prev_view {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(v),
+        });
+    }
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
-        entries: &entries,
-    })
-}
-
-pub(super) fn make_post_bgl(device: &wgpu::Device, include_orig: bool) -> wgpu::BindGroupLayout {
-    let mut entries = vec![
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(POST_UNIFORMS_SIZE as u64),
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 2,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        },
-    ];
-    if include_orig {
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 3,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        });
-    }
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(if include_orig {
-            "postprod-bgl-4"
-        } else {
-            "postprod-bgl-3"
-        }),
         entries: &entries,
     })
 }

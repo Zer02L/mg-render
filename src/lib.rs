@@ -13,6 +13,7 @@ pub mod lua_rt;
 pub mod overlay;
 pub mod postprod;
 pub mod scene;
+pub mod sdk;
 pub mod sha256;
 pub mod telemetry;
 pub mod video;

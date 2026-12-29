@@ -35,6 +35,8 @@ pub(super) struct PostprodReport {
     pub(super) shaders: Vec<String>,
     pub(super) shader_sha256s: Vec<String>,
     pub(super) pass_count: usize,
+    pub(super) uses_history: bool,
+    pub(super) warmup_frames: usize,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) fps: f64,

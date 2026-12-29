@@ -3,7 +3,9 @@ use mlua::{UserData, UserDataMethods, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::assets::{LocalAssetCache, ModelOpts};
+use crate::assets::{
+    DEFAULT_SDF_RES, LocalAssetCache, MAX_SDF_NODES, ModelOpts, SdfNode, SdfOp, SdfShape,
+};
 use crate::scene::{
     AxialPrimSpec, BallSpec, BoxSpec, Frame, MannequinSpec, ParticleShape, ParticleSpec, SceneData,
     TubeSpec, ink,
@@ -279,6 +281,164 @@ impl UserData for LuaScene {
             this.data
                 .borrow_mut()
                 .push_mesh_instance(mesh, "extrude", frame, pos, &opts)
+                .map_err(to_mlua_err)
+        });
+
+        // scene:sdf(nodes_array, pos_or_frame, opts?) — one-shot Surface Nets SDF -> Mesh bake.
+        methods.add_method("sdf", |_, this, args: mlua::Variadic<Value>| {
+            if args.len() < 2 {
+                return Err(mlua::Error::runtime(
+                    "scene:sdf(nodes, pos_or_frame, opts?) requires at least 2 arguments",
+                ));
+            }
+            let tbl = match &args[0] {
+                Value::Table(t) => t,
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "scene:sdf first argument must be an array of SDF node tables",
+                    ));
+                }
+            };
+            let mut nodes = Vec::new();
+            for item in tbl.sequence_values::<mlua::Table>() {
+                let nt = item?;
+                if nodes.len() >= MAX_SDF_NODES {
+                    return Err(mlua::Error::runtime(format!(
+                        "scene:sdf exceeds {MAX_SDF_NODES} nodes"
+                    )));
+                }
+                let kind: String = nt.get("shape")?;
+                let op_str: Option<String> = nt.get("op")?;
+                let op = match op_str.as_deref() {
+                    Some(s) => SdfOp::parse(s).map_err(to_mlua_err)?,
+                    None => SdfOp::Union,
+                };
+                let k = nt.get::<Option<f32>>("k")?.unwrap_or(0.0);
+                let shape = match kind.as_str() {
+                    "sphere" | "ball" => {
+                        let center = match nt.get::<Value>("center")? {
+                            Value::Nil => Vec3::ZERO,
+                            v => value_to_vec3(&v)?,
+                        };
+                        let radius = nt.get::<Option<f32>>("radius")?.unwrap_or(0.5);
+                        SdfShape::Sphere { center, radius }
+                    }
+                    "box" | "round_box" => {
+                        let center = match nt.get::<Value>("center")? {
+                            Value::Nil => Vec3::ZERO,
+                            v => value_to_vec3(&v)?,
+                        };
+                        let half = match nt.get::<Value>("size")? {
+                            Value::Nil => match nt.get::<Value>("half")? {
+                                Value::Nil => Vec3::splat(0.5),
+                                v => value_to_size_vec3(&v)?,
+                            },
+                            v => value_to_size_vec3(&v)? * 0.5,
+                        };
+                        let radius = nt.get::<Option<f32>>("radius")?.unwrap_or(0.0);
+                        SdfShape::Box {
+                            center,
+                            half,
+                            radius,
+                        }
+                    }
+                    "cylinder" => {
+                        let center = match nt.get::<Value>("center")? {
+                            Value::Nil => Vec3::ZERO,
+                            v => value_to_vec3(&v)?,
+                        };
+                        let radius = nt.get::<Option<f32>>("radius")?.unwrap_or(0.4);
+                        let half_height = nt.get::<Option<f32>>("height")?.unwrap_or(1.0) * 0.5;
+                        SdfShape::Cylinder {
+                            center,
+                            radius,
+                            half_height,
+                        }
+                    }
+                    "torus" => {
+                        let center = match nt.get::<Value>("center")? {
+                            Value::Nil => Vec3::ZERO,
+                            v => value_to_vec3(&v)?,
+                        };
+                        let major = nt.get::<Option<f32>>("major")?.unwrap_or(0.6);
+                        let minor = nt.get::<Option<f32>>("minor")?.unwrap_or(0.2);
+                        SdfShape::Torus {
+                            center,
+                            major,
+                            minor,
+                        }
+                    }
+                    "capsule" => {
+                        let a = match nt.get::<Value>("a")? {
+                            Value::Nil => Vec3::new(0.0, -0.4, 0.0),
+                            v => value_to_vec3(&v)?,
+                        };
+                        let b = match nt.get::<Value>("b")? {
+                            Value::Nil => Vec3::new(0.0, 0.4, 0.0),
+                            v => value_to_vec3(&v)?,
+                        };
+                        let radius = nt.get::<Option<f32>>("radius")?.unwrap_or(0.25);
+                        SdfShape::Capsule { a, b, radius }
+                    }
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "scene:sdf unknown shape {other:?}; expected sphere, box, round_box, cylinder, torus, or capsule"
+                        )));
+                    }
+                };
+                nodes.push(SdfNode { shape, op, k });
+            }
+            if nodes.is_empty() {
+                return Err(mlua::Error::runtime(
+                    "scene:sdf requires at least 1 shape node",
+                ));
+            }
+            let (frame, pos, rest) = split_frame_pos_args(
+                &args[1..],
+                0,
+                "scene:sdf(nodes, pos, opts?)",
+                "scene:sdf(nodes, frame, pos, opts?)",
+            )?;
+            let mut resolution = DEFAULT_SDF_RES;
+            let mut opts = ModelOpts {
+                color: Some(0x00d9_d9d9),
+                ..ModelOpts::default()
+            };
+            if let Some(a) = rest.first() {
+                match a {
+                    Value::Table(t) => {
+                        if let Some(r) = t.get::<Option<i32>>("resolution")? {
+                            if r < 1 {
+                                return Err(mlua::Error::runtime(
+                                    "scene:sdf `resolution` must be >= 1",
+                                ));
+                            }
+                            resolution = r as usize;
+                        }
+                        opts = parse_model_opts_with_extra(t, &["resolution"])?;
+                        if opts.color.is_none() && opts.tint.is_none() {
+                            opts.color = Some(0x00d9_d9d9);
+                        }
+                    }
+                    Value::Integer(_) | Value::Number(_) => {
+                        opts.color = Some(value_to_u32(a)?);
+                    }
+                    Value::Nil => {}
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:sdf opts must be a color or options table",
+                        ));
+                    }
+                }
+            }
+            let mesh = this
+                .assets
+                .borrow_mut()
+                .get_or_create_sdf(&nodes, resolution, None)
+                .map_err(to_mlua_err)?;
+            this.data
+                .borrow_mut()
+                .push_mesh_instance(mesh, "sdf", frame, pos, &opts)
                 .map_err(to_mlua_err)
         });
 

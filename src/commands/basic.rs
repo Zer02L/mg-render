@@ -71,6 +71,7 @@ struct CapabilitiesReport {
     templates: Vec<&'static str>,
     presets: Vec<&'static str>,
     gbuffer_presets: Vec<&'static str>,
+    temporal_presets: Vec<&'static str>,
     transition_types: Vec<&'static str>,
     gpu_available: bool,
     cpu_raster_available: bool,
@@ -84,6 +85,8 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
     let features = vec![
         #[cfg(feature = "overlay-2d")]
         "overlay-2d",
+        #[cfg(feature = "rich-2d")]
+        "rich-2d",
         #[cfg(feature = "audio-mix")]
         "audio-mix",
     ];
@@ -94,6 +97,11 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
     let gbuffer_presets: Vec<&'static str> = crate::postprod::all_presets()
         .iter()
         .filter(|p| p.requires_gbuffer())
+        .map(|p| p.name)
+        .collect();
+    let temporal_presets: Vec<&'static str> = crate::postprod::all_presets()
+        .iter()
+        .filter(|p| p.requires_history())
         .map(|p| p.name)
         .collect();
     let report = CapabilitiesReport {
@@ -123,6 +131,7 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         templates: crate::commands::templates::TEMPLATE_NAMES.to_vec(),
         presets,
         gbuffer_presets,
+        temporal_presets,
         transition_types: vec!["crossfade", "wipe", "dip_black", "wgsl"],
         gpu_available: gpu.available,
         cpu_raster_available: true,
@@ -150,6 +159,7 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         println!("templates:   {}", report.templates.join(", "));
         println!("presets:     {}", report.presets.join(", "));
         println!("gbuf-only:   {}", report.gbuffer_presets.join(", "));
+        println!("temporal:    {}", report.temporal_presets.join(", "));
         println!("transitions: {}", report.transition_types.join(", "));
         println!(
             "runtime:     gpu={}, cpu_raster={}, ffmpeg={}",
@@ -380,6 +390,8 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
     if let Some(ref srep) = shader_report {
         let gbuf_note = if srep.uses_gbuffer {
             ", gbuffer=true — use with `mg-render render <scene.luau> --post-shader`"
+        } else if srep.uses_prev_tex {
+            ", temporal=true (prev_tex) — use with `mg-render postprod`"
         } else {
             ""
         };
