@@ -27,11 +27,13 @@ pub(super) struct ShotCacheKey<'a> {
     pub(super) first: usize,
     pub(super) frames: usize,
     pub(super) encoder: &'a str,
+    pub(super) shutter: u32,
+    pub(super) shutter_angle: f32,
 }
 
 pub(super) fn shot_cache_key(k: &ShotCacheKey<'_>) -> String {
     let payload = format!(
-        "v={}|scene={}|deps={}|vars={}|post={}|tr={}|pass={}|res={}x{}|fps={}|msaa={}|guides={}|shadows={}|lossless={}|depth={:?}|shot={}:{}+{}|enc={}",
+        "v={}|scene={}|deps={}|vars={}|post={}|tr={}|pass={}|res={}x{}|fps={}|msaa={}|guides={}|shadows={}|lossless={}|depth={:?}|shot={}:{}+{}|enc={}|shutter={}@{:.2}",
         env!("CARGO_PKG_VERSION"),
         k.scene_sha256,
         k.deps_sha256,
@@ -51,6 +53,8 @@ pub(super) fn shot_cache_key(k: &ShotCacheKey<'_>) -> String {
         k.first,
         k.frames,
         k.encoder,
+        k.shutter,
+        k.shutter_angle,
     );
     sha256_bytes(payload.as_bytes())
 }

@@ -76,6 +76,7 @@ struct CapabilitiesReport {
     gpu_available: bool,
     cpu_raster_available: bool,
     ffmpeg_ok: bool,
+    codecs: Vec<String>,
     hw_encoders: Vec<String>,
 }
 
@@ -136,6 +137,7 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         gpu_available: gpu.available,
         cpu_raster_available: true,
         ffmpeg_ok: ffmpeg.ok,
+        codecs: ffmpeg.codecs,
         hw_encoders: ffmpeg.hw_encoders,
     };
 
@@ -165,6 +167,9 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
             "runtime:     gpu={}, cpu_raster={}, ffmpeg={}",
             report.gpu_available, report.cpu_raster_available, report.ffmpeg_ok
         );
+        if !report.codecs.is_empty() {
+            println!("codecs:      {}", report.codecs.join(", "));
+        }
     }
     Ok(())
 }
@@ -216,6 +221,9 @@ pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
                 "ffmpeg:     OK — {}",
                 report.ffmpeg.version.as_deref().unwrap_or("found")
             );
+            if !report.ffmpeg.codecs.is_empty() {
+                println!("            codecs: {}", report.ffmpeg.codecs.join(", "));
+            }
             if !report.ffmpeg.hw_encoders.is_empty() {
                 println!(
                     "            hw encoders: {}",

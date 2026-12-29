@@ -11,6 +11,7 @@ mod probe;
 mod readback;
 mod renderer;
 mod shader_abi;
+mod shutter_accum;
 mod targets;
 mod transition;
 

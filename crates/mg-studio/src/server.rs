@@ -189,6 +189,9 @@ fn spawn_session_thread(
                 dirty = true;
                 sync_shared(&session, &shared, &clients);
             }
+            if session.poll_export_status() {
+                sync_shared(&session, &shared, &clients);
+            }
 
             if session.playing {
                 let step = Duration::from_secs_f64(1.0 / session.fps() as f64);

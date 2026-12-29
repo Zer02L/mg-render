@@ -344,6 +344,14 @@ pub struct RenderArgs {
     #[arg(long)]
     pub crf: Option<u8>,
 
+    /// Sub-frame shutter motion-blur samples (`1..=64`, default `1` = off). Opt-in master quality; auto-disabled on `--draft`.
+    #[arg(long, default_value_t = 1)]
+    pub shutter: u32,
+
+    /// Shutter angle in degrees for `--shutter` (`1..=360`, default `180` = half-frame exposure).
+    #[arg(long, default_value_t = 180.0)]
+    pub shutter_angle: f32,
+
     /// Number of parallel Luau VM / CPU raster worker threads (auto: 1 for <30 frames, 2..=4 otherwise).
     #[arg(long)]
     pub jobs: Option<usize>,

@@ -240,6 +240,7 @@ pub struct StudioSession {
     pub error_line: Option<usize>,
     pub warnings: Vec<String>,
     pub last_export: Option<ExportStatus>,
+    export_rx: Option<std::sync::mpsc::Receiver<ExportStatus>>,
     pub last_rgba: Vec<u8>,
     pub overlay_assets: OverlayAssets,
     pub revision: u64,
@@ -288,6 +289,7 @@ impl StudioSession {
             error_line: None,
             warnings,
             last_export: None,
+            export_rx: None,
             overlay_assets: OverlayAssets::default(),
             revision: 1,
             backend_label: "initializing".to_string(),
@@ -317,6 +319,24 @@ impl StudioSession {
             return true;
         }
         false
+    }
+
+    pub fn poll_export_status(&mut self) -> bool {
+        let Some(rx) = self.export_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(status) => {
+                self.last_export = Some(status);
+                self.bump_revision();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.export_rx = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
     }
 
     pub fn try_reload(&mut self) {
@@ -644,7 +664,7 @@ impl StudioSession {
         Ok(out)
     }
 
-    pub fn export_mp4_background(&self) -> PathBuf {
+    pub fn export_mp4_background(&mut self) -> PathBuf {
         let stem = self
             .args
             .scene
@@ -654,6 +674,7 @@ impl StudioSession {
         let out = PathBuf::from("renders").join(format!("{stem}-studio.mp4"));
         let out_clone = out.clone();
         let scene = self.args.scene.clone();
+        let assets_dir = self.args.assets_dir.clone();
         let width = self.args.width;
         let height = self.args.height;
         let vars: Vec<String> = self
@@ -665,9 +686,16 @@ impl StudioSession {
                 SceneVar::String(s) => format!("{k}={s}"),
             })
             .collect();
-        eprintln!("[mg-studio] exporting {} ...", out.display());
+        let mg_bin = resolve_mg_render_bin();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        eprintln!(
+            "[mg-studio] exporting {} via {} ...",
+            out.display(),
+            mg_bin.display()
+        );
         std::thread::spawn(move || {
-            let mut cmd = std::process::Command::new("mg-render");
+            let mut cmd = std::process::Command::new(&mg_bin);
             cmd.arg("render")
                 .arg(&scene)
                 .args([
@@ -679,20 +707,56 @@ impl StudioSession {
                     "--out",
                 ])
                 .arg(&out_clone);
+            if let Some(ref ad) = assets_dir {
+                cmd.arg("--assets-dir").arg(ad);
+            }
             for kv in &vars {
                 cmd.args(["--set", kv]);
             }
-            match cmd.status() {
-                Ok(st) if st.success() => {
-                    eprintln!("[mg-studio] exported {}", out_clone.display());
+            let status = match cmd.output() {
+                Ok(output) if output.status.success() => {
+                    let msg = format!("Exported {}", out_clone.display());
+                    eprintln!("[mg-studio] {msg}");
+                    ExportStatus {
+                        kind: "mp4".to_string(),
+                        path: out_clone.display().to_string(),
+                        ok: true,
+                        message: msg,
+                    }
                 }
-                Ok(st) => {
-                    eprintln!("[mg-studio] export failed (exit {st})");
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let detail = stderr
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    let msg = if detail.is_empty() {
+                        format!("Export failed (exit {})", output.status)
+                    } else {
+                        format!("Export failed: {detail}")
+                    };
+                    eprintln!("[mg-studio] {msg}");
+                    ExportStatus {
+                        kind: "mp4".to_string(),
+                        path: out_clone.display().to_string(),
+                        ok: false,
+                        message: msg,
+                    }
                 }
                 Err(e) => {
-                    eprintln!("[mg-studio] failed to run mg-render: {e}");
+                    let msg = format!("Failed to run {}: {e}", mg_bin.display());
+                    eprintln!("[mg-studio] {msg}");
+                    ExportStatus {
+                        kind: "mp4".to_string(),
+                        path: out_clone.display().to_string(),
+                        ok: false,
+                        message: msg,
+                    }
                 }
-            }
+            };
+            let _ = tx.send(status);
         });
         out
     }
@@ -727,6 +791,26 @@ impl StudioSession {
             backend: self.backend_label.clone(),
         }
     }
+}
+
+pub fn resolve_mg_render_bin_from(current_exe: Option<&Path>) -> PathBuf {
+    let exe_name = if std::env::consts::EXE_EXTENSION.is_empty() {
+        "mg-render".to_string()
+    } else {
+        format!("mg-render.{}", std::env::consts::EXE_EXTENSION)
+    };
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        let candidate = dir.join(&exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("mg-render")
+}
+
+pub fn resolve_mg_render_bin() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    resolve_mg_render_bin_from(exe.as_deref())
 }
 
 pub fn render_error_banner_rgba(
@@ -853,5 +937,28 @@ mod tests {
         let (name, src) = session.read_sandboxed_file("starter.luau").unwrap();
         assert_eq!(name, "starter.luau");
         assert!(src.contains("shot"));
+    }
+
+    #[test]
+    fn resolve_mg_render_bin_prefers_sibling_then_path_fallback() {
+        let tmp =
+            std::env::temp_dir().join(format!("mg_studio_resolve_bin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_studio = tmp.join("mg-studio");
+        assert_eq!(
+            resolve_mg_render_bin_from(Some(&fake_studio)),
+            PathBuf::from("mg-render")
+        );
+        let exe_name = if std::env::consts::EXE_EXTENSION.is_empty() {
+            "mg-render".to_string()
+        } else {
+            format!("mg-render.{}", std::env::consts::EXE_EXTENSION)
+        };
+        let sibling = tmp.join(&exe_name);
+        std::fs::write(&sibling, b"").unwrap();
+        assert_eq!(resolve_mg_render_bin_from(Some(&fake_studio)), sibling);
+        assert_eq!(resolve_mg_render_bin_from(None), PathBuf::from("mg-render"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

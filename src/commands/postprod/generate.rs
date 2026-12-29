@@ -9,7 +9,7 @@ use crate::gpu::{FrameTag, PostPassSpec, PostprodExtras, PostprodRenderer, WipeM
 use crate::inspect::{ContactSheetCollector, SheetMode, TemporalAuditor};
 use crate::postprod::PostParams;
 use crate::sha256::sha256_file;
-use crate::video::{VideoConfig, VideoWriter, resolve_video_encoder};
+use crate::video::{VideoConfig, VideoWriter, resolve_video_encoder_for_codec};
 
 use super::super::{check_no_overwrite, sidecar_path, validate_resolution};
 use super::helpers::{PostVideoSink, build_post_uniforms, emit_report, write_manifest};
@@ -164,7 +164,7 @@ pub(super) fn run_generate_mode(
     let writer = if args.no_video {
         None
     } else {
-        let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+        let resolved_enc = resolve_video_encoder_for_codec(args.hw, args.codec, args.draft)?;
         let video_cfg = VideoConfig {
             width,
             height,

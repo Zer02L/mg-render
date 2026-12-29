@@ -14,7 +14,9 @@ use crate::gpu::InlinePostConfig;
 use crate::lua_rt::{SceneRuntime, vars_sha256};
 use crate::scene::RenderPass;
 use crate::sha256::sha256_bytes;
-use crate::video::{VideoConfig, VideoWriter, find_ffmpeg_ffprobe, resolve_video_encoder};
+use crate::video::{
+    VideoConfig, VideoWriter, find_ffmpeg_ffprobe, resolve_video_encoder_for_codec,
+};
 
 use super::backend::FrameRenderer;
 use super::cache;
@@ -38,6 +40,7 @@ pub(super) struct CachedRenderRequest<'a> {
     pub(super) fps: u32,
     pub(super) depth_range: Option<(f32, f32)>,
     pub(super) inline_post: Option<&'a InlinePostConfig>,
+    pub(super) shutter: u32,
     pub(super) cache_dir: &'a Path,
     pub(super) paths: &'a RenderPaths,
     pub(super) started: Instant,
@@ -59,6 +62,7 @@ pub(super) fn run_cached_render(
         fps,
         depth_range,
         inline_post,
+        shutter,
         cache_dir,
         paths,
         started,
@@ -66,8 +70,11 @@ pub(super) fn run_cached_render(
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("failed to create cache dir {}", cache_dir.display()))?;
     let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
-    let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
-    let enc_name = resolved_enc.selected.as_str().to_string();
+    let resolved_enc = resolve_video_encoder_for_codec(args.hw, args.codec, args.draft)?;
+    let enc_name = resolved_enc
+        .selected
+        .ffmpeg_encoder_name(args.codec)
+        .to_string();
     let shots = rt.info.shots.clone();
     let mut segments = Vec::with_capacity(shots.len());
     let mut cache_hits = 0usize;
@@ -181,6 +188,8 @@ pub(super) fn run_cached_render(
             first: s.first,
             frames: s.frames,
             encoder: &enc_name,
+            shutter,
+            shutter_angle: args.shutter_angle,
         });
         let seg_path = cache::shot_cache_path(cache_dir, &key);
         if seg_path.is_file() {
@@ -233,7 +242,8 @@ pub(super) fn run_cached_render(
             total_frames: rt.info.total_frames,
             start_frame: s.first,
             count: s.frames,
-            effective_jobs: if has_overlay && !has_transitions && renderer.is_gpu() {
+            effective_jobs: if (has_overlay && !has_transitions && renderer.is_gpu()) || shutter > 1
+            {
                 1
             } else {
                 resolve_jobs(args.jobs, s.frames)?
@@ -242,6 +252,8 @@ pub(super) fn run_cached_render(
             shadow_mode: args.shadows,
             depth_range,
             post_params: inline_post.map(|ip| &ip.params),
+            shutter,
+            shutter_angle: args.shutter_angle,
         };
         run_sequence(&mut renderer, rt, &mut sink, &seq_cfg, &mut framing_records)?;
         let _ = sink.finish(
@@ -308,6 +320,7 @@ pub(super) fn run_cached_render(
         frame_count: rt.info.total_frames,
         jobs: resolve_jobs(args.jobs, rt.info.total_frames)?,
         msaa,
+        shutter,
         guides: args.guides,
         shadows: args.shadows.as_str().to_string(),
         data_lossless: args.data_lossless,

@@ -3,6 +3,7 @@ mod cache;
 pub(crate) use cache::{ConcatSpec, concat_mp4_segments};
 mod cached;
 mod pipeline;
+mod shutter;
 mod sink;
 mod still;
 
@@ -28,7 +29,7 @@ use crate::telemetry::ShotFraming;
 use crate::video::find_ffmpeg_ffprobe;
 use crate::video::{
     AudioPassthrough, VideoConfig, VideoPixelFormat, VideoProbeMeta, VideoWriter,
-    resolve_video_encoder,
+    resolve_video_encoder_for_codec,
 };
 
 use super::postprod_graph::{PostGraphPolicy, load_post_graph, load_post_params, resolve_preset};
@@ -64,6 +65,7 @@ pub(super) struct RenderReport {
     frame_count: usize,
     jobs: usize,
     msaa: u32,
+    shutter: u32,
     guides: bool,
     shadows: String,
     data_lossless: bool,
@@ -249,7 +251,7 @@ fn spawn_video_writers(
     if args.no_video {
         return Ok((0..pass_video_paths.len()).map(|_| None).collect());
     }
-    let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+    let resolved_enc = resolve_video_encoder_for_codec(args.hw, args.codec, args.draft)?;
     let concurrent_writers = pass_video_paths.len();
     let mut writers = Vec::with_capacity(concurrent_writers);
     for (idx, p_path) in pass_video_paths.iter().enumerate() {
@@ -292,6 +294,26 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     {
         bail!("--crf must be in 0..=51 (got {c})");
     }
+    if args.shutter == 0 || args.shutter > 64 {
+        bail!("--shutter must be in 1..=64 (got {})", args.shutter);
+    }
+    if !args.shutter_angle.is_finite() || !(1.0..=360.0).contains(&args.shutter_angle) {
+        bail!(
+            "--shutter-angle must be in 1..=360 (got {})",
+            args.shutter_angle
+        );
+    }
+    let effective_shutter = if args.draft {
+        if args.shutter > 1 {
+            eprintln!(
+                "warning: --shutter {} auto-disabled on --draft (keeping draft fast)",
+                args.shutter
+            );
+        }
+        1
+    } else {
+        args.shutter
+    };
     let depth_range = parse_depth_range(args.depth_range.as_deref())?;
     let depth_range_json = depth_range.map(|(n, f)| [n, f]);
     if args.quad_view && args.still.is_none() {
@@ -303,6 +325,9 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         }
         if args.quad_view {
             bail!("--pathtrace cannot be combined with --quad-view");
+        }
+        if effective_shutter > 1 {
+            bail!("--shutter cannot be combined with --pathtrace");
         }
         if args.cpu_raster {
             bail!("--pathtrace requires a wgpu compute adapter (use --software for lavapipe)");
@@ -385,6 +410,8 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
                 solo_clean,
                 depth_range,
                 inline_post: inline_post.as_ref(),
+                shutter: effective_shutter,
+                shutter_angle: args.shutter_angle,
                 started,
             },
             &mut rt,
@@ -458,7 +485,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         }
     }
     // Keep GPU overlay renders single-threaded so `run_gpu_single_with_overlay` stays on the zero-copy NV12 path.
-    if has_overlay && !has_transitions && renderer.is_gpu() {
+    if (has_overlay && !has_transitions && renderer.is_gpu()) || effective_shutter > 1 {
         effective_jobs = 1;
     }
     let adapter = renderer.adapter_info().clone();
@@ -498,6 +525,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
                 fps,
                 depth_range,
                 inline_post: inline_post.as_ref(),
+                shutter: effective_shutter,
                 cache_dir,
                 paths: &paths,
                 started,
@@ -596,6 +624,8 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         shadow_mode: args.shadows,
         depth_range,
         post_params: inline_post.as_ref().map(|ip| &ip.params),
+        shutter: effective_shutter,
+        shutter_angle: args.shutter_angle,
     };
     run_sequence(
         &mut renderer,
@@ -634,6 +664,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         frame_count: count,
         jobs: effective_jobs,
         msaa,
+        shutter: effective_shutter,
         guides: args.guides,
         shadows: args.shadows.as_str().to_string(),
         data_lossless: args.data_lossless,

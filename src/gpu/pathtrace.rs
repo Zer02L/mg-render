@@ -14,6 +14,8 @@ use super::probe::AdapterReport;
 
 const PATHTRACE_WGSL: &str = include_str!("../shader/pathtrace.wgsl");
 const MAX_LEAF_TRIS: usize = 4;
+const SAH_BINS: usize = 12;
+const SAH_TRAVERSAL_COST: f32 = 0.5;
 const SPP_BATCH: u32 = 8;
 
 #[repr(C)]
@@ -227,6 +229,119 @@ fn build_bvh(mut tris: Vec<PtTri>) -> (Vec<PtTri>, Vec<PtBvhNode>) {
     (tris, nodes)
 }
 
+#[derive(Clone, Copy)]
+struct SahBin {
+    bmin: Vec3,
+    bmax: Vec3,
+    count: u32,
+}
+
+impl Default for SahBin {
+    fn default() -> Self {
+        Self {
+            bmin: Vec3::splat(f32::INFINITY),
+            bmax: Vec3::splat(f32::NEG_INFINITY),
+            count: 0,
+        }
+    }
+}
+
+impl SahBin {
+    #[inline]
+    fn grow(&mut self, tmin: Vec3, tmax: Vec3) {
+        self.bmin = self.bmin.min(tmin);
+        self.bmax = self.bmax.max(tmax);
+        self.count += 1;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        if other.count > 0 {
+            self.bmin = self.bmin.min(other.bmin);
+            self.bmax = self.bmax.max(other.bmax);
+            self.count += other.count;
+        }
+    }
+
+    #[inline]
+    fn half_area(self) -> f32 {
+        if self.count == 0 {
+            0.0
+        } else {
+            aabb_half_area(self.bmin, self.bmax)
+        }
+    }
+}
+
+#[inline]
+fn aabb_half_area(bmin: Vec3, bmax: Vec3) -> f32 {
+    let d = (bmax - bmin).max(Vec3::ZERO);
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+#[inline]
+fn bin_index(centroid: f32, cmin: f32, inv_ext: f32) -> usize {
+    let idx = ((centroid - cmin) * inv_ext * (SAH_BINS as f32)) as isize;
+    idx.clamp(0, (SAH_BINS - 1) as isize) as usize
+}
+
+fn find_best_sah_split(
+    tris: &[PtTri],
+    bmin: Vec3,
+    bmax: Vec3,
+    cmin: Vec3,
+    cmax: Vec3,
+) -> Option<(usize, usize)> {
+    let parent_area = aabb_half_area(bmin, bmax);
+    if parent_area <= 1e-12 {
+        return None;
+    }
+    let inv_parent_area = 1.0 / parent_area;
+    let mut best_cost = tris.len() as f32;
+    let mut best: Option<(usize, usize)> = None;
+
+    for axis in 0..3 {
+        let ext = cmax[axis] - cmin[axis];
+        if ext <= 1e-6 {
+            continue;
+        }
+        let inv_ext = 1.0 / ext;
+        let mut bins = [SahBin::default(); SAH_BINS];
+        for t in tris {
+            let (tmin, tmax) = tri_bounds(t);
+            let c = 0.5 * (tmin[axis] + tmax[axis]);
+            bins[bin_index(c, cmin[axis], inv_ext)].grow(tmin, tmax);
+        }
+
+        let mut left_bins = [SahBin::default(); SAH_BINS - 1];
+        let mut right_bins = [SahBin::default(); SAH_BINS - 1];
+        let mut l_acc = SahBin::default();
+        let mut r_acc = SahBin::default();
+        for i in 0..(SAH_BINS - 1) {
+            l_acc.merge(bins[i]);
+            left_bins[i] = l_acc;
+            r_acc.merge(bins[SAH_BINS - 1 - i]);
+            right_bins[SAH_BINS - 2 - i] = r_acc;
+        }
+
+        for split in 0..(SAH_BINS - 1) {
+            let l = left_bins[split];
+            let r = right_bins[split];
+            if l.count == 0 || r.count == 0 {
+                continue;
+            }
+            let cost = SAH_TRAVERSAL_COST
+                + (l.half_area() * (l.count as f32) + r.half_area() * (r.count as f32))
+                    * inv_parent_area;
+            if cost < best_cost {
+                best_cost = cost;
+                best = Some((axis, split + 1));
+            }
+        }
+    }
+    best
+}
+
 fn build_bvh_rec(
     tris: &mut [PtTri],
     nodes: &mut Vec<PtBvhNode>,
@@ -257,23 +372,52 @@ fn build_bvh_rec(
         return;
     }
 
-    let ext = cmax - cmin;
-    let axis = if ext.x >= ext.y && ext.x >= ext.z {
-        0
-    } else if ext.y >= ext.z {
-        1
-    } else {
-        2
-    };
     let slice = &mut tris[start..end];
-    let mid_rel = slice.len() / 2;
-    slice.select_nth_unstable_by(mid_rel, |a, b| {
-        let (amin, amax) = tri_bounds(a);
-        let (bmin, bmax) = tri_bounds(b);
-        let ac = (amin[axis] + amax[axis]) * 0.5;
-        let bc = (bmin[axis] + bmax[axis]) * 0.5;
-        ac.total_cmp(&bc)
-    });
+    let mut mid_rel = 0usize;
+    if let Some((axis, split_bin)) = find_best_sah_split(slice, bmin, bmax, cmin, cmax) {
+        let inv_ext = 1.0 / (cmax[axis] - cmin[axis]);
+        let mut i = 0usize;
+        let mut j = slice.len();
+        while i < j {
+            let (tmin, tmax) = tri_bounds(&slice[i]);
+            let c = 0.5 * (tmin[axis] + tmax[axis]);
+            if bin_index(c, cmin[axis], inv_ext) < split_bin {
+                i += 1;
+            } else {
+                j -= 1;
+                slice.swap(i, j);
+            }
+        }
+        mid_rel = i;
+    } else if count <= 16 {
+        // SAH found no split cheaper than intersecting this small leaf directly.
+        nodes[node_idx] = PtBvhNode {
+            bmin: bmin.to_array(),
+            left_or_first: start as u32,
+            bmax: bmax.to_array(),
+            count: count as u32,
+        };
+        return;
+    }
+
+    if mid_rel == 0 || mid_rel == count {
+        let ext = cmax - cmin;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        mid_rel = count / 2;
+        slice.select_nth_unstable_by(mid_rel, |a, b| {
+            let (amin, amax) = tri_bounds(a);
+            let (bmin, bmax) = tri_bounds(b);
+            let ac = (amin[axis] + amax[axis]) * 0.5;
+            let bc = (bmin[axis] + bmax[axis]) * 0.5;
+            ac.total_cmp(&bc)
+        });
+    }
     let mid = start + mid_rel;
 
     let left_idx = nodes.len();
@@ -695,5 +839,75 @@ mod tests {
         assert_eq!(out_t.len(), 12);
         assert!(nodes.len() > 1);
         assert_eq!(nodes[0].count, 0);
+    }
+
+    #[test]
+    fn sah_bvh_bounds_are_valid_and_isolates_cluster_from_outliers() {
+        let mk_sized = |x: f32, s: f32| PtTri {
+            v0_rough: [x, 0.0, 0.0, 0.5],
+            e1_metal: [s, 0.0, 0.0, 0.0],
+            e2_emiss: [0.0, s, 0.0, 0.0],
+            n0_ao: [0.0, 0.0, 1.0, 1.0],
+            n1_ink: [0.0, 0.0, 1.0, 0.0],
+            n2_smooth: [0.0, 0.0, 1.0, 0.0],
+            albedo: [0.5, 0.5, 0.5, 0.0],
+        };
+        let mut tris: Vec<PtTri> = (0..64).map(|i| mk_sized(i as f32 * 0.02, 0.05)).collect();
+        tris.push(mk_sized(20.0, 4.0));
+        tris.push(mk_sized(40.0, 4.0));
+        let expected_len = tris.len();
+        let (out_t, nodes) = build_bvh(tris);
+        assert_eq!(out_t.len(), expected_len);
+
+        fn check_node(nodes: &[PtBvhNode], tris: &[PtTri], idx: usize, visited_tris: &mut usize) {
+            let n = nodes[idx];
+            let nmin = Vec3::from_array(n.bmin);
+            let nmax = Vec3::from_array(n.bmax);
+            if n.count > 0 {
+                let s = n.left_or_first as usize;
+                let e = s + n.count as usize;
+                for t in &tris[s..e] {
+                    let (tmin, tmax) = tri_bounds(t);
+                    assert!(tmin.cmpge(nmin - Vec3::splat(1e-5)).all());
+                    assert!(tmax.cmple(nmax + Vec3::splat(1e-5)).all());
+                }
+                *visited_tris += n.count as usize;
+            } else {
+                let l = n.left_or_first as usize;
+                let r = l + 1;
+                let lmin = Vec3::from_array(nodes[l].bmin);
+                let lmax = Vec3::from_array(nodes[l].bmax);
+                let rmin = Vec3::from_array(nodes[r].bmin);
+                let rmax = Vec3::from_array(nodes[r].bmax);
+                assert!(lmin.cmpge(nmin - Vec3::splat(1e-5)).all());
+                assert!(lmax.cmple(nmax + Vec3::splat(1e-5)).all());
+                assert!(rmin.cmpge(nmin - Vec3::splat(1e-5)).all());
+                assert!(rmax.cmple(nmax + Vec3::splat(1e-5)).all());
+                check_node(nodes, tris, l, visited_tris);
+                check_node(nodes, tris, r, visited_tris);
+            }
+        }
+
+        let mut visited = 0;
+        check_node(&nodes, &out_t, 0, &mut visited);
+        assert_eq!(visited, expected_len);
+
+        // SAH must split the tiny cluster cleanly away from the far large triangles at the root.
+        let left = nodes[nodes[0].left_or_first as usize];
+        let right = nodes[nodes[0].left_or_first as usize + 1];
+        let left_span = left.bmax[0] - left.bmin[0];
+        let right_span = right.bmax[0] - right.bmin[0];
+        assert!(
+            left_span < 3.0 || right_span < 3.0,
+            "expected root SAH split to isolate tiny cluster (spans: {left_span}, {right_span})"
+        );
+
+        // All-identical centroids must still produce a valid tree without looping.
+        let dup: Vec<PtTri> = (0..20).map(|_| mk_sized(1.0, 0.5)).collect();
+        let (dup_out, dup_nodes) = build_bvh(dup);
+        assert_eq!(dup_out.len(), 20);
+        let mut dup_visited = 0;
+        check_node(&dup_nodes, &dup_out, 0, &mut dup_visited);
+        assert_eq!(dup_visited, 20);
     }
 }

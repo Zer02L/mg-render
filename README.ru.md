@@ -175,7 +175,7 @@ return {
 
 | Команда | Назначение |
 | --- | --- |
-| `mg-render doctor [--json]` | Проверка GPU/Vulkan-адаптеров, CPU fallback, WGSL, `ffmpeg`/`ffprobe` и `hw_encoders`. |
+| `mg-render doctor [--json]` | Проверка GPU/Vulkan-адаптеров, CPU fallback, WGSL, `ffmpeg`/`ffprobe`, `codecs` (`h264`, `hevc`) и `hw_encoders`. |
 | `mg-render list [--dir films] [--json]` | Рекурсивный отсортированный список `.luau`-сцен. |
 | `mg-render new <name> [--dir films]` | Создание стартового файла сцены `.luau`. |
 | `mg-render validate [<scene>] [--shader fx.wgsl] [--params params.json] [--width W --height H] [--assets-dir <dir>] [--all-frames] [--jobs N] [--json]` | CPU-проверка WGSL (`naga` + ABI), `params.json` и/или Luau (первый/средний/последний или параллельно все кадры) + окклюзии/кадрирование + `suggested_depth_range`. |
@@ -205,8 +205,9 @@ return {
 - `--msaa 1|4` (по умолчанию `4` для `guide`/`clean`/`wire`; `depth`/`matte`/`normal` всегда `1×`)
 - `--depth-range near,far` (калиброванная линейная глубина в метрах)
 - `--hw off|auto|nvenc|vaapi|videotoolbox|qsv|amf` (безопасный fallback на `libx264`)
-- `--codec h264|hevc` и `--crf 0..=51` (`hevc` с тегом `hvc1`; дефолты: `18` для H.264, `24` для HEVC; `h264_nvenc` использует компактный `constqp`, `hevc_nvenc` — `vbr + aq`)
-- `--pathtrace` (с `--still`: кроссплатформенный compute BVH path tracing на `wgpu` с `AgX` тон-мэппингом и 4-проходным À-Trous WGSL-денойзером по умолчанию; флаги `--spp`, `--bounces`, `--tonemap agx|aces`, `--no-denoise`)
+- `--codec h264|hevc` и `--crf 0..=51` (`hevc` с тегом `hvc1`; дефолты: `18` для H.264, `24` для HEVC; `h264_nvenc` использует компактный `constqp`, `hevc_nvenc` — `vbr + aq`; единое обнаружение/fallback по всем 6 бэкендам, без AV1)
+- `--shutter <1..=64>` и `--shutter-angle <1..=360>` (opt-in linear-light shutter motion blur, по умолчанию `shutter=1` выкл. и `180°`; авто-отключается на `--draft`; накопление в VRAM `Rgba16Float` с сохранением `zero-copy NV12` и `overlay-2d`, плюс 4 КБ LUT fallback на CPU; контрольные пассы остаются чёткими)
+- `--pathtrace` (с `--still`: кроссплатформенный compute 12-bin SAH BVH path tracing на `wgpu` с `AgX` тон-мэппингом и 4-проходным À-Trous WGSL-денойзером по умолчанию; флаги `--spp`, `--bounces`, `--tonemap agx|aces`, `--no-denoise`)
 - `--jobs <N>` (число параллельных потоков Luau VM / CPU-растеризатора)
 - `--software` (принудительный fallback Vulkan-адаптер вроде `lavapipe`) / `--cpu-raster` (встроенный pure-Rust растеризатор)
 - `--assets-dir <dir>` (опциональная дополнительная директория для относительных путей `scene:model("...")`)
@@ -227,7 +228,7 @@ return {
   - [examples/courier_run.luau](examples/courier_run.luau) — 11 шотов, 528 кадров (`22.0 s @ 24 fps`), сцена бенчмарка.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2 шота с `.glb`-конвоем и инстансингом столбиков на базе [examples/assets/rover.glb](examples/assets/rover.glb).
   - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-пассовый bloom (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`) и keyframed `bloom_params.json`.
-- **Тесты:** `cargo test --workspace` (`92` unit-теста + `62` пиксельных/интеграционных тестов в [tests/pixel_regression/](tests/pixel_regression/main.rs): включая `overlay-2d` с GPU zero-copy NV12, `ui:video` PiP, SVG градиенты/дуги/`clipPath`, `postprod --generate`, UV-текстуры и stateless TRS-анимации `.glb`, `audio-mix` BS.1770-4, `BeatGrid`, `--set`, реальные GPU WGSL-переходы, `--cache` (аудио, переходы, `.cube` LUT), `--shard`/`concat`, `skills`, per-instance PBR + 8-tap Vogel PCF, и все базовые проверки GPU↔CPU паритета и `ffprobe`/SHA-256).
+- **Тесты:** `cargo test --workspace` (`6` `mg-core` + `100` `mg-render` unit + `65` пиксельных/интеграционных тестов в [tests/pixel_regression/](tests/pixel_regression/main.rs) + `9` `mg-studio` unit-тестов: включая `overlay-2d` с GPU zero-copy NV12, `ui:video` PiP, SVG градиенты/дуги/`clipPath`, `postprod --generate`, UV-текстуры и stateless TRS-анимации `.glb`, `audio-mix` BS.1770-4, `BeatGrid`, `--set`, реальные GPU WGSL-переходы, `--cache` (аудио, переходы, `.cube` LUT), `--shard`/`concat`, `skills`, per-instance PBR + 8-tap Vogel PCF, SAH BVH `--pathtrace`, opt-in `--shutter` motion blur с авто-отключением на `--draft`, `h264`/`hevc` discovery и все базовые проверки GPU↔CPU паритета и `ffprobe`/SHA-256).
 - **Документация и планы:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — карта модулей, схема потока данных, инварианты GPU/CPU и инструкции по расширению.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — стресс-тест на 11 шотов и замеры `v0.3.1`.

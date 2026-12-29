@@ -789,6 +789,7 @@ impl ApplicationHandler for NativeApp {
         if self.session.poll_hot_reload() {
             self.dirty = true;
         }
+        let _ = self.session.poll_export_status();
         if self.session.playing {
             let step = Duration::from_secs_f64(1.0 / self.session.fps() as f64);
             if self.last_tick.elapsed() >= step {

@@ -165,7 +165,18 @@
 | **ПОСЛЕ:** `ACES + À-Trous spp=48` | `3.05s` | `17.07 dB` | **`0.6463` (`+39%`)** |
 | **ПОСЛЕ:** `AgX + À-Trous spp=48` *(default)* | **`3.03s`** | **`17.46 dB`** | `0.6373` |
 | **ПОСЛЕ:** `AgX + À-Trous spp=24` | **`1.62s`** | **`17.46 dB`** | **`0.6370`** |
+| **ПОСЛЕ (SAH 12-bin BVH):** `AgX + À-Trous spp=24` | **`0.78s`** (`2.09×` быстрее) | **`17.46 dB`** | **`0.6370`** |
 | Эталон `bloodshot celadon` (`f57`) | `4.38s` | — | — |
+
+### Opt-in GPU Shutter Motion Blur (`courier_run.luau`, `120f`, `1920×1080`, `h264_nvenc`)
+
+| Режим | Wall | CPU (`user+sys`) | Peak RSS (`mg-render`) | VRAM (прибавка) | `zero_copy` |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `shutter=1` *(default)* | `1.34s` | `1.37s` | `502.2 MB` | `0 MiB` | `true` |
+| `shutter=4` *(CPU accum, до оптимизации)* | `9.98s` | — | — | `0 MiB` | `false` |
+| `shutter=4` *(GPU `Rgba16Float` + NV12)* | **`1.27s`** | `1.40s` | `502.3 MB` | `+15.82 MiB` | **`true`** |
+| `shutter=8` *(GPU `Rgba16Float` + NV12)* | **`1.29s`** | `1.39s` | `480.3 MB` | `+15.82 MiB` | **`true`** |
+| `--draft --shutter 8` *(auto-off)* | **`0.98s`** | `0.95s` | `280.9 MB` | `0 MiB` | `true` |
 
 ### Кодирование видео (`30s`, `1920×1080 @ 30 fps`, `LIGHT & SIGNAL`)
 

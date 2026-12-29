@@ -280,25 +280,13 @@ impl VideoWriter {
             frame_bytes,
             encoder: if cfg.lossless_data {
                 "libx264-lossless-444"
-            } else if cfg.codec == VideoCodec::Hevc {
-                match selected {
-                    super::discover::SelectedEncoder::Nvenc => "hevc_nvenc",
-                    super::discover::SelectedEncoder::Libx264 => "libx265",
-                    other => other.as_str(),
-                }
             } else {
-                selected.as_str()
+                selected.ffmpeg_encoder_name(cfg.codec)
             },
-            expected_codec: if !cfg.lossless_data
-                && cfg.codec == VideoCodec::Hevc
-                && matches!(
-                    selected,
-                    super::discover::SelectedEncoder::Nvenc
-                        | super::discover::SelectedEncoder::Libx264
-                ) {
-                "hevc"
-            } else {
+            expected_codec: if cfg.lossless_data {
                 "h264"
+            } else {
+                cfg.codec.as_str()
             },
             finished: false,
         })

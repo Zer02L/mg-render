@@ -19,6 +19,7 @@ use super::postprod::{InlinePostConfig, InlinePostprod};
 use super::probe::{AdapterReport, PREVIEW_WGSL};
 use super::readback::{FrameConsumer, FrameTag, RING_SIZE, ReadbackRing};
 use super::shader_abi::PostUniforms;
+use super::shutter_accum::GpuShutterAccum;
 
 const INITIAL_TRI_BYTES: u64 = 4 * 1024 * 1024;
 const INITIAL_MESH_TRI_BYTES: u64 = 4 * 1024 * 1024;
@@ -62,6 +63,8 @@ pub struct HeadlessRenderer {
     inline_nv12_bg: Option<wgpu::BindGroup>,
     overlay_comp: Option<GpuOverlayCompositor>,
     has_pending_overlay: bool,
+    shutter_accum: Option<GpuShutterAccum>,
+    shutter_first: bool,
     nv12: Option<Nv12Converter>,
     nv12_bg_color: Option<wgpu::BindGroup>,
 
@@ -501,6 +504,8 @@ impl HeadlessRenderer {
             inline_nv12_bg: None,
             overlay_comp: None,
             has_pending_overlay: false,
+            shutter_accum: None,
+            shutter_first: true,
             nv12,
             nv12_bg_color,
             pipelines_1x: targets.pipelines_1x,
@@ -597,6 +602,11 @@ impl HeadlessRenderer {
             &self.color_view,
             gbuf_views,
         )?;
+        if let (Some(accum), Some(inline_ref)) =
+            (self.shutter_accum.as_mut(), self.inline_post.as_ref())
+        {
+            accum.set_inline_source(&self.ctx.device, inline_ref.output_view());
+        }
         self.inline_nv12_bg = self.nv12.as_ref().map(|conv| {
             conv.make_bind_group(
                 &self.ctx.device,
@@ -604,6 +614,9 @@ impl HeadlessRenderer {
                 "nv12-bg-inline-post",
             )
         });
+        if let Some(accum) = self.shutter_accum.as_mut() {
+            accum.set_inline_source(&self.ctx.device, inline.output_view());
+        }
         self.inline_post = Some(inline);
         self.inline_post_uses_gbuf = uses_gbuf;
         self.ctx.save_pipeline_cache();
@@ -763,6 +776,81 @@ impl HeadlessRenderer {
                 bytemuck::cast_slice(sorted),
             );
         }
+        Ok(())
+    }
+
+    /// Begin accumulating `samples` sub-frames in VRAM (`Rgba16Float`, lazily allocated).
+    pub fn begin_shutter_frame(&mut self, samples: u32) {
+        let mut created = false;
+        let accum = self.shutter_accum.get_or_insert_with(|| {
+            created = true;
+            GpuShutterAccum::new(
+                &self.ctx.device,
+                self.width,
+                self.height,
+                &self.color_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                self.ctx.pipeline_cache.as_ref(),
+            )
+        });
+        if created {
+            if let Some(ref inline) = self.inline_post {
+                accum.set_inline_source(&self.ctx.device, inline.output_view());
+            }
+            self.ctx.save_pipeline_cache();
+        }
+        accum.set_samples(&self.ctx.queue, samples);
+        self.shutter_first = true;
+    }
+
+    /// Render one visual sub-frame and accumulate it additively into the VRAM `Rgba16Float` buffer.
+    pub fn submit_shutter_sample(
+        &mut self,
+        uniforms: &CameraUniforms,
+        post_uniforms: Option<&PostUniforms>,
+    ) -> Result<()> {
+        let slot_idx = self.geo_slot;
+        let (mut encoder, out_kind) = self.encode_pass(slot_idx, uniforms, post_uniforms, false)?;
+        let from_inline = matches!(out_kind, PassOutputView::Inline);
+        if let Some(ref accum) = self.shutter_accum {
+            accum.encode_accum(&mut encoder, from_inline, self.shutter_first);
+        }
+        self.shutter_first = false;
+        self.ctx.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Resolve the accumulated VRAM shutter buffer into `color_view` and enqueue one readback
+    /// (preserving `cs_nv12_pack` zero-copy readback).
+    pub fn resolve_shutter_pass(
+        &mut self,
+        tag: FrameTag,
+        consumer: &mut impl FrameConsumer,
+    ) -> Result<()> {
+        let slot_idx = self.readback.acquire_slot();
+        self.readback
+            .collect_slot(&self.ctx.device, slot_idx, consumer)?;
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shutter-resolve-encoder"),
+            });
+        if let Some(ref accum) = self.shutter_accum {
+            accum.encode_resolve(&mut encoder, &self.color_view);
+        }
+        let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
+        encode_output_copy(
+            &mut encoder,
+            nv12_pair,
+            &self.color_tex,
+            &self.readback,
+            slot_idx,
+            self.width,
+            self.height,
+        );
+        let sub_idx = self.ctx.queue.submit([encoder.finish()]);
+        self.readback.schedule_map(slot_idx, tag, sub_idx);
         Ok(())
     }
 

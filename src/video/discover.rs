@@ -60,14 +60,20 @@ pub(crate) enum SelectedEncoder {
 }
 
 impl SelectedEncoder {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Libx264 => "libx264",
-            Self::Nvenc => "h264_nvenc",
-            Self::Vaapi => "h264_vaapi",
-            Self::Videotoolbox => "h264_videotoolbox",
-            Self::Qsv => "h264_qsv",
-            Self::Amf => "h264_amf",
+    pub(crate) const fn ffmpeg_encoder_name(self, codec: VideoCodec) -> &'static str {
+        match (self, codec) {
+            (Self::Libx264, VideoCodec::H264) => "libx264",
+            (Self::Nvenc, VideoCodec::H264) => "h264_nvenc",
+            (Self::Vaapi, VideoCodec::H264) => "h264_vaapi",
+            (Self::Videotoolbox, VideoCodec::H264) => "h264_videotoolbox",
+            (Self::Qsv, VideoCodec::H264) => "h264_qsv",
+            (Self::Amf, VideoCodec::H264) => "h264_amf",
+            (Self::Libx264, VideoCodec::Hevc) => "libx265",
+            (Self::Nvenc, VideoCodec::Hevc) => "hevc_nvenc",
+            (Self::Vaapi, VideoCodec::Hevc) => "hevc_vaapi",
+            (Self::Videotoolbox, VideoCodec::Hevc) => "hevc_videotoolbox",
+            (Self::Qsv, VideoCodec::Hevc) => "hevc_qsv",
+            (Self::Amf, VideoCodec::Hevc) => "hevc_amf",
         }
     }
 }
@@ -78,17 +84,24 @@ pub struct FfmpegStatus {
     pub ffprobe_path: Option<String>,
     pub version: Option<String>,
     pub has_libx264: bool,
+    pub has_libx265: bool,
+    pub codecs: Vec<String>,
     pub hw_encoders: Vec<String>,
     pub ok: bool,
     pub hint: Option<String>,
 }
 
-const KNOWN_HW_ENCODERS: [&str; 5] = [
+const KNOWN_HW_ENCODERS: [&str; 10] = [
     "h264_nvenc",
     "h264_vaapi",
     "h264_videotoolbox",
     "h264_qsv",
     "h264_amf",
+    "hevc_nvenc",
+    "hevc_vaapi",
+    "hevc_videotoolbox",
+    "hevc_qsv",
+    "hevc_amf",
 ];
 
 pub(crate) fn parse_hw_encoders(encoders_stdout: &str) -> Vec<String> {
@@ -226,8 +239,16 @@ pub fn find_ffmpeg_ffprobe() -> Result<(PathBuf, PathBuf)> {
 }
 
 pub fn resolve_video_encoder(hw: HwAccel, draft: bool) -> Result<ResolvedEncoder> {
+    resolve_video_encoder_for_codec(hw, VideoCodec::H264, draft)
+}
+
+pub fn resolve_video_encoder_for_codec(
+    hw: HwAccel,
+    codec: VideoCodec,
+    draft: bool,
+) -> Result<ResolvedEncoder> {
     let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
-    let selected = resolve_encoder(&ffmpeg, hw, draft);
+    let selected = resolve_encoder_for_codec(&ffmpeg, hw, codec, draft);
     Ok(ResolvedEncoder {
         ffmpeg,
         ffprobe,
@@ -243,26 +264,6 @@ pub(crate) fn libx264_threads_for_concurrent(concurrent_writers: usize) -> Optio
         .map(|n| n.get())
         .unwrap_or(4);
     Some((cores / concurrent_writers).clamp(2, 4))
-}
-
-pub(crate) fn configure_encoder_args_ext(
-    cmd: &mut Command,
-    enc: SelectedEncoder,
-    draft: bool,
-    libx264_threads: Option<usize>,
-    include_an: bool,
-    input_nv12: bool,
-) {
-    configure_encoder_args_full(
-        cmd,
-        enc,
-        VideoCodec::H264,
-        None,
-        draft,
-        libx264_threads,
-        include_an,
-        input_nv12,
-    );
 }
 
 #[allow(
@@ -286,75 +287,7 @@ pub(crate) fn configure_encoder_args_full(
         (VideoCodec::Hevc, false) => 24,
     });
     let q_str = q_val.to_string();
-
-    if codec == VideoCodec::Hevc && matches!(enc, SelectedEncoder::Libx264 | SelectedEncoder::Nvenc)
-    {
-        if enc == SelectedEncoder::Nvenc {
-            if !input_nv12 {
-                cmd.args([
-                    "-vf",
-                    "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-                ]);
-            }
-            if include_an {
-                cmd.arg("-an");
-            }
-            cmd.args([
-                "-c:v",
-                "hevc_nvenc",
-                "-tag:v",
-                "hvc1",
-                "-preset",
-                if draft { "p1" } else { "p4" },
-            ]);
-            if draft {
-                cmd.args(["-rc", "constqp", "-qp", &q_str]);
-            } else {
-                cmd.args([
-                    "-tune",
-                    "hq",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    &q_str,
-                    "-b:v",
-                    "0",
-                    "-spatial-aq",
-                    "1",
-                    "-temporal-aq",
-                    "1",
-                ]);
-            }
-            return;
-        }
-        if input_nv12 {
-            cmd.args(["-vf", "format=yuv420p"]);
-        } else {
-            cmd.args([
-                "-vf",
-                "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
-            ]);
-        }
-        if include_an {
-            cmd.arg("-an");
-        }
-        cmd.args([
-            "-c:v",
-            "libx265",
-            "-tag:v",
-            "hvc1",
-            "-preset",
-            if draft { "ultrafast" } else { "medium" },
-            "-crf",
-            &q_str,
-            "-x265-params",
-            "log-level=error",
-        ]);
-        if let Some(t) = libx264_threads {
-            cmd.args(["-threads", &t.to_string()]);
-        }
-        return;
-    }
+    let enc_name = enc.ffmpeg_encoder_name(codec);
 
     match enc {
         SelectedEncoder::Libx264 => {
@@ -369,14 +302,26 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                if draft { "ultrafast" } else { "fast" },
-                "-crf",
-                &q_str,
-            ]);
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args([
+                    "-tag:v",
+                    "hvc1",
+                    "-preset",
+                    if draft { "ultrafast" } else { "medium" },
+                    "-crf",
+                    &q_str,
+                    "-x265-params",
+                    "log-level=error",
+                ]);
+            } else {
+                cmd.args([
+                    "-preset",
+                    if draft { "ultrafast" } else { "fast" },
+                    "-crf",
+                    &q_str,
+                ]);
+            }
             if let Some(t) = libx264_threads {
                 cmd.args(["-threads", &t.to_string()]);
             }
@@ -391,16 +336,32 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
-            cmd.args([
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                if draft { "p1" } else { "p4" },
-            ]);
-            if !draft {
-                cmd.args(["-tune", "hq"]);
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
             }
-            cmd.args(["-rc", "constqp", "-qp", &q_str]);
+            cmd.args(["-preset", if draft { "p1" } else { "p4" }]);
+            if codec == VideoCodec::Hevc && !draft {
+                cmd.args([
+                    "-tune",
+                    "hq",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    &q_str,
+                    "-b:v",
+                    "0",
+                    "-spatial-aq",
+                    "1",
+                    "-temporal-aq",
+                    "1",
+                ]);
+            } else {
+                if !draft {
+                    cmd.args(["-tune", "hq"]);
+                }
+                cmd.args(["-rc", "constqp", "-qp", &q_str]);
+            }
         }
         SelectedEncoder::Vaapi => {
             if input_nv12 {
@@ -414,7 +375,11 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
-            cmd.args(["-c:v", "h264_vaapi", "-qp", if draft { "24" } else { "16" }]);
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+            cmd.args(["-qp", &q_str]);
         }
         SelectedEncoder::Videotoolbox => {
             if input_nv12 {
@@ -428,12 +393,11 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
-            cmd.args([
-                "-c:v",
-                "h264_videotoolbox",
-                "-q:v",
-                if draft { "55" } else { "75" },
-            ]);
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+            cmd.args(["-q:v", if draft { "55" } else { "75" }]);
         }
         SelectedEncoder::Qsv => {
             if !input_nv12 {
@@ -445,13 +409,15 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
             cmd.args([
-                "-c:v",
-                "h264_qsv",
                 "-preset",
                 if draft { "veryfast" } else { "medium" },
                 "-global_quality",
-                if draft { "22" } else { "16" },
+                &q_str,
             ]);
         }
         SelectedEncoder::Amf => {
@@ -464,17 +430,19 @@ pub(crate) fn configure_encoder_args_full(
             if include_an {
                 cmd.arg("-an");
             }
+            cmd.args(["-c:v", enc_name]);
+            if codec == VideoCodec::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
             cmd.args([
-                "-c:v",
-                "h264_amf",
                 "-quality",
                 if draft { "speed" } else { "quality" },
                 "-rc",
                 "cqp",
                 "-qp_i",
-                if draft { "22" } else { "14" },
+                &q_str,
                 "-qp_p",
-                if draft { "22" } else { "14" },
+                &q_str,
             ]);
         }
     }
@@ -483,10 +451,11 @@ pub(crate) fn configure_encoder_args_full(
 pub(crate) fn configure_encoder_args(
     cmd: &mut Command,
     enc: SelectedEncoder,
+    codec: VideoCodec,
     draft: bool,
     libx264_threads: Option<usize>,
 ) {
-    configure_encoder_args_ext(cmd, enc, draft, libx264_threads, true, false);
+    configure_encoder_args_full(cmd, enc, codec, None, draft, libx264_threads, true, false);
 }
 
 fn find_vaapi_device() -> Option<String> {
@@ -518,7 +487,13 @@ pub(crate) fn configure_hw_device_args(cmd: &mut Command, enc: SelectedEncoder) 
     }
 }
 
-fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<()> {
+fn probe_hw_encoder(
+    ffmpeg: &Path,
+    enc: SelectedEncoder,
+    codec: VideoCodec,
+    draft: bool,
+) -> Result<()> {
+    let enc_name = enc.ffmpeg_encoder_name(codec);
     if enc == SelectedEncoder::Vaapi && find_vaapi_device().is_none() {
         bail!("no /dev/dri/renderD128..135 node found (set MG_RENDER_VAAPI_DEVICE)");
     }
@@ -533,7 +508,7 @@ fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<
         "-frames:v",
         "1",
     ]);
-    configure_encoder_args(&mut cmd, enc, draft, None);
+    configure_encoder_args(&mut cmd, enc, codec, draft, None);
     cmd.args(["-f", "null", "-"]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -541,7 +516,7 @@ fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<
 
     let out = cmd
         .output()
-        .with_context(|| format!("failed to probe {}", enc.as_str()))?;
+        .with_context(|| format!("failed to probe {enc_name}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let first_err = stderr
@@ -553,25 +528,30 @@ fn probe_hw_encoder(ffmpeg: &Path, enc: SelectedEncoder, draft: bool) -> Result<
     Ok(())
 }
 
-fn resolve_encoder(ffmpeg: &Path, hw: HwAccel, draft: bool) -> SelectedEncoder {
+fn resolve_encoder_for_codec(
+    ffmpeg: &Path,
+    hw: HwAccel,
+    codec: VideoCodec,
+    draft: bool,
+) -> SelectedEncoder {
     if hw == HwAccel::Off {
         return SelectedEncoder::Libx264;
     }
 
     let encoders_stdout = query_encoders(ffmpeg).unwrap_or_default();
+    let sw_fallback_name = SelectedEncoder::Libx264.ffmpeg_encoder_name(codec);
 
     if let Some(target) = hw.specific_encoder() {
-        if !has_encoder_token(&encoders_stdout, target.as_str()) {
+        let target_name = target.ffmpeg_encoder_name(codec);
+        if !has_encoder_token(&encoders_stdout, target_name) {
             eprintln!(
-                "warning: hardware encoder {} unavailable (not listed in `ffmpeg -encoders`); falling back to libx264",
-                target.as_str()
+                "warning: hardware encoder {target_name} unavailable (not listed in `ffmpeg -encoders`); falling back to {sw_fallback_name}"
             );
             return SelectedEncoder::Libx264;
         }
-        if let Err(e) = probe_hw_encoder(ffmpeg, target, draft) {
+        if let Err(e) = probe_hw_encoder(ffmpeg, target, codec, draft) {
             eprintln!(
-                "warning: hardware encoder {} unavailable ({e}); falling back to libx264",
-                target.as_str()
+                "warning: hardware encoder {target_name} unavailable ({e}); falling back to {sw_fallback_name}"
             );
             return SelectedEncoder::Libx264;
         }
@@ -595,20 +575,21 @@ fn resolve_encoder(ffmpeg: &Path, hw: HwAccel, draft: bool) -> SelectedEncoder {
     };
     let mut tried = Vec::new();
     for &enc in candidates {
-        if !has_encoder_token(&encoders_stdout, enc.as_str()) {
+        let enc_name = enc.ffmpeg_encoder_name(codec);
+        if !has_encoder_token(&encoders_stdout, enc_name) {
             continue;
         }
         if enc == SelectedEncoder::Vaapi && find_vaapi_device().is_none() {
             continue;
         }
-        match probe_hw_encoder(ffmpeg, enc, draft) {
+        match probe_hw_encoder(ffmpeg, enc, codec, draft) {
             Ok(()) => return enc,
-            Err(e) => tried.push(format!("{}: {e}", enc.as_str())),
+            Err(e) => tried.push(format!("{enc_name}: {e}")),
         }
     }
     if !tried.is_empty() {
         eprintln!(
-            "warning: hardware encoding unavailable ({}); falling back to libx264",
+            "warning: hardware encoding unavailable ({}); falling back to {sw_fallback_name}",
             tried.join("; ")
         );
     }
@@ -621,6 +602,7 @@ pub fn probe_ffmpeg() -> FfmpegStatus {
 
     let mut version = None;
     let mut has_libx264 = false;
+    let mut has_libx265 = false;
     let mut hw_encoders = Vec::new();
     if let Some(ref exe) = ffmpeg {
         if let Ok(out) = Command::new(exe).arg("-version").output() {
@@ -629,8 +611,17 @@ pub fn probe_ffmpeg() -> FfmpegStatus {
         }
         if let Some(txt) = query_encoders(exe) {
             has_libx264 = has_encoder_token(&txt, "libx264");
+            has_libx265 = has_encoder_token(&txt, "libx265");
             hw_encoders = parse_hw_encoders(&txt);
         }
+    }
+
+    let mut codecs = Vec::new();
+    if has_libx264 || hw_encoders.iter().any(|e| e.starts_with("h264_")) {
+        codecs.push("h264".to_string());
+    }
+    if has_libx265 || hw_encoders.iter().any(|e| e.starts_with("hevc_")) {
+        codecs.push("hevc".to_string());
     }
 
     let ok = ffmpeg.is_some() && ffprobe.is_some() && has_libx264;
@@ -659,6 +650,8 @@ pub fn probe_ffmpeg() -> FfmpegStatus {
         ffprobe_path: ffprobe.map(|p| p.display().to_string()),
         version,
         has_libx264,
+        has_libx265,
+        codecs,
         hw_encoders,
         ok,
         hint,

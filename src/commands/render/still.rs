@@ -28,6 +28,8 @@ pub(super) struct StillRequest<'a> {
     pub(super) solo_clean: bool,
     pub(super) depth_range: Option<(f32, f32)>,
     pub(super) inline_post: Option<&'a InlinePostConfig>,
+    pub(super) shutter: u32,
+    pub(super) shutter_angle: f32,
     pub(super) started: Instant,
 }
 
@@ -146,6 +148,7 @@ pub(super) fn run_still_mode(
             frame_count: 1,
             jobs: 1,
             msaa: 1,
+            shutter: 1,
             guides: args.guides,
             shadows: "pathtrace".to_string(),
             data_lossless: false,
@@ -207,23 +210,142 @@ pub(super) fn run_still_mode(
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
 
+    let vis_passes: Vec<RenderPass> = render_passes
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, RenderPass::Guide | RenderPass::Clean))
+        .collect();
+    let has_control = vis_passes.len() != render_passes.len();
+
     #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))]
-    let mut bufs = renderer.render_passes_one(
-        &base_u,
-        &rt.scene_data().triangles,
-        &rt.scene_data().instances,
-        registry,
-        &render_passes,
-        args.guides,
-        post_u.as_ref(),
-    )?;
-    #[cfg(feature = "overlay-2d")]
-    if rt.has_overlay()
-        && let Some(ov) = rt.render_overlay_for_frame(still_frame, width, height, Some(base_u))?
-    {
-        for (i, &p) in render_passes.iter().enumerate() {
-            if matches!(p, RenderPass::Guide | RenderPass::Clean) {
-                crate::overlay::composite_pixmap_over_rgba(&mut bufs[i], width, height, &ov);
+    let mut bufs: Vec<Vec<u8>> = if req.shutter > 1 && !has_control {
+        render_passes.iter().map(|_| Vec::new()).collect()
+    } else {
+        renderer.render_passes_one(
+            &base_u,
+            &rt.scene_data().triangles,
+            &rt.scene_data().instances,
+            registry,
+            &render_passes,
+            args.guides,
+            post_u.as_ref(),
+        )?
+    };
+    if req.shutter > 1 {
+        if let FrameRenderer::Gpu(gpu) = &mut renderer
+            && !vis_passes.is_empty()
+        {
+            for (i, &p) in render_passes.iter().enumerate() {
+                if !matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                    continue;
+                }
+                gpu.begin_shutter_frame(req.shutter);
+                for s in 0..req.shutter {
+                    let offset = super::shutter::subframe_offset(s, req.shutter, req.shutter_angle);
+                    rt.evaluate_frame_at(still_frame, offset, eval_pass)?;
+                    let su = rt.scene_data().build_uniforms_ext(
+                        width,
+                        height,
+                        eval_pass,
+                        args.guides,
+                        req.depth_range,
+                    )?;
+                    let sd = rt.scene_data();
+                    gpu.upload_frame(registry, &sd.triangles, &sd.instances)?;
+                    #[cfg(feature = "overlay-2d")]
+                    if rt.has_overlay()
+                        && let Some(ov) = rt.render_overlay_for_frame_at(
+                            still_frame,
+                            offset,
+                            width,
+                            height,
+                            Some(su),
+                        )?
+                    {
+                        gpu.upload_overlay(ov.data());
+                    } else {
+                        gpu.clear_overlay();
+                    }
+                    let u = super::backend::uniforms_for_pass(&su, p, su.light[3], args.guides);
+                    gpu.submit_shutter_sample(&u, post_u.as_ref())?;
+                }
+                let mut collector =
+                    crate::gpu::SingleFrameConsumer::new((width * height * 4) as usize);
+                let tag = crate::gpu::FrameTag {
+                    frame_idx: still_frame,
+                    pass_idx: i,
+                    shot_num,
+                    lens_mm: 0.0,
+                };
+                gpu.resolve_shutter_pass(tag, &mut collector)?;
+                gpu.flush(&mut collector)?;
+                if let Some(frame) = collector.take() {
+                    bufs[i] = frame;
+                }
+            }
+            gpu.clear_overlay();
+        } else if !vis_passes.is_empty() {
+            let frame_bytes = (width * height * 4) as usize;
+            let mut accums: Vec<super::shutter::ShutterAccum> = vis_passes
+                .iter()
+                .map(|_| super::shutter::ShutterAccum::new(frame_bytes))
+                .collect();
+            for s in 0..req.shutter {
+                let offset = super::shutter::subframe_offset(s, req.shutter, req.shutter_angle);
+                rt.evaluate_frame_at(still_frame, offset, eval_pass)?;
+                let su = rt.scene_data().build_uniforms_ext(
+                    width,
+                    height,
+                    eval_pass,
+                    args.guides,
+                    req.depth_range,
+                )?;
+                #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))]
+                let mut sbufs = renderer.render_passes_one(
+                    &su,
+                    &rt.scene_data().triangles,
+                    &rt.scene_data().instances,
+                    registry,
+                    &vis_passes,
+                    args.guides,
+                    post_u.as_ref(),
+                )?;
+                #[cfg(feature = "overlay-2d")]
+                if rt.has_overlay()
+                    && let Some(ov) = rt.render_overlay_for_frame_at(
+                        still_frame,
+                        offset,
+                        width,
+                        height,
+                        Some(su),
+                    )?
+                {
+                    for sb in &mut sbufs {
+                        crate::overlay::composite_pixmap_over_rgba(sb, width, height, &ov);
+                    }
+                }
+                for (acc, sb) in accums.iter_mut().zip(sbufs.iter()) {
+                    acc.accumulate_rgba(sb);
+                }
+            }
+            let mut vi = 0usize;
+            for (i, &p) in render_passes.iter().enumerate() {
+                if matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                    accums[vi].resolve_into(req.shutter, &mut bufs[i]);
+                    vi += 1;
+                }
+            }
+        }
+    } else {
+        #[cfg(feature = "overlay-2d")]
+        if rt.has_overlay()
+            && let Some(ov) =
+                rt.render_overlay_for_frame(still_frame, width, height, Some(base_u))?
+        {
+            for (i, &p) in render_passes.iter().enumerate() {
+                if matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                    crate::overlay::composite_pixmap_over_rgba(&mut bufs[i], width, height, &ov);
+                }
             }
         }
     }
@@ -280,6 +402,7 @@ pub(super) fn run_still_mode(
         frame_count: 1,
         jobs: 1,
         msaa,
+        shutter: req.shutter,
         guides: args.guides,
         shadows: args.shadows.as_str().to_string(),
         data_lossless: args.data_lossless,

@@ -73,6 +73,8 @@ pub(crate) struct SequenceConfig<'a> {
     pub(crate) shadow_mode: ShadowMode,
     pub(crate) depth_range: Option<(f32, f32)>,
     pub(crate) post_params: Option<&'a PostParams>,
+    pub(crate) shutter: u32,
+    pub(crate) shutter_angle: f32,
 }
 
 pub(crate) fn has_transitions_in_range(rt: &SceneRuntime, start: usize, count: usize) -> bool {
@@ -95,9 +97,17 @@ pub(crate) fn run_sequence(
     #[cfg(not(feature = "overlay-2d"))]
     let need_overlay = false;
     let need_transitions = has_transitions_in_range(rt, cfg.start_frame, cfg.count);
-    // Keep GPU zero-copy NV12 fast-path when only 2D overlays are active (no transitions).
+    // Keep GPU zero-copy NV12 fast-path for shutter motion blur when no transitions are active.
+    if cfg.shutter > 1 && !need_transitions && matches!(renderer, FrameRenderer::Gpu(_)) {
+        let FrameRenderer::Gpu(gpu) = renderer else {
+            unreachable!();
+        };
+        return run_gpu_single_shutter(gpu, rt, sink, cfg, framing_records, need_overlay);
+    }
+    // Keep GPU zero-copy NV12 fast-path when only 2D overlays are active (no transitions or shutter).
     if need_overlay
         && !need_transitions
+        && cfg.shutter == 1
         && matches!(renderer, FrameRenderer::Gpu(_))
         && cfg.effective_jobs == 1
     {
@@ -106,7 +116,7 @@ pub(crate) fn run_sequence(
         };
         return run_gpu_single_with_overlay(gpu, rt, sink, cfg, framing_records);
     }
-    if need_overlay || need_transitions {
+    if need_overlay || need_transitions || cfg.shutter > 1 {
         return run_composited_rgba(renderer, rt, sink, cfg, framing_records, need_overlay);
     }
     match renderer {
@@ -133,6 +143,22 @@ fn run_composited_rgba(
     let mut cached_prev_shot: Option<(usize, Vec<u8>)> = None;
     let mut tr_runners: HashMap<std::path::PathBuf, GpuTransitionRunner> = HashMap::new();
     let mut warned_cpu_wgsl = false;
+    let vis_passes: Vec<RenderPass> = cfg
+        .passes
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, RenderPass::Guide | RenderPass::Clean))
+        .collect();
+    let frame_bytes = (cfg.width * cfg.height * 4) as usize;
+    let mut shutter_accums: Vec<super::shutter::ShutterAccum> =
+        if cfg.shutter > 1 && !vis_passes.is_empty() {
+            vis_passes
+                .iter()
+                .map(|_| super::shutter::ShutterAccum::new(frame_bytes))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     for i in 0..cfg.count {
         let frame_idx = cfg.start_frame + i;
@@ -176,7 +202,10 @@ fn run_composited_rgba(
                 cfg.total_frames,
             )
         });
-        let mut bufs = {
+        let has_control = vis_passes.len() != cfg.passes.len();
+        let mut bufs: Vec<Vec<u8>> = if cfg.shutter > 1 && !has_control {
+            cfg.passes.iter().map(|_| Vec::new()).collect()
+        } else {
             let sd = rt.scene_data();
             renderer.render_passes_one(
                 &base_u,
@@ -188,6 +217,60 @@ fn run_composited_rgba(
                 post_u.as_ref(),
             )?
         };
+
+        if cfg.shutter > 1 && !vis_passes.is_empty() {
+            for acc in &mut shutter_accums {
+                acc.clear(frame_bytes);
+            }
+            for s in 0..cfg.shutter {
+                let offset = super::shutter::subframe_offset(s, cfg.shutter, cfg.shutter_angle);
+                rt.evaluate_frame_at(frame_idx, offset, cfg.eval_pass)?;
+                let su = rt.scene_data().build_uniforms_ext(
+                    cfg.width,
+                    cfg.height,
+                    cfg.eval_pass,
+                    cfg.guides,
+                    cfg.depth_range,
+                )?;
+                #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))]
+                let mut sbufs = {
+                    let sd = rt.scene_data();
+                    renderer.render_passes_one(
+                        &su,
+                        &sd.triangles,
+                        &sd.instances,
+                        cfg.registry,
+                        &vis_passes,
+                        cfg.guides,
+                        post_u.as_ref(),
+                    )?
+                };
+                #[cfg(feature = "overlay-2d")]
+                if need_overlay
+                    && let Some(ov) = rt.render_overlay_for_frame_at(
+                        frame_idx,
+                        offset,
+                        cfg.width,
+                        cfg.height,
+                        Some(su),
+                    )?
+                {
+                    for sb in &mut sbufs {
+                        crate::overlay::composite_pixmap_over_rgba(sb, cfg.width, cfg.height, &ov);
+                    }
+                }
+                for (acc, sb) in shutter_accums.iter_mut().zip(sbufs.iter()) {
+                    acc.accumulate_rgba(sb);
+                }
+            }
+            let mut vi = 0usize;
+            for (pass_idx, &p) in cfg.passes.iter().enumerate() {
+                if matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                    shutter_accums[vi].resolve_into(cfg.shutter, &mut bufs[pass_idx]);
+                    vi += 1;
+                }
+            }
+        }
 
         // Shot transition blending (Guide pass only; control passes stay crisp).
         if let Some(ref tr) = transition
@@ -252,7 +335,8 @@ fn run_composited_rgba(
 
         // 2D overlay compositing (visual Guide/Clean passes only; never depth/matte/normal/edge/wire).
         #[cfg(feature = "overlay-2d")]
-        if need_overlay
+        if cfg.shutter == 1
+            && need_overlay
             && let Some(ov) =
                 rt.render_overlay_for_frame(frame_idx, cfg.width, cfg.height, Some(base_u))?
         {
@@ -494,6 +578,126 @@ fn run_cpu_parallel(
         drop(rxs);
         loop_res
     })
+}
+
+fn run_gpu_single_shutter(
+    gpu: &mut HeadlessRenderer,
+    rt: &mut SceneRuntime,
+    sink: &mut FrameSink,
+    cfg: &SequenceConfig<'_>,
+    framing_records: &mut Vec<ShotFraming>,
+    #[cfg_attr(not(feature = "overlay-2d"), allow(unused_variables))] need_overlay: bool,
+) -> Result<()> {
+    gpu.configure_passes(cfg.passes);
+    let vis_indices: Vec<(usize, RenderPass)> = cfg
+        .passes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| matches!(p, RenderPass::Guide | RenderPass::Clean).then_some((i, p)))
+        .collect();
+    let ctrl_indices: Vec<(usize, RenderPass)> = cfg
+        .passes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| {
+            (!matches!(p, RenderPass::Guide | RenderPass::Clean)).then_some((i, p))
+        })
+        .collect();
+
+    for i in 0..cfg.count {
+        let frame_idx = cfg.start_frame + i;
+        let (shot_num, lens_mm) = rt.evaluate_frame(frame_idx, cfg.eval_pass)?;
+        let base_u = rt.scene_data().build_uniforms_ext(
+            cfg.width,
+            cfg.height,
+            cfg.eval_pass,
+            cfg.guides,
+            cfg.depth_range,
+        )?;
+        let post_u = cfg.post_params.map(|p| {
+            eval_post_uniforms(
+                p,
+                cfg.width,
+                cfg.height,
+                frame_idx,
+                cfg.fps,
+                cfg.total_frames,
+            )
+        });
+        if let Some((sn, sname)) = cfg.midpoint_shots.get(&frame_idx) {
+            let sd = rt.scene_data();
+            framing_records.push(analyze_frame_framing(
+                *sn,
+                sname,
+                frame_idx,
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                cfg.registry,
+            ));
+        }
+
+        // Control passes remain crisp and unblurred at frame center (offset = 0.0).
+        if !ctrl_indices.is_empty() {
+            let sd = rt.scene_data();
+            gpu.upload_frame(cfg.registry, &sd.triangles, &sd.instances)?;
+            gpu.clear_overlay();
+            let base_shadow = base_u.light[3];
+            for &(pass_idx, p) in &ctrl_indices {
+                let u = uniforms_for_pass(&base_u, p, base_shadow, cfg.guides);
+                let tag = FrameTag {
+                    frame_idx,
+                    pass_idx,
+                    shot_num,
+                    lens_mm,
+                };
+                gpu.submit_pass_with_post(tag, &u, None, sink)?;
+            }
+        }
+
+        // Visual passes accumulate strictly in VRAM (Rgba16Float) and resolve straight to NV12/readback.
+        for &(pass_idx, p) in &vis_indices {
+            gpu.begin_shutter_frame(cfg.shutter);
+            for s in 0..cfg.shutter {
+                let offset = super::shutter::subframe_offset(s, cfg.shutter, cfg.shutter_angle);
+                rt.evaluate_frame_at(frame_idx, offset, cfg.eval_pass)?;
+                let su = rt.scene_data().build_uniforms_ext(
+                    cfg.width,
+                    cfg.height,
+                    cfg.eval_pass,
+                    cfg.guides,
+                    cfg.depth_range,
+                )?;
+                let sd = rt.scene_data();
+                gpu.upload_frame(cfg.registry, &sd.triangles, &sd.instances)?;
+                #[cfg(feature = "overlay-2d")]
+                if need_overlay
+                    && let Some(ov) = rt.render_overlay_for_frame_at(
+                        frame_idx,
+                        offset,
+                        cfg.width,
+                        cfg.height,
+                        Some(su),
+                    )?
+                {
+                    gpu.upload_overlay(ov.data());
+                } else {
+                    gpu.clear_overlay();
+                }
+                let u = uniforms_for_pass(&su, p, su.light[3], cfg.guides);
+                gpu.submit_shutter_sample(&u, post_u.as_ref())?;
+            }
+            let tag = FrameTag {
+                frame_idx,
+                pass_idx,
+                shot_num,
+                lens_mm,
+            };
+            gpu.resolve_shutter_pass(tag, sink)?;
+        }
+    }
+    gpu.clear_overlay();
+    gpu.flush(sink)
 }
 
 fn run_gpu_single_with_overlay(

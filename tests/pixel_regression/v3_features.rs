@@ -1290,3 +1290,129 @@ return {
     let (w, h, _) = mg_render::inspect::read_png_rgba(&sdk_png).unwrap();
     assert_eq!((w, h), (160, 90));
 }
+
+#[test]
+fn shutter_blurs_moving_visual_isolates_depth_and_disables_on_draft() {
+    let dir = TempDir::new("shutter-blur");
+    let scene = dir.path().join("move.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {{
+        name = "fast",
+        frames = 12,
+        stage = function(s, b)
+            s:sky(0x10141c, 0x10141c, vec(0.3, 0.8, 0.5), 70)
+            s:ground(20, 0x20242c, 0)
+            s:camera(vec(0, 1.5, 6), vec(0, 0.8, 0), 35)
+            local x = -3.0 + b.u * 6.0
+            s:box(vec(x, 0.8, 0), vec(0.7, 0.7, 0.7), 0xffffff)
+        end,
+    }},
+}
+"#,
+    )
+    .unwrap();
+
+    let sharp_base = dir.path().join("sharp.png");
+    let blur_base = dir.path().join("blur.png");
+    let draft_out = dir.path().join("draft.png");
+
+    let r_sharp = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "5",
+        "--cpu-raster",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--passes",
+        "guide,depth",
+        "--out",
+        sharp_base.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_sharp["shutter"].as_u64(), Some(1));
+
+    let r_blur = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "5",
+        "--cpu-raster",
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--passes",
+        "guide,depth",
+        "--shutter",
+        "6",
+        "--shutter-angle",
+        "360",
+        "--out",
+        blur_base.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_blur["shutter"].as_u64(), Some(6));
+
+    let guide_diff = mg_render::inspect::diff_pngs(
+        &dir.path().join("sharp-guide.png"),
+        &dir.path().join("blur-guide.png"),
+        2,
+        None,
+    )
+    .unwrap();
+    assert!(
+        guide_diff.changed_pixels > 50,
+        "shutter motion blur should visibly smear fast-moving geometry (changed={})",
+        guide_diff.changed_pixels
+    );
+
+    let depth_diff = mg_render::inspect::diff_pngs(
+        &dir.path().join("sharp-depth.png"),
+        &dir.path().join("blur-depth.png"),
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        depth_diff.changed_pixels, 0,
+        "depth control pass must remain crisp and unblurred under --shutter"
+    );
+
+    let r_draft = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "5",
+        "--draft",
+        "--cpu-raster",
+        "--shutter",
+        "8",
+        "--out",
+        draft_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r_draft["shutter"].as_u64(),
+        Some(1),
+        "--draft must auto-disable --shutter"
+    );
+
+    let caps = run_json(&["capabilities", "--json"]);
+    let codecs: Vec<&str> = caps["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !codecs.contains(&"av1"),
+        "AV1 must remain excluded: {codecs:?}"
+    );
+}

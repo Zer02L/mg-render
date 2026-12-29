@@ -21,7 +21,7 @@ use crate::sha256::{sha256_bytes, sha256_file};
 use crate::video::{
     AudioPassthrough, MaskVideoConfig, VideoConfig, VideoProbeMeta, VideoReader, VideoReaderConfig,
     VideoWriter, decode_single_frame, find_ffmpeg_ffprobe, probe_input_video,
-    resolve_video_encoder,
+    resolve_video_encoder_for_codec,
 };
 
 use super::postprod_graph::{PostGraphPolicy, load_post_graph, load_post_params, resolve_preset};
@@ -625,7 +625,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     let writer = if args.no_video {
         None
     } else {
-        let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+        let resolved_enc = resolve_video_encoder_for_codec(args.hw, args.codec, args.draft)?;
         let audio_source = copy_audio.then(|| AudioPassthrough {
             source_path: input_ref.to_path_buf(),
             start_sec: (start_frame > 0).then_some(start_frame as f64 / meta.fps),

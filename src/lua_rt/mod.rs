@@ -77,14 +77,31 @@ pub struct BeatGrid {
 impl BeatGrid {
     /// Continuous beat position at `frame` (`fps` is always the authoritative primary clock).
     #[inline]
-    pub fn beat_at_frame(self, frame: usize, fps: u32) -> f64 {
-        let t = frame as f64 / fps.max(1) as f64;
+    pub fn beat_at_frame_f64(self, frame: f64, fps: u32) -> f64 {
+        let t = frame / fps.max(1) as f64;
         (t - self.beat_offset_sec) * (self.bpm / 60.0)
+    }
+
+    /// Continuous beat position at `frame` (`fps` is always the authoritative primary clock).
+    #[inline]
+    pub fn beat_at_frame(self, frame: usize, fps: u32) -> f64 {
+        self.beat_at_frame_f64(frame as f64, fps)
     }
 
     #[inline]
     pub fn populate_table(self, beat_tbl: &Table, frame: usize, fps: u32) -> mlua::Result<()> {
-        let b = self.beat_at_frame(frame, fps);
+        self.populate_table_at(beat_tbl, frame, 0.0, fps)
+    }
+
+    #[inline]
+    pub fn populate_table_at(
+        self,
+        beat_tbl: &Table,
+        frame: usize,
+        time_offset_frames: f64,
+        fps: u32,
+    ) -> mlua::Result<()> {
+        let b = self.beat_at_frame_f64(frame as f64 + time_offset_frames, fps);
         let b_idx = b.floor() as i64;
         let bpb = self.beats_per_bar.max(1) as i64;
         let bar = b_idx.div_euclid(bpb) + 1;
@@ -502,19 +519,22 @@ impl SceneRuntime {
         self.global_overlay_key.is_some() || self.shot_overlay_keys.iter().any(Option::is_some)
     }
 
-    fn populate_beat_table(
+    fn populate_beat_table_at(
         &self,
         frame: usize,
-        shot_num: usize,
-        local_frame: usize,
-        length: usize,
+        shot: (usize, usize, usize, usize), // (shot_num, shot_first, local_frame, length)
+        time_offset_frames: f64,
         clean: bool,
     ) -> Result<Table> {
+        let (shot_num, shot_first, local_frame, length) = shot;
         let fps = self.info.fps;
+        let max_local = length.saturating_sub(1) as f64;
+        let frac_local = (local_frame as f64 + time_offset_frames).clamp(0.0, max_local);
+        let frac_frame = shot_first as f64 + frac_local;
         let u = if length <= 1 {
             0.0
         } else {
-            local_frame as f64 / (length - 1) as f64
+            frac_local / max_local
         };
         let beat: Table = self.lua.registry_value(&self.beat_key)?;
         beat.set("frame", frame)?;
@@ -522,12 +542,12 @@ impl SceneRuntime {
         beat.set("local_frame", local_frame)?;
         beat.set("length", length)?;
         beat.set("fps", fps)?;
-        beat.set("time", frame as f64 / fps as f64)?;
-        beat.set("shot_time", local_frame as f64 / fps as f64)?;
+        beat.set("time", frac_frame / fps as f64)?;
+        beat.set("shot_time", frac_local / fps as f64)?;
         beat.set("u", u)?;
         beat.set("clean", clean)?;
         if let Some(bg) = self.info.beat_grid {
-            bg.populate_table(&beat, frame, fps)?;
+            bg.populate_table_at(&beat, frame, frac_frame - frame as f64, fps)?;
         }
         Ok(beat)
     }
@@ -540,20 +560,40 @@ impl SceneRuntime {
         height: u32,
         camera: Option<CameraUniforms>,
     ) -> Result<Option<tiny_skia::Pixmap>> {
-        let (shot_num, length, local_frame, shot_fn_key) = {
+        self.render_overlay_for_frame_at(frame, 0.0, width, height, camera)
+    }
+
+    #[cfg(feature = "overlay-2d")]
+    pub fn render_overlay_for_frame_at(
+        &self,
+        frame: usize,
+        time_offset_frames: f64,
+        width: u32,
+        height: u32,
+        camera: Option<CameraUniforms>,
+    ) -> Result<Option<tiny_skia::Pixmap>> {
+        let (shot_num, shot_first, length, local_frame, shot_fn_key) = {
             let (shot, local_frame) = self.shot_for_frame(frame)?;
             let shot_idx = shot.shot - 1;
             let key = self
                 .shot_overlay_keys
                 .get(shot_idx)
                 .and_then(|o| o.as_ref());
-            (shot.shot, shot.frames, local_frame, key)
+            (shot.shot, shot.first, shot.frames, local_frame, key)
         };
         if self.global_overlay_key.is_none() && shot_fn_key.is_none() {
             return Ok(None);
         }
         let fps = self.info.fps;
-        let beat = self.populate_beat_table(frame, shot_num, local_frame, length, false)?;
+        let max_local = length.saturating_sub(1) as f64;
+        let frac_frame =
+            shot_first as f64 + (local_frame as f64 + time_offset_frames).clamp(0.0, max_local);
+        let beat = self.populate_beat_table_at(
+            frame,
+            (shot_num, shot_first, local_frame, length),
+            time_offset_frames,
+            false,
+        )?;
 
         let ui = LuaUi::new(width, height, camera);
         let ui_ud = self.lua.create_userdata(ui.clone())?;
@@ -578,7 +618,7 @@ impl SceneRuntime {
             &doc,
             width,
             height,
-            frame as f64 / fps as f64,
+            frac_frame / fps as f64,
             &mut assets,
             &self.registry,
         )?;
@@ -611,16 +651,30 @@ impl SceneRuntime {
 
     /// Evaluate a single frame and return `(shot_num, lens_mm)` without cloning `ShotInfo`.
     pub fn evaluate_frame(&mut self, frame: usize, pass: RenderPass) -> Result<(usize, f32)> {
-        let (shot_num, length, local_frame) = {
+        self.evaluate_frame_at(frame, 0.0, pass)
+    }
+
+    /// Evaluate a frame at a sub-frame shutter offset (in frames), clamped within the shot.
+    pub fn evaluate_frame_at(
+        &mut self,
+        frame: usize,
+        time_offset_frames: f64,
+        pass: RenderPass,
+    ) -> Result<(usize, f32)> {
+        let (shot_num, shot_first, length, local_frame) = {
             let (shot, local) = self.shot_for_frame(frame)?;
-            (shot.shot, shot.frames, local)
+            (shot.shot, shot.first, shot.frames, local)
         };
         let shot_idx = shot_num - 1;
         self.scene_data.borrow_mut().reset(pass.is_clean());
         self.guard.arm();
 
-        let beat =
-            self.populate_beat_table(frame, shot_num, local_frame, length, pass.is_clean())?;
+        let beat = self.populate_beat_table_at(
+            frame,
+            (shot_num, shot_first, local_frame, length),
+            time_offset_frames,
+            pass.is_clean(),
+        )?;
 
         let stage_fn: Function = self.lua.registry_value(&self.stage_keys[shot_idx])?;
         let scene_val: Value = self.lua.registry_value(&self.scene_key)?;
