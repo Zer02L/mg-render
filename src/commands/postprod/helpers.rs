@@ -57,22 +57,6 @@ pub(super) struct PostprodReport {
     pub(super) elapsed_seconds: f64,
 }
 
-pub(super) struct SingleFrameSink {
-    pub(super) out: Option<Vec<u8>>,
-    pub(super) frame_bytes: usize,
-}
-
-impl FrameConsumer for SingleFrameSink {
-    fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
-        Vec::with_capacity(self.frame_bytes)
-    }
-
-    fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> Result<()> {
-        self.out = Some(buf);
-        Ok(())
-    }
-}
-
 pub(super) struct PostVideoSink {
     pub(super) writer: Option<VideoWriter>,
     pub(super) sheet: Option<ContactSheetCollector>,

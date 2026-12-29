@@ -9,7 +9,7 @@ use anyhow::Result;
 use glam::{Mat3, Vec3};
 
 use crate::assets::AssetRegistry;
-use crate::gpu::AdapterReport;
+use crate::common::AdapterReport;
 use crate::scene::{
     CPU_SHADOW_MAP_RES, CameraUniforms, INST_FLAG_CAST_SHADOW, INST_FLAG_OVERRIDE_COLOR,
     MESH_TRI_SMOOTH_NORMAL, SceneInstance, ShadowMode, Triangle, aabb_corners,

@@ -17,6 +17,43 @@ pub trait FrameConsumer {
     fn on_frame(&mut self, tag: FrameTag, buf: Vec<u8>) -> Result<()>;
 }
 
+/// Reusable one-shot `FrameConsumer` that keeps the latest readback buffer and recycles it
+/// across warmup frames before the caller consumes the final output.
+pub struct SingleFrameConsumer {
+    frame: Option<Vec<u8>>,
+    capacity: usize,
+}
+
+impl SingleFrameConsumer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            frame: None,
+            capacity,
+        }
+    }
+
+    pub fn take(self) -> Option<Vec<u8>> {
+        self.frame
+    }
+
+    pub fn discard(&mut self) {
+        self.frame = None;
+    }
+}
+
+impl FrameConsumer for SingleFrameConsumer {
+    fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
+        self.frame
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(self.capacity))
+    }
+
+    fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> Result<()> {
+        self.frame = Some(buf);
+        Ok(())
+    }
+}
+
 pub const fn align_to(value: u32, alignment: u32) -> u32 {
     let rem = value % alignment;
     if rem == 0 {

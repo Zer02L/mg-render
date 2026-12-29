@@ -508,7 +508,7 @@ pub fn mix_audio_clips_with_master(
 
 pub fn write_wav_i16_atomic(path: &Path, samples: &[[f32; 2]], sample_rate: u32) -> Result<()> {
     let data_bytes = (samples.len() * 4) as u32;
-    crate::commands::write_file_atomic(path, |tmp| {
+    crate::common::write_file_atomic(path, |tmp| {
         let mut f = std::fs::File::create(tmp)
             .with_context(|| format!("failed to create WAV {}", tmp.display()))?;
         f.write_all(b"RIFF")?;

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::assets::{AssetRegistry, LocalAssetCache, ModelOpts, SdfNode};
 use crate::cpu_raster::CpuRasterizer;
 use crate::gpu::{
-    FrameConsumer, FrameTag, HeadlessRenderer, PathtraceConfig, render_pathtrace_still,
+    FrameTag, HeadlessRenderer, PathtraceConfig, SingleFrameConsumer, render_pathtrace_still,
 };
 use crate::inspect::write_png_rgba;
 use crate::scene::{BallSpec, BoxSpec, Frame, PbrMaterial, RenderPass, SceneData};
@@ -171,16 +171,6 @@ impl SdkScene {
                 &self.registry,
             );
         }
-        struct OneShot(Option<Vec<u8>>);
-        impl FrameConsumer for OneShot {
-            fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
-                Vec::new()
-            }
-            fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> Result<()> {
-                self.0 = Some(buf);
-                Ok(())
-            }
-        }
         let mut gpu = HeadlessRenderer::new(width, height, software, 4)?;
         let tag = FrameTag {
             frame_idx: 0,
@@ -188,11 +178,11 @@ impl SdkScene {
             shot_num: 1,
             lens_mm: self.data.lens_mm,
         };
-        let mut sink = OneShot(None);
+        let mut sink = SingleFrameConsumer::new((width as usize) * (height as usize) * 4);
         gpu.upload_frame(&self.registry, &self.data.triangles, &self.data.instances)?;
         gpu.submit_pass_with_post(tag, &u, None, &mut sink)?;
         gpu.flush(&mut sink)?;
-        sink.0
+        sink.take()
             .ok_or_else(|| anyhow::anyhow!("GPU renderer returned no frame"))
     }
 

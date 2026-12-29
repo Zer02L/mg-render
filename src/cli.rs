@@ -7,7 +7,7 @@ use crate::postprod::{AudioBand, LutSpace};
 use crate::scene::{RenderPass, ShadowMode};
 use crate::video::{HwAccel, VideoCodec};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub use crate::common::SCHEMA_VERSION;
 
 #[derive(Parser, Debug)]
 #[command(

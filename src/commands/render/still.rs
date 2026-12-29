@@ -122,6 +122,7 @@ pub(super) fn run_still_mode(
                 agx: args.tonemap == crate::cli::PathtraceTonemap::Agx,
             },
         )?;
+        #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))]
         let mut final_buf = buf;
         #[cfg(feature = "overlay-2d")]
         if rt.has_overlay()

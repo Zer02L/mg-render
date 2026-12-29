@@ -1,20 +1,12 @@
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
+pub use crate::common::AdapterReport;
+
 pub const PREVIEW_WGSL: &str = include_str!("../shader/preview.wgsl");
 pub const EDGE_WGSL: &str = include_str!("../shader/edge.wgsl");
 pub const NV12_WGSL: &str = include_str!("../shader/nv12.wgsl");
 pub const NV12_PACK_WGSL: &str = include_str!("../shader/nv12_pack.wgsl");
-
-#[derive(Clone, Debug, Serialize)]
-pub struct AdapterReport {
-    pub name: String,
-    pub backend: String,
-    pub device_type: String,
-    pub driver: String,
-    pub driver_info: String,
-    pub is_fallback: bool,
-}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GpuProbe {

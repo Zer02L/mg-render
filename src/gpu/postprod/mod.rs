@@ -8,7 +8,7 @@ pub use types::{
     PostprodExtras, WipeMode,
 };
 
-use crate::video::VideoPixelFormat;
+use crate::common::VideoPixelFormat;
 use anyhow::{Context, Result, bail};
 
 use super::context::GpuContext;

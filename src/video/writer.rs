@@ -11,28 +11,13 @@ use super::discover::{
 };
 use super::probe::{VideoProbeMeta, verify_mp4_ext};
 
+pub use crate::common::VideoPixelFormat;
+
 #[derive(Clone, Debug)]
 pub struct AudioPassthrough {
     pub source_path: PathBuf,
     pub start_sec: Option<f64>,
     pub duration_sec: Option<f64>,
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum VideoPixelFormat {
-    #[default]
-    Rgba,
-    Nv12,
-}
-
-impl VideoPixelFormat {
-    pub fn frame_bytes(self, width: u32, height: u32) -> usize {
-        let px = (width as usize) * (height as usize);
-        match self {
-            Self::Rgba => px * 4,
-            Self::Nv12 => px + px / 2,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

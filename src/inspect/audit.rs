@@ -143,9 +143,7 @@ impl ActiveShot {
     }
 }
 
-fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
-}
+use crate::common::round3_f64 as round3;
 
 /// Lightweight streaming temporal frame auditor operating on an aspect-preserving
 /// subsampled luma grid (max edge 128 px).

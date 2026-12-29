@@ -72,7 +72,7 @@ pub fn read_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 }
 
 pub fn write_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-    crate::commands::write_file_atomic(path, |tmp_path| {
+    crate::common::write_file_atomic(path, |tmp_path| {
         let file = File::create(tmp_path)
             .with_context(|| format!("failed to create PNG file {}", tmp_path.display()))?;
         let w = BufWriter::new(file);

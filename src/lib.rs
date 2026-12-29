@@ -5,6 +5,7 @@ pub mod assets;
 pub mod audio_mix;
 pub mod cli;
 pub mod commands;
+pub mod common;
 pub mod cpu_raster;
 pub mod gpu;
 pub mod inspect;
@@ -36,7 +37,7 @@ pub fn run_cli(cli: cli::Cli) -> i32 {
         if wants_json {
             let payload = JsonError {
                 ok: false,
-                schema_version: cli::SCHEMA_VERSION,
+                schema_version: common::SCHEMA_VERSION,
                 error: format!("{err:#}"),
                 hint: None,
             };

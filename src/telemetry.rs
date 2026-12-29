@@ -205,10 +205,7 @@ impl CameraProjector {
     }
 }
 
-#[inline]
-fn round3(v: f32) -> f32 {
-    (v * 1000.0).round() / 1000.0
-}
+use crate::common::round3_f32 as round3;
 
 pub fn analyze_frame_framing(
     shot: usize,

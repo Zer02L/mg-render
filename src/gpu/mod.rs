@@ -24,7 +24,7 @@ pub use postprod::{
 pub use probe::{AdapterReport, GpuProbe, probe_gpu, validate_builtin_wgsl};
 #[cfg(test)]
 pub use readback::padded_bytes_per_row;
-pub use readback::{FrameConsumer, FrameTag};
+pub use readback::{FrameConsumer, FrameTag, SingleFrameConsumer};
 pub use renderer::HeadlessRenderer;
 #[cfg(test)]
 pub use shader_abi::validate_postprod_shader_source;

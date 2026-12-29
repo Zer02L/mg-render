@@ -22,12 +22,19 @@ flowchart LR
 
 ## Module Map
 
-The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, keeping dead-code checks strict and build units minimal.
+The repository is a Cargo **workspace** containing the core `mg-render` library + CLI crate (`src/lib.rs`, `src/main.rs`) and the interactive `mg-studio` preview server/editor (`crates/mg-studio/`).
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | Startup (`DISABLE_MANGOHUD=1` on Linux), module declarations, `commands::run()`, crate-level ABI/WGSL/example sanity tests. |
-| `src/cli.rs` | `clap` CLI definition for all 12 subcommands (`doctor`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `postprod`, `presets`, `sample`, `audio-keys`). |
+| `src/lib.rs`, `src/main.rs` | Library entry point (`run_cli`, public modules, ABI/WGSL/example tests) and thin CLI binary (`DISABLE_MANGOHUD=1` on Linux). |
+| `src/common.rs` | Leaf contract module with no upward crate deps: `SCHEMA_VERSION`, `AdapterReport`, `VideoPixelFormat`, `round3_f32`/`round3_f64`, and atomic `write_file_atomic`. |
+| `src/sdk.rs` | Optional statically-typed Rust SDK (`SdkScene`) over `SceneData`, `AssetRegistry`, `HeadlessRenderer`, `CpuRasterizer`, and BVH path tracing. |
+| `src/cli.rs` | `clap` CLI definition for all 16 subcommands (`doctor`, `capabilities`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `concat`, `skills`, `postprod`, `presets`, `sample`, `audio-keys`, `track`). |
+| `src/commands/postprod_graph.rs` | Shared preset lookup, WGSL shader graph validation, and `PostParams` loading/merging used by both `render` (inline VRAM postprod) and standalone `postprod`. |
+| `src/overlay/` | Optional `overlay-2d` / `rich-2d` 2D compositing layer (`tiny-skia`, `taffy` flexbox/grid, `roxmltree` SVG parser, `ab_glyph`/`cosmic-text` text, subtitles, Luau `ui:*` bindings). |
+| `src/audio_mix/` | Optional `audio-mix` stereo audio mixer, BS.1770-4 loudness analysis, ducking, and atomic WAV writer. |
+| `src/gpu/pathtrace.rs`, `src/assets/sdf_bake.rs` | Cross-platform compute BVH path tracer (with À-Trous denoiser and AgX tonemap) and procedural SDF Surface Nets baker. |
+| `crates/mg-studio/` | Interactive live-preview player (`native.rs` winit window + `server.rs` HTTP/WebSocket editor + `session.rs` + Vue 3/CodeMirror `web/`). |
 | `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
 | `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
 | `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) plus 3-target MRT G-buffer entry points (`fs_sky_gbuf`, `fs_surface_gbuf`), per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |
@@ -57,7 +64,7 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/gpu/probe.rs` | `PREVIEW_WGSL` + `EDGE_WGSL` embedding, `naga` CPU shader validation, adapter enumeration, platform Vulkan hints. |
 | `src/gpu/pipeline.rs` | Bind group layouts, `PipelineSet` creation (`1x` and `4x` MSAA), `edge` pipeline/bind-group helpers, target textures, bind group builders. |
 | `src/gpu/batch.rs` | `InstanceBatcher` (already-sorted fast path, counting sort, fallback sort, shared run emitter) and `grow_storage_buffer`. |
-| `src/gpu/readback.rs` | `FrameConsumer`, `FrameTag`, `RING_SIZE`, row-alignment helpers, and generalized RGBA/NV12 triple-buffered FIFO `ReadbackRing` (zero-memset `clear` + `extend_from_slice`). |
+| `src/gpu/readback.rs` | `FrameConsumer`, `SingleFrameConsumer` (reusable one-shot/warmup consumer), `FrameTag`, `RING_SIZE`, row-alignment helpers, and generalized RGBA/NV12 triple-buffered FIFO `ReadbackRing` (zero-memset `clear` + `extend_from_slice`). |
 | `src/gpu/renderer.rs` | `HeadlessRenderer` over `GpuContext`, triple-buffered `tri_buffers`/`instance_buffers`, lazy 1-pass MRT `EdgeTargets` (reused across `depth`/`normal`/`matte`/`edge`), optional GPU NV12 packing, retained mesh sync, and `submit_pass`/`flush`. |
 | `src/cpu_raster/mod.rs` | `CpuRasterizer`, solid/row-constant sky fill, shadow dispatch, conservative AABB frustum culling for instances. |
 | `src/cpu_raster/raster.rs` | `FrameContext`, near-plane Sutherland-Hodgman clipping, triangle setup (incl. `inv_z_start`), and pass dispatch. |
@@ -74,10 +81,10 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/video/reader.rs` | Streaming `VideoReader` (FFmpeg raw RGBA decoder with bounded 3-buffer recycle channel, optional single-process `alphamerge` `--mask` packed into `alpha`, `select=gte(n\,start)`, lanczos scale, safe `Drop`) and hybrid-seek `decode_single_frame` (fast `-ss -copyts` for frames `>= 60` with linear fallback). |
 | `src/video/writer.rs` | `VideoPixelFormat` (`Rgba`/`Nv12`), `VideoConfig` (incl. `fps_rate`, `pixel_format`, `AudioPassthrough`), `VideoWriter` (piped stdin writer thread, BT.709 NV12 fast path, optional audio passthrough via `-map 0:v:0 -map 1:a? -c:a copy` + input-1 `-t` cap, buffer recycling, bounded stderr capture, safe `Drop`). |
 | `src/video/probe.rs` | `InputVideoMeta`, `probe_input_video`, `VideoProbeMeta`, and `verify_mp4_ext` (strict video stream checks + optional audio stream allowance). |
-| `src/commands/mod.rs` | CLI dispatch and shared validation/path helpers (`validate_msaa`, `validate_resolution`, `check_no_overwrite`, `sidecar_path`, `resolve_jobs`). |
+| `src/commands/mod.rs` | CLI dispatch and shared validation/path helpers (`validate_msaa`, `validate_resolution`, `check_no_overwrite`, `sidecar_path`, `resolve_jobs`), re-exporting `common::write_file_atomic`. |
 | `src/commands/basic.rs` | `doctor`, `list`, `new`, `validate`, `info`, `diff`. |
 | `src/commands/inspect_glb.rs` | `inspect-glb` metadata inspection and optional single/quad-view preview PNG. |
-| `src/commands/postprod.rs` | `postprod` orchestration for PNG→PNG, video `--still`, and streaming video→video shader graphs (`--preset`, `--mask` + `--mask-invert`/`--mask-feather`/`--mask-mode`/`--show-mask`, `--lut`/`--lut-mix`/`--lut-space`, `--wipe`, partial `--params` overrides, audio passthrough, `--draft` downscale, contact sheet, temporal `audit`, atomic manifest). |
+| `src/commands/postprod/mod.rs`, `src/commands/postprod/helpers.rs` | `postprod` orchestration for PNG→PNG, video `--still`, `--generate`, and streaming video→video shader graphs (`--preset`, `--mask`, `--lut`, `--wipe`, partial `--params` overrides, audio passthrough, `--draft` downscale, contact sheet, temporal `audit`, atomic manifest). |
 | `src/commands/presets.rs` | `presets` subcommand (`--find`, `--tag`, `--limit`, `--show`, `--extract` with atomic writes and overwrite protection). |
 | `src/commands/sample.rs` | `sample` eyedropper subcommand (OKLab/OKLCH stats for `--box` or `--point`, emits ready-to-use `selective-recolor` `params.json`). |
 | `src/commands/audio_keys.rs` | `audio-keys` subcommand (FFmpeg PCM `f32le` stream → 3-band biquad envelope → RDP-simplified keyframed `params.json`). |
@@ -86,7 +93,7 @@ The crate stays a **single binary crate** (`src/main.rs`) with no `src/lib.rs`, 
 | `src/commands/render/backend.rs` | `FrameRenderer` (`Gpu` or `Cpu` fallback), `uniforms_for_pass`, single-frame multi-pass helper. |
 | `src/commands/render/sink.rs` | `FrameSink` (implements `FrameConsumer` without `RefCell`), contact sheet/cut strip capture, and writer teardown. |
 | `src/commands/render/pipeline.rs` | `SequenceConfig`, single/parallel CPU and GPU render loops with extracted worker loops. |
-| `tests/pixel_regression/` | Single integration test target split into `main.rs`, `common.rs`, `cli.rs`, `passes.rs`, `parity.rs`, `guides.rs`, `shadows.rs`, `video.rs`, `glb.rs`, `postprod.rs`. |
+| `tests/pixel_regression/` | Single integration test target split into `main.rs`, `common.rs`, `cli.rs`, `passes.rs`, `parity.rs`, `guides.rs`, `shadows.rs`, `video.rs`, `glb.rs`, `postprod.rs`, `track.rs`, `v2_features.rs`, `v3_features.rs`. |
 | `dist-workspace.toml`, `.github/build-setup.yml`, `.github/workflows/release.yml` | `cargo-dist 0.34.0` release config, `x86_64` Linux `lld` setup, GitHub Releases workflow (5 targets, shell/PowerShell installers + updater). |
 | `flake.nix`, `flake.lock`, `.github/workflows/ci.yml`, `CHANGELOG.md`, `LICENSE` | Reproducible Nix packaging (`apps.default`, `checks.{package,smoke}` with `ffmpeg-full`), cross-OS + MSRV + `nix-flake-check` CI, release notes, and MIT license. |
 

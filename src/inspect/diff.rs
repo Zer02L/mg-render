@@ -113,7 +113,7 @@ pub fn diff_pngs(
     };
 
     Ok(DiffReport {
-        schema_version: crate::cli::SCHEMA_VERSION,
+        schema_version: crate::common::SCHEMA_VERSION,
         ok: true,
         image_a: a_path.display().to_string(),
         image_b: b_path.display().to_string(),

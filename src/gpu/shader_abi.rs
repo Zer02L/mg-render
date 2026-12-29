@@ -7,7 +7,7 @@ use naga::{
 use serde::Serialize;
 use std::path::Path;
 
-use crate::cli::SCHEMA_VERSION;
+use crate::common::SCHEMA_VERSION;
 
 pub const MAX_POSTPROD_SHADER_BYTES: u64 = 512 * 1024;
 pub const POST_UNIFORMS_SIZE: u32 = 160;

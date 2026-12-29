@@ -1,11 +1,11 @@
 use anyhow::Result;
 
 use crate::assets::AssetRegistry;
+use crate::common::VideoPixelFormat;
 use crate::scene::{
     CameraUniforms, GPU_SHADOW_MAP_RES, MeshTriangle, RenderPass, SceneInstance, ShadowMode,
     ShadowUniforms, Triangle, compute_shadow_uniforms,
 };
-use crate::video::VideoPixelFormat;
 
 use super::batch::{DrawBatch, InstanceBatcher, grow_storage_buffer};
 use super::context::GpuContext;

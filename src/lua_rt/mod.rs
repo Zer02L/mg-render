@@ -586,6 +586,36 @@ impl SceneRuntime {
         self.global_overlay_key.is_some() || self.shot_overlay_keys.iter().any(Option::is_some)
     }
 
+    fn populate_beat_table(
+        &self,
+        frame: usize,
+        shot_num: usize,
+        local_frame: usize,
+        length: usize,
+        clean: bool,
+    ) -> Result<Table> {
+        let fps = self.info.fps;
+        let u = if length <= 1 {
+            0.0
+        } else {
+            local_frame as f64 / (length - 1) as f64
+        };
+        let beat: Table = self.lua.registry_value(&self.beat_key)?;
+        beat.set("frame", frame)?;
+        beat.set("shot", shot_num)?;
+        beat.set("local_frame", local_frame)?;
+        beat.set("length", length)?;
+        beat.set("fps", fps)?;
+        beat.set("time", frame as f64 / fps as f64)?;
+        beat.set("shot_time", local_frame as f64 / fps as f64)?;
+        beat.set("u", u)?;
+        beat.set("clean", clean)?;
+        if let Some(bg) = self.info.beat_grid {
+            bg.populate_table(&beat, frame, fps)?;
+        }
+        Ok(beat)
+    }
+
     #[cfg(feature = "overlay-2d")]
     pub fn render_overlay_for_frame(
         &self,
@@ -594,35 +624,20 @@ impl SceneRuntime {
         height: u32,
         camera: Option<CameraUniforms>,
     ) -> Result<Option<tiny_skia::Pixmap>> {
-        let (shot, local_frame) = self.shot_for_frame(frame)?;
-        let shot_idx = shot.shot - 1;
-        let shot_fn_key = self
-            .shot_overlay_keys
-            .get(shot_idx)
-            .and_then(|o| o.as_ref());
+        let (shot_num, length, local_frame, shot_fn_key) = {
+            let (shot, local_frame) = self.shot_for_frame(frame)?;
+            let shot_idx = shot.shot - 1;
+            let key = self
+                .shot_overlay_keys
+                .get(shot_idx)
+                .and_then(|o| o.as_ref());
+            (shot.shot, shot.frames, local_frame, key)
+        };
         if self.global_overlay_key.is_none() && shot_fn_key.is_none() {
             return Ok(None);
         }
         let fps = self.info.fps;
-        let length = shot.frames;
-        let u = if length <= 1 {
-            0.0
-        } else {
-            local_frame as f64 / (length - 1) as f64
-        };
-        let beat: Table = self.lua.registry_value(&self.beat_key)?;
-        beat.set("frame", frame)?;
-        beat.set("shot", shot.shot)?;
-        beat.set("local_frame", local_frame)?;
-        beat.set("length", length)?;
-        beat.set("fps", fps)?;
-        beat.set("time", frame as f64 / fps as f64)?;
-        beat.set("shot_time", local_frame as f64 / fps as f64)?;
-        beat.set("u", u)?;
-        beat.set("clean", false)?;
-        if let Some(bg) = self.info.beat_grid {
-            bg.populate_table(&beat, frame, fps)?;
-        }
+        let beat = self.populate_beat_table(frame, shot_num, local_frame, length, false)?;
 
         let ui = LuaUi::new(width, height, camera);
         let ui_ud = self.lua.create_userdata(ui.clone())?;
@@ -685,29 +700,11 @@ impl SceneRuntime {
             (shot.shot, shot.frames, local)
         };
         let shot_idx = shot_num - 1;
-        let fps = self.info.fps;
-        let u = if length <= 1 {
-            0.0
-        } else {
-            local_frame as f64 / (length - 1) as f64
-        };
-
         self.scene_data.borrow_mut().reset(pass.is_clean());
         self.guard.arm();
 
-        let beat: Table = self.lua.registry_value(&self.beat_key)?;
-        beat.set("frame", frame)?;
-        beat.set("shot", shot_num)?;
-        beat.set("local_frame", local_frame)?;
-        beat.set("length", length)?;
-        beat.set("fps", fps)?;
-        beat.set("time", frame as f64 / fps as f64)?;
-        beat.set("shot_time", local_frame as f64 / fps as f64)?;
-        beat.set("u", u)?;
-        beat.set("clean", pass.is_clean())?;
-        if let Some(bg) = self.info.beat_grid {
-            bg.populate_table(&beat, frame, fps)?;
-        }
+        let beat =
+            self.populate_beat_table(frame, shot_num, local_frame, length, pass.is_clean())?;
 
         let stage_fn: Function = self.lua.registry_value(&self.stage_keys[shot_idx])?;
         let scene_val: Value = self.lua.registry_value(&self.scene_key)?;
@@ -940,7 +937,7 @@ impl SceneRuntime {
 
         let (retained_meshes, models_loaded) = self.registry.retained_summary();
         Ok(ValidationReport {
-            schema_version: crate::cli::SCHEMA_VERSION,
+            schema_version: crate::common::SCHEMA_VERSION,
             ok: true,
             scene: self.path.clone(),
             fps: self.info.fps,
@@ -1169,7 +1166,7 @@ impl SceneRuntime {
 
         let (retained_meshes, models_loaded) = self.registry.retained_summary();
         Ok(ValidationReport {
-            schema_version: crate::cli::SCHEMA_VERSION,
+            schema_version: crate::common::SCHEMA_VERSION,
             ok: true,
             scene: self.path.clone(),
             fps: self.info.fps,

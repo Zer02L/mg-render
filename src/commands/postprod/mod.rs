@@ -8,15 +8,14 @@ use std::time::Instant;
 
 use crate::cli::{PostprodArgs, SCHEMA_VERSION};
 use crate::gpu::{
-    AdapterReport, FrameTag, LutPassConfig, MAX_POSTPROD_PASSES, MaskCompositeConfig, MaskMode,
-    PostPassSpec, PostprodExtras, PostprodRenderer, WipeMode, load_and_validate_postprod_shader,
-    prepare_postprod_shader_source,
+    AdapterReport, FrameTag, LutPassConfig, MaskCompositeConfig, MaskMode, PostPassSpec,
+    PostprodExtras, PostprodRenderer, SingleFrameConsumer, WipeMode,
 };
 use crate::inspect::{
     ContactSheetCollector, SheetMode, TemporalAuditReport, TemporalAuditor, read_png_rgba,
     resize_rgba, write_png_rgba,
 };
-use crate::postprod::{CubeLut, PostParams, all_presets, find_preset, srgb_u8_to_luma_u8};
+use crate::postprod::{CubeLut, PostParams, srgb_u8_to_luma_u8};
 use crate::sha256::{sha256_bytes, sha256_file};
 use crate::video::{
     AudioPassthrough, MaskVideoConfig, VideoConfig, VideoProbeMeta, VideoReader, VideoReaderConfig,
@@ -24,9 +23,10 @@ use crate::video::{
     resolve_video_encoder,
 };
 
+use super::postprod_graph::{PostGraphPolicy, load_post_graph, load_post_params, resolve_preset};
 use super::{check_no_overwrite, sidecar_path, validate_resolution};
 use helpers::{
-    PostVideoSink, PostprodReport, SingleFrameSink, build_post_uniforms, emit_report, is_png_path,
+    PostVideoSink, PostprodReport, build_post_uniforms, emit_report, is_png_path,
     load_png_mask_gray, pack_mask_alpha, resolve_post_dims, write_manifest,
 };
 
@@ -132,10 +132,7 @@ fn render_single_frame_png(
     params.bake(fps);
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
-    let mut sink = SingleFrameSink {
-        out: None,
-        frame_bytes: (width as usize) * (height as usize) * 4,
-    };
+    let mut sink = SingleFrameConsumer::new((width as usize) * (height as usize) * 4);
     let wipe_x = wipe_mode.map(|w| w.split_x(0, 1));
     if renderer.uses_history() && warmup_frames > 0 {
         for wi in (1..=warmup_frames).rev() {
@@ -154,7 +151,7 @@ fn render_single_frame_png(
                 &mut sink,
             )?;
         }
-        sink.out = None;
+        sink.discard();
     }
     let u = build_post_uniforms(width, height, frame_idx, fps, duration_s, params);
     renderer.submit_frame(
@@ -171,59 +168,10 @@ fn render_single_frame_png(
     )?;
     renderer.flush(&mut sink)?;
     let out_rgba = sink
-        .out
+        .take()
         .ok_or_else(|| anyhow::anyhow!("missing postprod output frame"))?;
     write_png_rgba(out_path, width, height, &out_rgba)?;
     Ok((adapter, zero_copy))
-}
-
-fn load_pass_specs(
-    args: &PostprodArgs,
-    preset_opt: Option<&crate::postprod::PostPreset>,
-    total_passes: usize,
-) -> Result<(Vec<PostPassSpec>, Vec<String>, Vec<String>)> {
-    let mut pass_specs = Vec::with_capacity(total_passes);
-    let mut shader_paths = Vec::with_capacity(total_passes);
-    let mut shader_sha256s = Vec::with_capacity(total_passes);
-    if let Some(preset) = preset_opt {
-        for pass in preset.passes {
-            let label = format!("preset:{}:{}", preset.name, pass.file_name);
-            let (wgsl, rep) = prepare_postprod_shader_source(&label, pass.wgsl)?;
-            pass_specs.push(PostPassSpec {
-                wgsl,
-                uses_orig_tex: rep.uses_orig_tex,
-                uses_depth_tex: rep.uses_depth_tex,
-                uses_normal_tex: rep.uses_normal_tex,
-                uses_matte_tex: rep.uses_matte_tex,
-                uses_prev_tex: rep.uses_prev_tex,
-                scale_div: pass.scale_div,
-            });
-            shader_paths.push(label);
-            shader_sha256s.push(sha256_bytes(pass.wgsl.as_bytes()));
-        }
-    }
-    for sp in &args.shaders {
-        let (wgsl, rep) = load_and_validate_postprod_shader(sp)?;
-        if rep.uses_gbuffer {
-            bail!(
-                "{}: shader uses G-buffer bindings (@binding 4..=6: depth_tex/normal_tex/matte_tex) which are only available in `mg-render render <scene.luau> --post-shader {}` (direct VRAM handoff)",
-                sp.display(),
-                sp.display()
-            );
-        }
-        pass_specs.push(PostPassSpec {
-            wgsl,
-            uses_orig_tex: rep.uses_orig_tex,
-            uses_depth_tex: false,
-            uses_normal_tex: false,
-            uses_matte_tex: false,
-            uses_prev_tex: rep.uses_prev_tex,
-            scale_div: 1,
-        });
-        shader_paths.push(sp.display().to_string());
-        shader_sha256s.push(sha256_file(sp)?);
-    }
-    Ok((pass_specs, shader_paths, shader_sha256s))
 }
 
 fn load_params(
@@ -231,22 +179,7 @@ fn load_params(
     params_path: Option<&Path>,
     use_shader_show_mask: bool,
 ) -> Result<PostParams> {
-    let mut params = match (preset_opt, params_path) {
-        (Some(preset), Some(p)) => {
-            let mut base = PostParams::parse_json(
-                preset.default_params_json,
-                &format!("preset:{}:params.json", preset.name),
-            )?;
-            base.merge_file(p)?;
-            base
-        }
-        (Some(preset), None) => PostParams::parse_json(
-            preset.default_params_json,
-            &format!("preset:{}:params.json", preset.name),
-        )?,
-        (None, Some(p)) => PostParams::load_file(p)?,
-        (None, None) => PostParams::default(),
-    };
+    let mut params = load_post_params(preset_opt, params_path)?;
     if use_shader_show_mask {
         params.set_component_override(3, 2, 1.0);
     }
@@ -281,16 +214,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         bail!("mask file not found: {}", mp.display());
     }
 
-    let preset_opt = match args.preset.as_deref() {
-        Some(name) => Some(find_preset(name).ok_or_else(|| {
-            let available: Vec<&str> = all_presets().iter().map(|it| it.name).collect();
-            anyhow::anyhow!(
-                "unknown preset {name:?} (available: {})",
-                available.join(", ")
-            )
-        })?),
-        None => None,
-    };
+    let preset_opt = resolve_preset(args.preset.as_deref(), "preset")?;
 
     let is_recolor_preset = preset_opt.is_some_and(|p| p.name == "selective-recolor");
     if args.show_mask && args.mask.is_none() && !is_recolor_preset {
@@ -307,9 +231,15 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     }
 
     let total_passes = preset_opt.map_or(0, |p| p.passes.len()) + args.shaders.len();
-    if total_passes > MAX_POSTPROD_PASSES {
-        bail!("postprod expects 0..={MAX_POSTPROD_PASSES} shader passes (got {total_passes})");
-    }
+    let graph = load_post_graph(
+        preset_opt,
+        &args.shaders,
+        &PostGraphPolicy {
+            flag_prefix: "postprod",
+            allow_gbuffer: false,
+            allow_history: true,
+        },
+    )?;
 
     let resolved_mask_mode = args.mask.as_ref().map(|_| match args.mask_mode {
         MaskMode::Auto => {
@@ -357,7 +287,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         wipe: wipe_mode,
     };
     let (pass_specs, shader_paths, shader_sha256s) =
-        load_pass_specs(&args, preset_opt, total_passes)?;
+        (graph.specs, graph.shader_paths, graph.shader_sha256s);
     let input_path = args.input.clone();
     let input_sha256 = if args.generate {
         sha256_bytes(b"generate:blank-canvas")
@@ -735,10 +665,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         },
     )?;
 
-    let mut warmup_sink = SingleFrameSink {
-        out: None,
-        frame_bytes: (width as usize) * (height as usize) * 4,
-    };
+    let mut warmup_sink = SingleFrameConsumer::new((width as usize) * (height as usize) * 4);
     let mut processed = 0usize;
     while processed < count {
         let Some(mut rgba) = reader.next_frame()? else {
@@ -766,7 +693,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
                 )?;
             }
             renderer.flush(&mut warmup_sink)?;
-            warmup_sink.out = None;
+            warmup_sink.discard();
         }
         let u = build_post_uniforms(width, height, frame_idx, meta.fps, meta.duration, &params);
         let wipe_x = wipe_mode.map(|w| w.split_x(processed, count));
@@ -1025,10 +952,7 @@ fn run_generate_mode(
     };
 
     if renderer.uses_history() && args.warmup > 0 {
-        let mut warmup_sink = SingleFrameSink {
-            out: None,
-            frame_bytes: (width as usize) * (height as usize) * 4,
-        };
+        let mut warmup_sink = SingleFrameConsumer::new((width as usize) * (height as usize) * 4);
         for wi in (1..=args.warmup).rev() {
             let wf = start_frame.saturating_sub(wi);
             let wu = build_post_uniforms(width, height, wf, fps, duration_s, params);

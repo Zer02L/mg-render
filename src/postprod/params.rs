@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::cli::SCHEMA_VERSION;
+use crate::common::SCHEMA_VERSION;
 use crate::scene::{ease_in_out, smoothstep};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

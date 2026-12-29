@@ -14,15 +14,12 @@ use std::time::Instant;
 
 use crate::assets::AssetRegistry;
 use crate::cli::RenderArgs;
-use crate::gpu::{
-    AdapterReport, InlinePostConfig, LutPassConfig, MAX_POSTPROD_PASSES, PostPassSpec,
-    load_and_validate_postprod_shader, prepare_postprod_shader_source,
-};
+use crate::gpu::{AdapterReport, InlinePostConfig, LutPassConfig};
 use crate::inspect::{
     ContactSheetCollector, CutStripCollector, TemporalAuditReport, TemporalAuditor,
 };
 use crate::lua_rt::{SceneRuntime, SceneVars, parse_scene_vars, vars_sha256};
-use crate::postprod::{CubeLut, LutSpace, PostParams, all_presets, find_preset};
+use crate::postprod::{CubeLut, LutSpace};
 use crate::scene::RenderPass;
 use crate::sha256::sha256_bytes;
 use crate::telemetry::ShotFraming;
@@ -31,6 +28,7 @@ use crate::video::{
     find_ffmpeg_ffprobe, resolve_video_encoder,
 };
 
+use super::postprod_graph::{PostGraphPolicy, load_post_graph, load_post_params, resolve_preset};
 use super::{
     check_no_overwrite, derive_pass_path, parse_depth_range, resolve_jobs, resolve_passes,
     sidecar_path, validate_msaa, validate_resolution,
@@ -191,79 +189,17 @@ fn build_inline_post_config(args: &RenderArgs, fps: u32) -> Result<Option<Inline
             "--post-preset / --post-shader / --post-lut require a GPU/Vulkan adapter (remove --cpu-raster or run standalone `mg-render postprod`)"
         );
     }
-    let preset_opt = match args.post_preset.as_deref() {
-        Some(name) => {
-            let p = find_preset(name).ok_or_else(|| {
-                let available: Vec<&str> = all_presets().iter().map(|it| it.name).collect();
-                anyhow::anyhow!(
-                    "unknown --post-preset {name:?} (available: {})",
-                    available.join(", ")
-                )
-            })?;
-            Some(p)
-        }
-        None => None,
-    };
-    let total = preset_opt.map_or(0, |p| p.passes.len()) + args.post_shaders.len();
-    if total > MAX_POSTPROD_PASSES {
-        bail!("inline postprod allows at most {MAX_POSTPROD_PASSES} shader passes (got {total})");
-    }
-    let mut specs = Vec::with_capacity(total);
-    if let Some(preset) = preset_opt {
-        for pass in preset.passes {
-            let label = format!("preset:{}:{}", preset.name, pass.file_name);
-            let (wgsl, rep) = prepare_postprod_shader_source(&label, pass.wgsl)?;
-            if rep.uses_prev_tex {
-                bail!(
-                    "--post-preset {} uses temporal history binding (@binding(7): prev_tex), which is only available in `mg-render postprod`",
-                    preset.name
-                );
-            }
-            specs.push(PostPassSpec {
-                wgsl,
-                uses_orig_tex: rep.uses_orig_tex,
-                uses_depth_tex: rep.uses_depth_tex,
-                uses_normal_tex: rep.uses_normal_tex,
-                uses_matte_tex: rep.uses_matte_tex,
-                uses_prev_tex: false,
-                scale_div: pass.scale_div,
-            });
-        }
-    }
-    for sp in &args.post_shaders {
-        let (wgsl, rep) = load_and_validate_postprod_shader(sp)?;
-        if rep.uses_prev_tex {
-            bail!(
-                "{}: shader uses temporal history binding (@binding(7): prev_tex), which is only available in `mg-render postprod`",
-                sp.display()
-            );
-        }
-        specs.push(PostPassSpec {
-            wgsl,
-            uses_orig_tex: rep.uses_orig_tex,
-            uses_depth_tex: rep.uses_depth_tex,
-            uses_normal_tex: rep.uses_normal_tex,
-            uses_matte_tex: rep.uses_matte_tex,
-            uses_prev_tex: false,
-            scale_div: 1,
-        });
-    }
-    let mut params = match (preset_opt, args.post_params.as_deref()) {
-        (Some(preset), Some(p)) => {
-            let mut base = PostParams::parse_json(
-                preset.default_params_json,
-                &format!("preset:{}:params.json", preset.name),
-            )?;
-            base.merge_file(p)?;
-            base
-        }
-        (Some(preset), None) => PostParams::parse_json(
-            preset.default_params_json,
-            &format!("preset:{}:params.json", preset.name),
-        )?,
-        (None, Some(p)) => PostParams::load_file(p)?,
-        (None, None) => PostParams::default(),
-    };
+    let preset_opt = resolve_preset(args.post_preset.as_deref(), "--post-preset")?;
+    let graph = load_post_graph(
+        preset_opt,
+        &args.post_shaders,
+        &PostGraphPolicy {
+            flag_prefix: "--post-preset",
+            allow_gbuffer: true,
+            allow_history: false,
+        },
+    )?;
+    let mut params = load_post_params(preset_opt, args.post_params.as_deref())?;
     params.bake(fps.max(1) as f64);
 
     let lut = match args.post_lut.as_deref() {
@@ -275,7 +211,11 @@ fn build_inline_post_config(args: &RenderArgs, fps: u32) -> Result<Option<Inline
         None => None,
     };
 
-    Ok(Some(InlinePostConfig { specs, params, lut }))
+    Ok(Some(InlinePostConfig {
+        specs: graph.specs,
+        params,
+        lut,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
