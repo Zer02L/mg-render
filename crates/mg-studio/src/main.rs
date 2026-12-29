@@ -164,12 +164,13 @@ impl PreviewBackend {
 struct FileWatcher {
     root: PathBuf,
     scene: PathBuf,
+    extra_deps: Vec<PathBuf>,
     mtimes: HashMap<PathBuf, SystemTime>,
     last_poll: Instant,
 }
 
 impl FileWatcher {
-    fn new(scene: PathBuf) -> Self {
+    fn new(scene: PathBuf, extra_deps: Vec<PathBuf>) -> Self {
         let root = scene
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -178,6 +179,7 @@ impl FileWatcher {
         let mut w = Self {
             root,
             scene,
+            extra_deps,
             mtimes: HashMap::new(),
             last_poll: Instant::now(),
         };
@@ -185,26 +187,56 @@ impl FileWatcher {
         w
     }
 
+    fn set_extra_deps(&mut self, deps: Vec<PathBuf>) {
+        self.extra_deps = deps;
+        let _ = self.snapshot();
+    }
+
+    fn walk_dir(dir: &Path, depth: usize, map: &mut HashMap<PathBuf, SystemTime>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            let name_s = name.to_string_lossy();
+            if p.is_dir() {
+                if matches!(
+                    name_s.as_ref(),
+                    ".git" | "target" | "renders" | "node_modules"
+                ) {
+                    continue;
+                }
+                Self::walk_dir(&p, depth + 1, map);
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if matches!(
+                ext.as_str(),
+                "luau" | "wgsl" | "glb" | "srt" | "vtt" | "json" | "svg" | "png" | "wav" | "mp3"
+            ) && let Ok(m) = e.metadata().and_then(|m| m.modified())
+            {
+                map.insert(p, m);
+            }
+        }
+    }
+
     fn snapshot(&mut self) -> HashMap<PathBuf, SystemTime> {
         let mut map = HashMap::new();
         if let Ok(m) = std::fs::metadata(&self.scene).and_then(|m| m.modified()) {
             map.insert(self.scene.clone(), m);
         }
-        if let Ok(entries) = std::fs::read_dir(&self.root) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let ext = p
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                if matches!(
-                    ext.as_str(),
-                    "luau" | "wgsl" | "glb" | "srt" | "vtt" | "json"
-                ) && let Ok(m) = e.metadata().and_then(|m| m.modified())
-                {
-                    map.insert(p, m);
-                }
+        Self::walk_dir(&self.root, 0, &mut map);
+        for dep in &self.extra_deps {
+            if let Ok(m) = std::fs::metadata(dep).and_then(|m| m.modified()) {
+                map.insert(dep.clone(), m);
             }
         }
         self.mtimes = map.clone();
@@ -520,7 +552,7 @@ impl StudioApp {
         let registry = rt.asset_registry();
         let (waveform_peaks, audio_lufs) = compute_studio_audio_preview(&rt, &registry, args.width);
         let backend = PreviewBackend::open(args.width, args.height, args.software, args.cpu_raster);
-        let watcher = FileWatcher::new(args.scene.clone());
+        let watcher = FileWatcher::new(args.scene.clone(), registry.dependency_paths());
         Ok(Self {
             last_rgba: vec![0u8; (args.width * args.height * 4) as usize],
             args,
@@ -555,6 +587,8 @@ impl StudioApp {
         ) {
             Ok(new_rt) => {
                 self.registry = new_rt.asset_registry();
+                self.watcher
+                    .set_extra_deps(self.registry.dependency_paths());
                 let (wf, lufs) =
                     compute_studio_audio_preview(&new_rt, &self.registry, self.args.width);
                 self.waveform_peaks = wf;
@@ -682,7 +716,7 @@ impl StudioApp {
             .map(|l| format!(" | {l:.1}LUFS"))
             .unwrap_or_default();
         let status = format!(
-            "{} | S{shot_num:02} F{:04}/{total:04} ({tc:.2}s){beat_tag}{lufs_tag} | {} | {} | [Space]play [1-7]pass [G]guides [E]png",
+            "{} | S{shot_num:02} F{:04}/{total:04} ({tc:.2}s){beat_tag}{lufs_tag} | {} | {} | [Space]play [1-7]pass [G]guides [E]png [R]mp4",
             if self.playing { "PLAY" } else { "PAUSE" },
             self.frame,
             pass.as_str(),
@@ -692,12 +726,21 @@ impl StudioApp {
                 "OK"
             },
         );
+        let shot_marks: Vec<f32> = self
+            .rt
+            .info
+            .shots
+            .iter()
+            .skip(1)
+            .map(|s| s.first as f32 / total.max(1) as f32)
+            .collect();
         draw_timeline_hud(
             &mut display,
             w,
             h,
             self.frame as f32 / total.max(1) as f32,
             &self.waveform_peaks,
+            &shot_marks,
             &status,
         );
         if let Some(ref err) = self.reload_error {
@@ -730,6 +773,7 @@ fn draw_timeline_hud(
     height: u32,
     progress: f32,
     waveform: &[f32],
+    shot_marks: &[f32],
     text: &str,
 ) {
     let wf_h = if waveform.is_empty() { 0u32 } else { 18u32 };
@@ -768,6 +812,18 @@ fn draw_timeline_hud(
             rgba[idx + 1] = 81;
             rgba[idx + 2] = 27;
             rgba[idx + 3] = 255;
+        }
+    }
+    for &m in shot_marks {
+        let mx = (width as f32 * m.clamp(0.0, 1.0)).round() as u32;
+        if mx < width {
+            for y in y0..(y0 + 7 + wf_h).min(height) {
+                let idx = (y as usize * width as usize + mx as usize) * 4;
+                rgba[idx] = 250;
+                rgba[idx + 1] = 204;
+                rgba[idx + 2] = 21;
+                rgba[idx + 3] = 255;
+            }
         }
     }
     draw_hud_label(rgba, width, height, 6, y0 + wf_h + 4, text);
@@ -913,6 +969,48 @@ impl ApplicationHandler for StudioApp {
                         {
                             eprintln!("[mg-studio] saved {}", out.display());
                         }
+                    }
+                    Key::Character("r") | Key::Character("R") => {
+                        let stem = self
+                            .args
+                            .scene
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("scene");
+                        let out = PathBuf::from("renders").join(format!("{stem}-studio.mp4"));
+                        let scene = self.args.scene.clone();
+                        let width = self.args.width;
+                        let height = self.args.height;
+                        let vars = self.args.vars.clone();
+                        eprintln!("[mg-studio] exporting {} ...", out.display());
+                        std::thread::spawn(move || {
+                            let mut cmd = std::process::Command::new("mg-render");
+                            cmd.arg("render")
+                                .arg(&scene)
+                                .args([
+                                    "--width",
+                                    &width.to_string(),
+                                    "--height",
+                                    &height.to_string(),
+                                    "--force",
+                                    "--out",
+                                ])
+                                .arg(&out);
+                            for kv in &vars {
+                                cmd.args(["--set", kv]);
+                            }
+                            match cmd.status() {
+                                Ok(st) if st.success() => {
+                                    eprintln!("[mg-studio] exported {}", out.display());
+                                }
+                                Ok(st) => {
+                                    eprintln!("[mg-studio] export failed (exit {st})");
+                                }
+                                Err(e) => {
+                                    eprintln!("[mg-studio] failed to run mg-render: {e}");
+                                }
+                            }
+                        });
                     }
                     Key::Character(c) if c.len() == 1 => {
                         let b = c.as_bytes()[0];

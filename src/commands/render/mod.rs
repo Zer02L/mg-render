@@ -1,5 +1,6 @@
 pub(crate) mod backend;
 mod cache;
+pub(crate) use cache::concat_mp4_segments;
 mod pipeline;
 mod sink;
 mod still;
@@ -436,7 +437,6 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let has_data_lossless = args.data_lossless && passes.iter().any(|p| !p.is_visual());
     let prefer_nv12 = !args.no_video
         && !has_data_lossless
-        && !has_overlay
         && !has_transitions
         && width.is_multiple_of(2)
         && height.is_multiple_of(2);
@@ -463,6 +463,10 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
             effective_jobs = 1;
         }
     }
+    // Keep GPU overlay renders single-threaded so `run_gpu_single_with_overlay` stays on the zero-copy NV12 path.
+    if has_overlay && !has_transitions && renderer.is_gpu() {
+        effective_jobs = 1;
+    }
     let adapter = renderer.adapter_info().clone();
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
@@ -486,7 +490,6 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         && args.start.is_none()
         && args.frames.is_none()
         && rt.info.shots.len() >= 2
-        && !has_transitions
     {
         return run_cached_render(
             &args,
@@ -519,38 +522,8 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         && !rt.audio_clips.is_empty()
         && passes.contains(&RenderPass::Guide)
     {
-        let ff = find_ffmpeg_ffprobe().map(|(f, _)| f).ok();
-        let total_samples = ((count as f64) * (crate::audio_mix::MIX_SAMPLE_RATE as f64)
-            / (fps.max(1) as f64))
-            .round() as usize;
-        let offset_sec = start_frame as f64 / fps.max(1) as f64;
-        let shifted: Vec<_> = rt
-            .audio_clips
-            .iter()
-            .cloned()
-            .map(|mut c| {
-                if c.at_sec < offset_sec {
-                    c.trim_start_sec += offset_sec - c.at_sec;
-                    c.at_sec = 0.0;
-                } else {
-                    c.at_sec -= offset_sec;
-                }
-                c
-            })
-            .collect();
-        let (mixed, audit_rep) = crate::audio_mix::mix_audio_clips_with_master(
-            &shifted,
-            &registry,
-            total_samples,
-            ff.as_deref(),
-            rt.audio_master.as_ref(),
-        )?;
         let wav_path = paths.pass_video_paths[0].with_extension("mix-tmp.wav");
-        crate::audio_mix::write_wav_i16_atomic(
-            &wav_path,
-            &mixed,
-            crate::audio_mix::MIX_SAMPLE_RATE,
-        )?;
+        let audit_rep = mix_scene_audio_to_wav(&rt, &registry, start_frame, count, fps, &wav_path)?;
         temp_audio_cleanup = Some(wav_path.clone());
         (
             Some(AudioPassthrough {
@@ -700,8 +673,45 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     Ok(())
 }
 
+fn parse_shard(spec: &str) -> Result<(usize, usize)> {
+    let (i_s, n_s) = spec
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("invalid --shard {spec:?}; expected I/N (e.g. 1/4)"))?;
+    let i: usize = i_s
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid shard index {i_s:?} in --shard {spec:?}"))?;
+    let n: usize = n_s
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid shard total {n_s:?} in --shard {spec:?}"))?;
+    if n == 0 || i == 0 || i > n {
+        bail!("--shard {i}/{n} out of range (expected 1 <= I <= N, N >= 1)");
+    }
+    Ok((i, n))
+}
+
 fn resolve_frame_range(args: &RenderArgs, rt: &SceneRuntime) -> Result<(usize, usize, String)> {
-    if let Some(shot_num) = args.shot {
+    if let Some(ref shard_spec) = args.shard {
+        let (idx, total) = parse_shard(shard_spec)?;
+        let shot_count = rt.info.shots.len();
+        if shot_count >= total {
+            // Partition along shot boundaries so cuts never split mid-shot.
+            let s0 = (idx - 1) * shot_count / total;
+            let s1 = idx * shot_count / total;
+            let first = rt.info.shots[s0].first;
+            let end = rt.info.shots[s1 - 1].end_exclusive;
+            return Ok((first, end - first, format!("-shard{idx}of{total}")));
+        }
+        let f_total = rt.info.total_frames;
+        let first = (idx - 1) * f_total / total;
+        let end = idx * f_total / total;
+        if end <= first {
+            bail!("--shard {idx}/{total} is empty for a {f_total}-frame scene");
+        }
+        Ok((first, end - first, format!("-shard{idx}of{total}")))
+    } else if let Some(shot_num) = args.shot {
         if args.start.is_some() || args.frames.is_some() {
             bail!("specify either --shot or --start/--frames, not both");
         }
@@ -797,6 +807,45 @@ pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
     }
 }
 
+#[cfg(feature = "audio-mix")]
+fn mix_scene_audio_to_wav(
+    rt: &SceneRuntime,
+    registry: &Arc<AssetRegistry>,
+    start_frame: usize,
+    frame_count: usize,
+    fps: u32,
+    wav_path: &Path,
+) -> Result<Option<crate::audio_mix::AudioAuditReport>> {
+    let ff = find_ffmpeg_ffprobe().map(|(f, _)| f).ok();
+    let total_samples = ((frame_count as f64) * (crate::audio_mix::MIX_SAMPLE_RATE as f64)
+        / (fps.max(1) as f64))
+        .round() as usize;
+    let offset_sec = start_frame as f64 / fps.max(1) as f64;
+    let shifted: Vec<_> = rt
+        .audio_clips
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            if c.at_sec < offset_sec {
+                c.trim_start_sec += offset_sec - c.at_sec;
+                c.at_sec = 0.0;
+            } else {
+                c.at_sec -= offset_sec;
+            }
+            c
+        })
+        .collect();
+    let (mixed, audit_rep) = crate::audio_mix::mix_audio_clips_with_master(
+        &shifted,
+        registry,
+        total_samples,
+        ff.as_deref(),
+        rt.audio_master.as_ref(),
+    )?;
+    crate::audio_mix::write_wav_i16_atomic(wav_path, &mixed, crate::audio_mix::MIX_SAMPLE_RATE)?;
+    Ok(audit_rep)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cached_render(
     args: &RenderArgs,
@@ -833,8 +882,9 @@ fn run_cached_render(
     let has_overlay = rt.has_overlay();
     #[cfg(not(feature = "overlay-2d"))]
     let has_overlay = false;
+    let has_transitions = pipeline::has_transitions_in_range(rt, 0, rt.info.total_frames);
     let prefer_nv12 = !(args.data_lossless && !pass.is_visual())
-        && !has_overlay
+        && !has_transitions
         && width.is_multiple_of(2)
         && height.is_multiple_of(2);
 
@@ -856,12 +906,23 @@ fn run_cached_render(
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
 
-    // Pre-evaluate representative frames once so AssetRegistry records all transitive `.glb`/overlay deps.
+    // Pre-evaluate first/mid/last frames per shot so AssetRegistry records conditional mid-shot deps.
     for s in &shots {
-        let _ = rt.evaluate_frame(s.first, eval_pass)?;
-        #[cfg(feature = "overlay-2d")]
-        if has_overlay {
-            let _ = rt.render_overlay_for_frame(s.first, width, height, None);
+        let mid = s.first + s.frames / 2;
+        let last = s.first + s.frames.saturating_sub(1);
+        for &f in &[s.first, mid, last] {
+            let _ = rt.evaluate_frame(f, eval_pass)?;
+            #[cfg(feature = "overlay-2d")]
+            if has_overlay {
+                let _ = rt.render_overlay_for_frame(f, width, height, None);
+            }
+        }
+        if let Some(ref tr) = s.transition
+            && tr.kind == crate::scene::TransitionKind::Wgsl
+            && let Some(ref rel_shader) = tr.shader
+            && let Ok(canon) = registry.resolve_sandboxed_wgsl_path(rel_shader)
+        {
+            registry.record_dependency_file(&canon);
         }
     }
     let deps_hash = registry.deps_sha256();
@@ -875,17 +936,39 @@ fn run_cached_render(
                 h.push_str(&sp.wgsl);
                 h.push('|');
             }
-            h.push_str(&format!("{:?}|{}", ip.params, ip.lut.is_some()));
+            h.push_str(&format!("{:?}|", ip.params));
+            if let Some(ref lut) = ip.lut {
+                let lut_data_hash = sha256_bytes(&lut.lut.data_rgba8);
+                h.push_str(&format!(
+                    "lut:{}:{:?}:{:?}:{}:{:?}:{lut_data_hash}",
+                    lut.lut.size, lut.lut.domain_min, lut.lut.domain_max, lut.mix, lut.space
+                ));
+            } else {
+                h.push_str("lut:none");
+            }
             sha256_bytes(h.as_bytes())
         },
     );
 
     for s in &shots {
+        let transition_hash = match s.transition {
+            Some(ref tr) => {
+                let shader_hash = tr
+                    .shader
+                    .as_deref()
+                    .and_then(|rel| registry.resolve_sandboxed_wgsl_path(rel).ok())
+                    .and_then(|p| crate::sha256::sha256_file(&p).ok())
+                    .unwrap_or_else(|| "none".to_string());
+                sha256_bytes(format!("{}:{}:{shader_hash}", tr.kind.as_str(), tr.frames).as_bytes())
+            }
+            None => "none".to_string(),
+        };
         let key = cache::shot_cache_key(
             scene_sha256,
             &deps_hash,
             &vars_hash,
             &post_hash,
+            &transition_hash,
             pass,
             width,
             height,
@@ -947,7 +1030,11 @@ fn run_cached_render(
             total_frames: rt.info.total_frames,
             start_frame: s.first,
             count: s.frames,
-            effective_jobs: resolve_jobs(args.jobs, s.frames)?,
+            effective_jobs: if has_overlay && !has_transitions && renderer.is_gpu() {
+                1
+            } else {
+                resolve_jobs(args.jobs, s.frames)?
+            },
             guides: args.guides,
             shadow_mode: args.shadows,
             depth_range,
@@ -964,6 +1051,19 @@ fn run_cached_render(
     }
 
     let out_mp4 = &paths.pass_video_paths[0];
+    #[cfg(feature = "audio-mix")]
+    let (temp_audio_wav, audio_audit) =
+        if !args.no_audio && pass == RenderPass::Guide && !rt.audio_clips.is_empty() {
+            let wav_path = out_mp4.with_extension("mix-tmp.wav");
+            let audit =
+                mix_scene_audio_to_wav(rt, registry, 0, rt.info.total_frames, fps, &wav_path)?;
+            (Some(wav_path), audit)
+        } else {
+            (None, None)
+        };
+    #[cfg(not(feature = "audio-mix"))]
+    let (temp_audio_wav, audio_audit): (Option<PathBuf>, Option<()>) = (None, None);
+
     let video_meta = cache::concat_mp4_segments(
         &ffmpeg,
         &ffprobe,
@@ -973,7 +1073,11 @@ fn run_cached_render(
         rt.info.total_frames,
         width,
         height,
+        temp_audio_wav.as_deref(),
     )?;
+    if let Some(wav) = temp_audio_wav {
+        let _ = std::fs::remove_file(wav);
+    }
     let video_sha = crate::sha256::sha256_file(out_mp4)?;
     eprintln!(
         "cache: {cache_hits}/{} shot(s) reused from {}",
@@ -1020,7 +1124,7 @@ fn run_cached_render(
         pass_outputs: vec![pass_out],
         framing: framing_records,
         audit: None,
-        audio_audit: None,
+        audio_audit,
         vars: if rt.vars.is_empty() {
             None
         } else {

@@ -10,6 +10,7 @@ use crate::video::VideoPixelFormat;
 use super::batch::{DrawBatch, InstanceBatcher, grow_storage_buffer};
 use super::context::GpuContext;
 use super::nv12::{Nv12Converter, supports_nv12};
+use super::overlay_comp::GpuOverlayCompositor;
 use super::pipeline::{
     PipelineSet, PipelineSpec, create_bind_group_layouts, create_edge_pipeline,
     create_gbuf_f16_pipelines, create_gbuf_pipelines, create_pipelines, create_shadow_bgls,
@@ -299,6 +300,8 @@ pub struct HeadlessRenderer {
     inline_post: Option<InlinePostprod>,
     inline_post_uses_gbuf: bool,
     inline_nv12_bg: Option<wgpu::BindGroup>,
+    overlay_comp: Option<GpuOverlayCompositor>,
+    has_pending_overlay: bool,
     nv12: Option<Nv12Converter>,
     nv12_bg_color: Option<wgpu::BindGroup>,
 
@@ -868,6 +871,8 @@ impl HeadlessRenderer {
             inline_post: None,
             inline_post_uses_gbuf: false,
             inline_nv12_bg: None,
+            overlay_comp: None,
+            has_pending_overlay: false,
             nv12,
             nv12_bg_color,
             pipelines_1x: targets.pipelines_1x,
@@ -912,6 +917,26 @@ impl HeadlessRenderer {
 
     pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
         self.shadow_mode = mode;
+    }
+
+    /// Stage a premultiplied `Rgba8` 2D overlay (`tiny-skia` `Pixmap::data()`) to be composited
+    /// onto the next visual `Guide`/`Clean` pass directly in VRAM before `cs_nv12_pack`.
+    pub fn upload_overlay(&mut self, premul_rgba: &[u8]) {
+        let comp = self.overlay_comp.get_or_insert_with(|| {
+            GpuOverlayCompositor::new(
+                &self.ctx.device,
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                self.ctx.pipeline_cache.as_ref(),
+            )
+        });
+        comp.upload(&self.ctx.queue, premul_rgba);
+        self.has_pending_overlay = true;
+    }
+
+    pub fn clear_overlay(&mut self) {
+        self.has_pending_overlay = false;
     }
 
     pub fn configure_inline_post(&mut self, cfg: &InlinePostConfig) -> Result<()> {
@@ -1439,10 +1464,14 @@ impl HeadlessRenderer {
             );
         }
 
+        let apply_gpu_overlay = self.has_pending_overlay && uniforms.settings[0] == 0;
         if let (true, Some(inline), Some(pu)) =
             (run_inline_post, self.inline_post.as_ref(), post_uniforms)
         {
             inline.encode(&mut encoder, &self.ctx.queue, slot_idx, pu)?;
+            if apply_gpu_overlay && let Some(ref comp) = self.overlay_comp {
+                comp.encode(&mut encoder, inline.output_view());
+            }
             let nv12_pair = self.nv12.as_ref().zip(self.inline_nv12_bg.as_ref());
             encode_output_copy(
                 &mut encoder,
@@ -1454,6 +1483,9 @@ impl HeadlessRenderer {
                 self.height,
             );
         } else {
+            if apply_gpu_overlay && let Some(ref comp) = self.overlay_comp {
+                comp.encode(&mut encoder, &self.color_view);
+            }
             let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
             encode_output_copy(
                 &mut encoder,

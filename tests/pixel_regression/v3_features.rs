@@ -227,3 +227,620 @@ fn v3_presets_are_registered() {
         );
     }
 }
+
+#[test]
+fn p0_presets_and_capabilities_flag_gbuffer_presets() {
+    let presets = run_json(&["presets", "--json"]);
+    let gbuf_from_presets: Vec<&str> = presets["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["requires_gbuffer"] == true)
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        gbuf_from_presets,
+        vec![
+            "gtao",
+            "ssr",
+            "sdf-raymarch",
+            "volumetric-fog",
+            "soft-smoke"
+        ]
+    );
+
+    let caps = run_json(&["capabilities", "--json"]);
+    let gbuf_from_caps: Vec<&str> = caps["gbuffer_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(gbuf_from_caps, gbuf_from_presets);
+}
+
+#[test]
+fn p0_wgsl_transition_requires_shader_and_executes_on_gpu() {
+    let dir = TempDir::new("p0-wgsl-tr");
+    let bad_scene = dir.path().join("bad.luau");
+    std::fs::write(
+        &bad_scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        { name = "a", frames = 8, stage = function(s, b) s:ball(vec(0,1,0), 1, 0xff0000); s:camera(vec(0,1,5), vec(0,1,0), 35) end },
+        { name = "b", frames = 8, transition = { type = "wgsl", frames = 4 }, stage = function(s, b) s:ball(vec(0,1,0), 1, 0x0000ff); s:camera(vec(0,1,5), vec(0,1,0), 35) end },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let bad_out = run_cli(&["validate", bad_scene.to_str().unwrap(), "--json"]);
+    assert!(
+        !bad_out.status.success(),
+        "transition type=wgsl without shader must fail"
+    );
+
+    let tr_wgsl = dir.path().join("hard_split.wgsl");
+    std::fs::write(
+        &tr_wgsl,
+        r#"
+@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+@group(0) @binding(3) var orig_tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = clamp(pos.xy * u.resolution.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let a = textureSample(orig_tex, src_samp, uv);
+    let b = textureSample(src_tex, src_samp, uv);
+    // Distinct green flash tint so WGSL transition output is unmistakably different from crossfade.
+    return mix(a, b, u.params0.x) * vec4<f32>(0.2, 1.0, 0.2, 1.0);
+}
+"#,
+    )
+    .unwrap();
+
+    let ok_scene = dir.path().join("ok.luau");
+    std::fs::write(
+        &ok_scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        { name = "a", frames = 6, stage = function(s, b) s:ground(20, 0xffffff, 0); s:ball(vec(0,1,0), 1, 0xff2222); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end },
+        { name = "b", frames = 6, transition = { type = "wgsl", frames = 4, shader = "hard_split.wgsl" }, stage = function(s, b) s:ground(20, 0xffffff, 0); s:ball(vec(0,1,0), 1, 0x2222ff); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let out_mp4 = dir.path().join("wgsl_tr.mp4");
+    let v = run_json(&[
+        "render",
+        ok_scene.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--no-audio",
+        "--out",
+        out_mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["frame_count"], 12);
+    assert!(out_mp4.is_file());
+    if !v["adapter"]["is_fallback"].as_bool().unwrap_or(true) {
+        let (ffmpeg, _) = mg_render::video::find_ffmpeg_ffprobe().unwrap();
+        let frame =
+            mg_render::video::decode_single_frame(&ffmpeg, &out_mp4, 6, 320, 180, false, 24.0, 0.0)
+                .unwrap();
+        let mut sum_r = 0u64;
+        let mut sum_g = 0u64;
+        for px in frame.as_chunks::<4>().0 {
+            sum_r += px[0] as u64;
+            sum_g += px[1] as u64;
+        }
+        assert!(
+            sum_g > sum_r * 2,
+            "expected green-tinted WGSL transition frame (sum_g={sum_g}, sum_r={sum_r})"
+        );
+    }
+}
+
+#[test]
+fn p0_cache_preserves_audio_and_invalidates_transition() {
+    let dir = TempDir::new("p0-cache-audio");
+    let wav = dir.path().join("tone.wav");
+    let samples: Vec<[f32; 2]> = (0..48_000)
+        .map(|i| {
+            let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            [s, s]
+        })
+        .collect();
+    mg_render::audio_mix::write_wav_i16_atomic(&wav, &samples, 48_000).unwrap();
+
+    let scene = dir.path().join("cached.luau");
+    let write_scene = |tr: &str| {
+        std::fs::write(
+            &scene,
+            format!(
+                r#"
+return {{
+    fps = 24,
+    audio = {{ {{ src = "tone.wav", at = 0, role = "music" }} }},
+    shots = {{
+        {{ name = "a", frames = 8, stage = function(s, b) s:ball(vec(0,1,0), 1, 0xff5500); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end }},
+        {{ name = "b", frames = 8, transition = {{ type = "{tr}", frames = 4 }}, stage = function(s, b) s:box(vec(0,1,0), 1, 0x0088ff); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end }},
+    }},
+}}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write_scene("crossfade");
+
+    let cache_dir = dir.path().join("cache");
+    let out1 = dir.path().join("out1.mp4");
+    let v1 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--cache",
+        cache_dir.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        out1.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v1["ok"], true);
+    assert_eq!(v1["cache_hit_shots"], 0);
+    assert!(v1["audio_audit"].is_object());
+    let (_, ffprobe) = mg_render::video::find_ffmpeg_ffprobe().unwrap();
+    let meta = mg_render::video::probe_input_video(&ffprobe, &out1).unwrap();
+    assert!(meta.has_audio, "cached render MP4 must preserve audio");
+
+    // Changing shot 2's transition must invalidate shot 2 in cache (not return stale segment).
+    write_scene("wipe");
+    let out2 = dir.path().join("out2.mp4");
+    let v2 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--cache",
+        cache_dir.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        out2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v2["ok"], true);
+    assert_eq!(v2["cache_miss_shots"], 2);
+}
+
+#[test]
+fn p0_gpu_overlay_keeps_zero_copy_nv12() {
+    let dir = TempDir::new("p0-ov-nv12");
+    let scene = dir.path().join("ov.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    overlay = function(ui, beat)
+        ui:panel({ x = 16, y = 16, pad = 8, bg = 0xCC111827 }, function()
+            ui:text("NV12 OK", { size = 20, color = 0xFFFFFF })
+        end)
+    end,
+    shots = {{
+        name = "s1",
+        frames = 6,
+        stage = function(s, b)
+            s:ground(20, 0x8d959b, 0)
+            s:ball(vec(0,1,0), 1, 0xff511b)
+            s:camera(vec(0,1.5,5), vec(0,1,0), 35)
+        end,
+    }},
+}
+"#,
+    )
+    .unwrap();
+    let out_mp4 = dir.path().join("ov.mp4");
+    let v = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--out",
+        out_mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v["ok"], true);
+    assert!(out_mp4.is_file());
+    if v["adapter"]["backend"].as_str() != Some("CpuRaster") {
+        assert_eq!(
+            v["zero_copy_readback"], true,
+            "GPU overlay render must stay on zero-copy NV12 path"
+        );
+    }
+}
+
+#[test]
+fn p1_shard_render_concat_and_skills_install() {
+    let dir = TempDir::new("p1-shard-skills");
+    let scene = dir.path().join("two.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {
+        { name = "a", frames = 8, stage = function(s, b) s:ball(vec(0,1,0), 1, 0xff5500); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end },
+        { name = "b", frames = 10, stage = function(s, b) s:box(vec(0,1,0), 1, 0x0088ff); s:camera(vec(0,1.5,5), vec(0,1,0), 35) end },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let s1 = dir.path().join("s1.mp4");
+    let s2 = dir.path().join("s2.mp4");
+    let merged = dir.path().join("merged.mp4");
+
+    let r1 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--shard",
+        "1/2",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        s1.to_str().unwrap(),
+        "--json",
+    ]);
+    let r2 = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--shard",
+        "2/2",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        s2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r1["frame_count"], 8);
+    assert_eq!(r2["frame_count"], 10);
+
+    let rc = run_json(&[
+        "concat",
+        s1.to_str().unwrap(),
+        s2.to_str().unwrap(),
+        "--out",
+        merged.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rc["ok"], true);
+    assert_eq!(rc["frame_count"], 18);
+    assert!(merged.is_file());
+
+    let skill_dir = dir.path().join("skills-out");
+    let rs = run_json(&["skills", "--target", skill_dir.to_str().unwrap(), "--json"]);
+    assert_eq!(rs["ok"], true);
+    assert_eq!(rs["installed_files"].as_array().unwrap().len(), 7);
+    assert!(skill_dir.join("mg-render/SKILL.md").is_file());
+    assert!(skill_dir.join("mg-scene-qa/SKILL.md").is_file());
+}
+
+#[test]
+fn p2_per_material_pbr_pack_roundtrip_and_diff() {
+    use mg_render::scene::PbrMaterial;
+    let m = PbrMaterial {
+        roughness: 0.1,
+        metallic: 0.93,
+        ao: 0.6,
+        emissive: 0.4,
+    };
+    let packed = m.pack_instance_flags();
+    let un = PbrMaterial::unpack_instance_flags(packed);
+    assert!((un.roughness - m.roughness).abs() < 0.08);
+    assert!((un.metallic - m.metallic).abs() < 0.08);
+    assert!((un.ao - m.ao).abs() < 0.08);
+    assert!((un.emissive - m.emissive).abs() < 0.08);
+
+    let dir = TempDir::new("p2-mat-pbr");
+    let scene = dir.path().join("mat.luau");
+    std::fs::write(
+        &scene,
+        r#"
+return {
+    fps = 24,
+    shots = {{
+        name = "s1",
+        frames = 4,
+        stage = function(s, b)
+            s:shading("pbr")
+            s:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
+            s:ground(20, 0x8d959b, 0)
+            s:group(LEAD)
+            local em = var("emissive", 0.0)
+            s:lathe({{0.0, 0.0}, {0.8, 0.2}, {0.8, 1.0}, {0.0, 1.2}}, vec(0, 0, 0), {
+                segments = 16,
+                color = 0x557799,
+                material = { roughness = var("rough", 0.85), metallic = var("metal", 0.0), ao = 1.0, emissive = em },
+            })
+            s:camera(vec(0, 1.2, 4.0), vec(0, 0.6, 0), 35)
+        end,
+    }},
+}
+"#,
+    )
+    .unwrap();
+    let matte = dir.path().join("matte.png");
+    let glow = dir.path().join("glow.png");
+    let _ = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--cpu-raster",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--set",
+        "rough=0.9",
+        "--set",
+        "metal=0.0",
+        "--set",
+        "emissive=0.0",
+        "--out",
+        matte.to_str().unwrap(),
+        "--json",
+    ]);
+    let _ = run_json(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--still",
+        "0",
+        "--cpu-raster",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--set",
+        "rough=0.08",
+        "--set",
+        "metal=1.0",
+        "--set",
+        "emissive=0.8",
+        "--out",
+        glow.to_str().unwrap(),
+        "--json",
+    ]);
+    let d = run_json(&[
+        "diff",
+        matte.to_str().unwrap(),
+        glow.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        d["changed_pixels"].as_u64().unwrap() > 100,
+        "per-material PBR overrides must change rendered pixels: {d}"
+    );
+}
+
+#[test]
+fn p1_ui_video_overlay_pip_renders_and_isolates_control_passes() {
+    let dir = TempDir::new("p1-ui-video");
+    let src_scene = dir.path().join("src.luau");
+    std::fs::write(
+        &src_scene,
+        r#"
+return {
+    fps = 24,
+    shots = {{
+        name = "s1",
+        frames = 6,
+        stage = function(s, b)
+            s:sky(0x00ff00, 0x00ff00, vec(0, 1, 0), 90)
+            s:ground(20, 0x00ff00, 0)
+            s:camera(vec(0, 1.5, 5), vec(0, 1, 0), 35)
+        end,
+    }},
+}
+"#,
+    )
+    .unwrap();
+    let pip_mp4 = dir.path().join("pip.mp4");
+    let _ = run_json(&[
+        "render",
+        src_scene.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "90",
+        "--cpu-raster",
+        "--out",
+        pip_mp4.to_str().unwrap(),
+        "--json",
+    ]);
+
+    let main_scene = dir.path().join("main.luau");
+    std::fs::write(
+        &main_scene,
+        r#"
+return {
+    fps = 24,
+    overlay = function(ui, beat)
+        ui:video("pip.mp4", { x = 10, y = 10, w = 120, h = 68, fit = "cover", radius = 8, loop = true })
+    end,
+    shots = {{
+        name = "s1",
+        frames = 4,
+        stage = function(s, b)
+            s:sky(0x101020, 0x101020, vec(0, 1, 0), 90)
+            s:ground(20, 0x101020, 0)
+            s:camera(vec(0, 1.5, 5), vec(0, 1, 0), 35)
+        end,
+    }},
+}
+"#,
+    )
+    .unwrap();
+
+    let guide_png = dir.path().join("guide.png");
+    let matte_png = dir.path().join("matte.png");
+    let _ = run_json(&[
+        "render",
+        main_scene.to_str().unwrap(),
+        "--still",
+        "2",
+        "--pass",
+        "guide",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        guide_png.to_str().unwrap(),
+        "--json",
+    ]);
+    let _ = run_json(&[
+        "render",
+        main_scene.to_str().unwrap(),
+        "--still",
+        "2",
+        "--pass",
+        "matte",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--cpu-raster",
+        "--out",
+        matte_png.to_str().unwrap(),
+        "--json",
+    ]);
+
+    let (_, _, g_rgba) = mg_render::inspect::read_png_rgba(&guide_png).unwrap();
+    let (_, _, m_rgba) = mg_render::inspect::read_png_rgba(&matte_png).unwrap();
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 320 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let pip_px = px(&g_rgba, 60, 40);
+    assert!(
+        pip_px[1] > 180 && pip_px[0] < 80,
+        "expected green PiP video inside guide overlay, got {pip_px:?}"
+    );
+    // Corner outside radius clip stays dark blue sky.
+    let corner_px = px(&g_rgba, 10, 10);
+    assert!(
+        corner_px[1] < 80,
+        "expected rounded clip corner to stay sky, got {corner_px:?}"
+    );
+    // Matte control pass must stay completely uncontaminated by ui:video!
+    let matte_px = px(&m_rgba, 60, 40);
+    assert_eq!(
+        matte_px,
+        [0, 0, 0],
+        "control matte pass must not contain ui:video overlay"
+    );
+}
+
+#[test]
+fn p2_postprod_generate_mode_still_and_mp4() {
+    let dir = TempDir::new("p2-generate");
+    let shader = dir.path().join("plasma.wgsl");
+    std::fs::write(
+        &shader,
+        r#"
+@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = clamp(pos.xy * u.resolution.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let t = u.time.x;
+    let r = 0.5 + 0.5 * sin(uv.x * 6.283 + t * 2.0);
+    let g = 0.5 + 0.5 * cos(uv.y * 6.283 - t * 1.5);
+    return vec4<f32>(r, g, 0.85, 1.0);
+}
+"#,
+    )
+    .unwrap();
+
+    let out_png = dir.path().join("gen.png");
+    let out_mp4 = dir.path().join("gen.mp4");
+    let v_png = run_json(&[
+        "postprod",
+        "--generate",
+        "--shader",
+        shader.to_str().unwrap(),
+        "--still",
+        "4",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--fps",
+        "24",
+        "--out",
+        out_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v_png["ok"], true);
+    let (_, _, rgba) = mg_render::inspect::read_png_rgba(&out_png).unwrap();
+    let avg_b: u64 = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[2] as u64)
+        .sum::<u64>()
+        / (320 * 180) as u64;
+    assert!(
+        avg_b > 180,
+        "generated plasma blue channel should be bright, got {avg_b}"
+    );
+
+    let v_mp4 = run_json(&[
+        "postprod",
+        "--generate",
+        "--shader",
+        shader.to_str().unwrap(),
+        "--frames",
+        "8",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--fps",
+        "24",
+        "--out",
+        out_mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(v_mp4["ok"], true);
+    assert_eq!(v_mp4["frame_count"], 8);
+    assert!(out_mp4.is_file());
+}

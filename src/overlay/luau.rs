@@ -345,6 +345,83 @@ impl UserData for LuaUi {
             Ok(())
         });
 
+        // ui:video(path, opts?) — sandboxed PiP / b-roll video layer (O(1) seek, zero FD leaks)
+        methods.add_method("video", |_, this, (path, opts): (String, Option<Table>)| {
+            let mut x = None;
+            let mut y = None;
+            let mut w = 320.0f32;
+            let mut h = 180.0f32;
+            let mut time_override = None;
+            let mut trim_start_sec = 0.0f64;
+            let mut duration_sec = None;
+            let mut loop_clip = false;
+            let mut playback_rate = 1.0f64;
+            let mut fit_cover = true;
+            let mut fit_stretch = false;
+            let mut radius = 0.0f32;
+            let mut opacity = 1.0f32;
+            if let Some(t) = opts {
+                x = t.get("x")?;
+                y = t.get("y")?;
+                if let Some(v) = t.get::<Option<f32>>("w")? {
+                    w = v.max(2.0);
+                }
+                if let Some(v) = t.get::<Option<f32>>("h")? {
+                    h = v.max(2.0);
+                }
+                time_override = t.get("time")?;
+                if let Some(v) = t.get::<Option<f64>>("trim_start")? {
+                    trim_start_sec = v.max(0.0);
+                }
+                duration_sec = t.get("duration")?;
+                if let Some(v) = t.get::<Option<bool>>("loop")? {
+                    loop_clip = v;
+                }
+                if let Some(v) = t.get::<Option<f64>>("playback_rate")? {
+                    playback_rate = v.clamp(0.05, 16.0);
+                }
+                if let Some(fit) = t.get::<Option<String>>("fit")? {
+                    match fit.trim().to_ascii_lowercase().as_str() {
+                        "contain" => {
+                            fit_cover = false;
+                            fit_stretch = false;
+                        }
+                        "stretch" | "fill" => {
+                            fit_cover = false;
+                            fit_stretch = true;
+                        }
+                        _ => {
+                            fit_cover = true;
+                            fit_stretch = false;
+                        }
+                    }
+                }
+                if let Some(v) = t.get::<Option<f32>>("radius")? {
+                    radius = v.max(0.0);
+                }
+                if let Some(v) = t.get::<Option<f32>>("opacity")? {
+                    opacity = v.clamp(0.0, 1.0);
+                }
+            }
+            this.push_node(OverlayNode::Video {
+                path,
+                x,
+                y,
+                w,
+                h,
+                time_override,
+                trim_start_sec,
+                duration_sec,
+                loop_clip,
+                playback_rate,
+                fit_cover,
+                fit_stretch,
+                radius,
+                opacity,
+            });
+            Ok(())
+        });
+
         // ui:subtitles(path, opts?)
         methods.add_method(
             "subtitles",

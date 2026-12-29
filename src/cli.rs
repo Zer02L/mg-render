@@ -40,6 +40,10 @@ pub enum Command {
     Diff(DiffArgs),
     /// Render a scene to MP4 and/or PNG inspection outputs (--still, --quad-view, --contact-sheet, --cuts).
     Render(RenderArgs),
+    /// Losslessly concatenate MP4 shards produced with `--shard i/N` (and optional scene audio mux).
+    Concat(ConcatArgs),
+    /// Install embedded AI agent skills (`mg-render` + companion skills) without Node/npx.
+    Skills(SkillsArgs),
     /// Run a custom WGSL shader pass graph over a video or PNG image (with audio passthrough).
     Postprod(PostprodArgs),
     /// Browse, inspect, or extract built-in WGSL post-production presets.
@@ -64,6 +68,8 @@ impl Command {
             Self::InspectGlb(a) => a.json,
             Self::Diff(a) => a.json,
             Self::Render(a) => a.json,
+            Self::Concat(a) => a.json,
+            Self::Skills(a) => a.json,
             Self::Postprod(a) => a.json,
             Self::Presets(a) => a.json,
             Self::Sample(a) => a.json,
@@ -220,6 +226,10 @@ pub struct RenderArgs {
     #[arg(long)]
     pub frames: Option<usize>,
 
+    /// Deterministic distributed shard slice as `I/N` (1-based, e.g. `1/4`).
+    #[arg(long, conflicts_with_all = ["shot", "start", "frames"])]
+    pub shard: Option<String>,
+
     /// Output render pass (single pass).
     #[arg(long, value_enum)]
     pub pass: Option<RenderPass>,
@@ -334,8 +344,16 @@ pub struct RenderArgs {
 }
 #[derive(Args, Debug)]
 pub struct PostprodArgs {
-    /// Input video file (e.g. .mp4) or single .png image.
-    pub input: PathBuf,
+    /// Input video file (e.g. .mp4) or single .png image (omit when using `--generate`).
+    pub input: Option<PathBuf>,
+
+    /// Generative WGSL/Shadertoy mode: render frames from a blank canvas without an input video/image.
+    #[arg(long)]
+    pub generate: bool,
+
+    /// Frame rate for `--generate` mode (default 24).
+    #[arg(long, default_value_t = 24.0)]
+    pub fps: f64,
 
     /// Built-in WGSL preset name (see `mg-render presets`).
     #[arg(long)]
@@ -652,6 +670,48 @@ pub struct TrackArgs {
     pub debug_out: Option<PathBuf>,
 
     /// Allow overwriting existing `--out` / `--debug-out` files.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ConcatArgs {
+    /// Ordered MP4 shard files to concatenate losslessly (`-c:v copy`).
+    #[arg(required = true)]
+    pub inputs: Vec<PathBuf>,
+
+    /// Output MP4 path.
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Optional `.luau` scene to mix declarative `audio = { ... }` into the concatenated MP4.
+    #[arg(long)]
+    pub audio_scene: Option<PathBuf>,
+
+    /// Repeatable typed scene variable overrides for `--audio-scene`.
+    #[arg(long = "set")]
+    pub vars: Vec<String>,
+
+    /// Allow overwriting an existing `--out` file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SkillsArgs {
+    /// Target directory where skill folders will be written (e.g. `.claude/skills` or `.agents/skills`).
+    #[arg(long, default_value = ".agents/skills")]
+    pub target: PathBuf,
+
+    /// Allow overwriting existing SKILL.md files.
     #[arg(long)]
     pub force: bool,
 

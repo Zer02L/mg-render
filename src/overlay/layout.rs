@@ -112,6 +112,22 @@ pub enum OverlayNode {
         h: f32,
         opacity: f32,
     },
+    Video {
+        path: String,
+        x: Option<f32>,
+        y: Option<f32>,
+        w: f32,
+        h: f32,
+        time_override: Option<f64>,
+        trim_start_sec: f64,
+        duration_sec: Option<f64>,
+        loop_clip: bool,
+        playback_rate: f64,
+        fit_cover: bool,
+        fit_stretch: bool,
+        radius: f32,
+        opacity: f32,
+    },
     Subtitles {
         path: String,
         font: Option<String>,
@@ -288,6 +304,7 @@ fn build_taffy_node(
         }
         OverlayNode::Svg { x, y, w, h, .. }
         | OverlayNode::Image { x, y, w, h, .. }
+        | OverlayNode::Video { x, y, w, h, .. }
         | OverlayNode::Progress { x, y, w, h, .. }
         | OverlayNode::BarChart { x, y, w, h, .. } => {
             let t_style = Style {
@@ -454,6 +471,80 @@ fn paint_taffy_node(
                     Transform::from_row(sx, 0.0, 0.0, sy, x, y),
                     None,
                 );
+            }
+            OverlayNode::Video {
+                path,
+                time_override,
+                trim_start_sec,
+                duration_sec,
+                loop_clip,
+                playback_rate,
+                fit_cover,
+                fit_stretch,
+                radius,
+                opacity,
+                ..
+            } => {
+                let eff_t = time_override.unwrap_or(time_sec);
+                let dst_w = w.max(2.0).round() as u32;
+                let dst_h = h.max(2.0).round() as u32;
+                if let Some(pm) = assets.video_frame(
+                    path,
+                    eff_t,
+                    *trim_start_sec,
+                    *duration_sec,
+                    *loop_clip,
+                    *playback_rate,
+                    dst_w,
+                    dst_h,
+                    registry,
+                )? {
+                    let sw = pm.width().max(1) as f32;
+                    let sh = pm.height().max(1) as f32;
+                    let (sx, sy, ox, oy) = if *fit_stretch {
+                        (w / sw, h / sh, x, y)
+                    } else {
+                        let s = if *fit_cover {
+                            (w / sw).max(h / sh)
+                        } else {
+                            (w / sw).min(h / sh)
+                        };
+                        (s, s, x + (w - sw * s) * 0.5, y + (h - sh * s) * 0.5)
+                    };
+                    let paint = PixmapPaint {
+                        opacity: opacity.clamp(0.0, 1.0),
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..PixmapPaint::default()
+                    };
+                    if let Some(clip_path) = build_rounded_rect(x, y, w, h, radius.max(0.0))
+                        && let Some(mut mask) =
+                            tiny_skia::Mask::new(pixmap.width(), pixmap.height())
+                    {
+                        mask.fill_path(
+                            &clip_path,
+                            tiny_skia::FillRule::Winding,
+                            true,
+                            Transform::identity(),
+                        );
+                        pixmap.draw_pixmap(
+                            0,
+                            0,
+                            pm.as_ref().as_ref(),
+                            &paint,
+                            Transform::from_row(sx, 0.0, 0.0, sy, ox, oy),
+                            Some(&mask),
+                        );
+                    } else {
+                        pixmap.draw_pixmap(
+                            0,
+                            0,
+                            pm.as_ref().as_ref(),
+                            &paint,
+                            Transform::from_row(sx, 0.0, 0.0, sy, ox, oy),
+                            None,
+                        );
+                    }
+                }
             }
             OverlayNode::Subtitles {
                 path,

@@ -14,6 +14,7 @@ pub(super) fn shot_cache_key(
     deps_sha256: &str,
     vars_sha256: &str,
     post_sha256: &str,
+    transition_sha256: &str,
     pass: RenderPass,
     width: u32,
     height: u32,
@@ -29,7 +30,7 @@ pub(super) fn shot_cache_key(
     encoder: &str,
 ) -> String {
     let payload = format!(
-        "v={}|scene={scene_sha256}|deps={deps_sha256}|vars={vars_sha256}|post={post_sha256}|pass={}|res={width}x{height}|fps={fps}|msaa={msaa}|guides={guides}|shadows={}|lossless={data_lossless}|depth={depth_range:?}|shot={shot_num}:{first}+{frames}|enc={encoder}",
+        "v={}|scene={scene_sha256}|deps={deps_sha256}|vars={vars_sha256}|post={post_sha256}|tr={transition_sha256}|pass={}|res={width}x{height}|fps={fps}|msaa={msaa}|guides={guides}|shadows={}|lossless={data_lossless}|depth={depth_range:?}|shot={shot_num}:{first}+{frames}|enc={encoder}",
         env!("CARGO_PKG_VERSION"),
         pass.as_str(),
         shadows.as_str(),
@@ -42,7 +43,7 @@ pub(super) fn shot_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn concat_mp4_segments(
+pub(crate) fn concat_mp4_segments(
     ffmpeg: &Path,
     ffprobe: &Path,
     segments: &[PathBuf],
@@ -51,6 +52,7 @@ pub(super) fn concat_mp4_segments(
     expected_frames: usize,
     width: u32,
     height: u32,
+    audio_wav: Option<&Path>,
 ) -> Result<crate::video::VideoProbeMeta> {
     if segments.is_empty() {
         bail!("cannot concatenate zero cached shot segments");
@@ -66,12 +68,32 @@ pub(super) fn concat_mp4_segments(
         .with_context(|| format!("failed to write concat list {}", list_path.display()))?;
 
     let tmp_out = out_path.with_extension("concat-tmp.mp4");
-    let status = Command::new(ffmpeg)
-        .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_path)
-        .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(&tmp_out)
-        .output();
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path);
+    if let Some(wav) = audio_wav {
+        let dur_sec = expected_frames as f64 / fps.max(1) as f64;
+        cmd.args(["-t", &format!("{dur_sec:.6}")])
+            .arg("-i")
+            .arg(wav)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+            ]);
+    } else {
+        cmd.args(["-c", "copy", "-movflags", "+faststart"]);
+    }
+    let status = cmd.arg(&tmp_out).output();
     let _ = std::fs::remove_file(&list_path);
 
     let out = status.with_context(|| format!("failed to spawn ffmpeg ({})", ffmpeg.display()))?;
@@ -96,6 +118,6 @@ pub(super) fn concat_mp4_segments(
         &rate,
         fps as f64,
         expected_frames,
-        false,
+        audio_wav.is_some(),
     )
 }

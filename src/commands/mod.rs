@@ -2,11 +2,13 @@
 
 mod audio_keys;
 mod basic;
+mod concat;
 mod inspect_glb;
 mod postprod;
 mod presets;
 mod render;
 mod sample;
+mod skills;
 mod templates;
 mod track;
 
@@ -27,6 +29,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::InspectGlb(args) => inspect_glb::cmd_inspect_glb(args),
         Command::Diff(args) => basic::cmd_diff(args),
         Command::Render(args) => render::cmd_render(args),
+        Command::Concat(args) => concat::cmd_concat(args),
+        Command::Skills(args) => skills::cmd_skills(args),
         Command::Postprod(args) => postprod::cmd_postprod(args),
         Command::Presets(args) => presets::cmd_presets(args),
         Command::Sample(args) => sample::cmd_sample(args),

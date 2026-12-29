@@ -201,12 +201,20 @@ impl CpuShadowMap {
         let uvd = project_light_uvd(&self.uniforms.light_vp, p_biased);
         let (u, v, z_l) = (uvd[0], uvd[1], uvd[2]);
         let inv_res = self.uniforms.params[0];
-        let o = 0.5 * inv_res;
-        let pcf = (self.sample_compare_bilinear(u - o, v - o, z_l)
-            + self.sample_compare_bilinear(u + o, v - o, z_l)
-            + self.sample_compare_bilinear(u - o, v + o, z_l)
-            + self.sample_compare_bilinear(u + o, v + o, z_l))
-            * 0.25;
+        let radius = 1.65 * inv_res;
+        let rot = {
+            let fx = (world_pos.x * 12.9898 + world_pos.z * 78.233).sin() * 43_758.545;
+            (fx - fx.floor()) * std::f32::consts::TAU
+        };
+        let mut sum = 0.0_f32;
+        for i in 0..8 {
+            let r = ((i as f32 + 0.5) / 8.0).sqrt();
+            let theta = i as f32 * 2.399_963_2 + rot;
+            let off_u = theta.cos() * r * radius;
+            let off_v = theta.sin() * r * radius;
+            sum += self.sample_compare_bilinear(u + off_u, v + off_v, z_l);
+        }
+        let pcf = sum * 0.125;
         let edge_d = u.min(1.0 - u).min(v.min(1.0 - v));
         let border = smoothstep(0.0, 0.06, edge_d);
         let z_fade = 1.0 - smoothstep(0.95, 1.0, z_l);

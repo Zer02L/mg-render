@@ -100,6 +100,7 @@ pub(crate) struct TriInput {
     pub(crate) is_ink: bool,
     pub(crate) geom_normal: Vec3,
     pub(crate) unlit_rgb: [f32; 3],
+    pub(crate) pbr_flags: u32,
 }
 
 pub(super) struct TriSetup {
@@ -201,6 +202,7 @@ pub(crate) fn rasterize_clipped_tri(
     is_ink: bool,
     geom_normal: Vec3,
     unlit_rgb: [f32; 3],
+    pbr_flags: u32,
 ) {
     let z0 = verts[0].z_view;
     let z1 = verts[1].z_view;
@@ -221,6 +223,7 @@ pub(crate) fn rasterize_clipped_tri(
                 is_ink,
                 geom_normal,
                 unlit_rgb,
+                pbr_flags,
             },
         );
         return;
@@ -240,6 +243,7 @@ pub(crate) fn rasterize_clipped_tri(
                 is_ink,
                 geom_normal,
                 unlit_rgb,
+                pbr_flags,
             },
         );
     }
@@ -256,6 +260,7 @@ pub(crate) fn rasterize_clipped_tri(
                 is_ink,
                 geom_normal,
                 unlit_rgb,
+                pbr_flags,
             },
         );
     }
@@ -365,6 +370,7 @@ pub(crate) fn rasterize_screen_tri(
                 draw_grid,
                 tri.geom_normal,
                 tri.unlit_rgb,
+                tri.pbr_flags,
             );
         }
     }

@@ -246,6 +246,51 @@ pub(crate) fn parse_model_opts_with_extra(
                     }
                 };
             }
+            "material" => {
+                let mt = match v {
+                    Value::Table(t) => t,
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:model `material` must be a table { roughness, metallic, ao, emissive }",
+                        ));
+                    }
+                };
+                let mut mat = crate::scene::PbrMaterial::default();
+                if let Some(r) = mt.get::<Option<f32>>("roughness")? {
+                    mat.roughness = r;
+                }
+                if let Some(m) = mt.get::<Option<f32>>("metallic")? {
+                    mat.metallic = m;
+                }
+                if let Some(a) = mt.get::<Option<f32>>("ao")? {
+                    mat.ao = a;
+                }
+                if let Some(e) = mt.get::<Option<f32>>("emissive")? {
+                    mat.emissive = e;
+                }
+                opts.material = Some(mat);
+            }
+            "anim" => {
+                opts.anim = match v {
+                    Value::String(s) => Some(s.to_str()?.to_string()),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:model `anim` must be an animation clip name string",
+                        ));
+                    }
+                };
+            }
+            "time" => {
+                opts.time = match v {
+                    Value::Number(n) if n.is_finite() => Some(n),
+                    Value::Integer(i) => Some(i as f64),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "scene:model `time` must be a finite number (seconds)",
+                        ));
+                    }
+                };
+            }
             other if extra_ignored.contains(&other) => {}
             other => {
                 return Err(mlua::Error::runtime(format!(

@@ -72,6 +72,7 @@ impl SceneData {
             group: self.group,
             override_color: true,
             cast_shadow: true,
+            pbr_flags: 0,
         })
     }
 
@@ -282,6 +283,53 @@ impl SceneData {
         pos: Vec3,
         opts: &ModelOpts,
     ) -> Result<()> {
+        if opts.anim.is_some() || opts.time.is_some() {
+            let t = opts.time.unwrap_or(0.0);
+            let (tris, aabb_min, aabb_max) =
+                assets.load_glb_animated(rel_path, opts.anim.as_deref(), t)?;
+            let dims = aabb_max - aabb_min;
+            let base_scale = if let Some(h) = opts.height {
+                if dims.y > 1e-6 { h / dims.y } else { 1.0 }
+            } else if let Some(w) = opts.width {
+                if dims.x > 1e-6 { w / dims.x } else { 1.0 }
+            } else if let Some(d) = opts.depth {
+                if dims.z > 1e-6 { d / dims.z } else { 1.0 }
+            } else {
+                1.0
+            };
+            let scale_vec = opts.scale * base_scale;
+            let pivot = match opts.anchor {
+                crate::assets::ModelAnchor::BottomCenter => Vec3::new(
+                    (aabb_min.x + aabb_max.x) * 0.5,
+                    aabb_min.y,
+                    (aabb_min.z + aabb_max.z) * 0.5,
+                ),
+                crate::assets::ModelAnchor::Center => (aabb_min + aabb_max) * 0.5,
+                crate::assets::ModelAnchor::TopCenter => Vec3::new(
+                    (aabb_min.x + aabb_max.x) * 0.5,
+                    aabb_max.y,
+                    (aabb_min.z + aabb_max.z) * 0.5,
+                ),
+                crate::assets::ModelAnchor::Origin => Vec3::ZERO,
+            };
+            let placed = frame.at(pos, opts.rot);
+            let model_mat = Mat4::from_translation(placed.origin)
+                * Mat4::from_mat3(placed.basis * Mat3::from_diagonal(scale_vec))
+                * Mat4::from_translation(-pivot);
+            let prev_group = self.group;
+            if let Some(g) = opts.group {
+                self.group = g;
+            }
+            for mt in tris {
+                let wa = model_mat.transform_point3(Vec3::from_array(mt.a));
+                let wb = model_mat.transform_point3(Vec3::from_array(mt.b));
+                let wc = model_mat.transform_point3(Vec3::from_array(mt.c));
+                let col = opts.color.unwrap_or(mt.color);
+                self.tri(wa, wb, wc, col)?;
+            }
+            self.group = prev_group;
+            return Ok(());
+        }
         // Always load/validate so invalid paths or Draco files fail fast even on --pass clean.
         let mesh = assets.get_or_load_glb(rel_path)?;
         self.push_mesh_instance(mesh, rel_path, frame, pos, opts)

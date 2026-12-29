@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::buffer::Source as BufferSource;
 use gltf::mesh::Mode as PrimMode;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, encode_oct_normal, ink, normal_matrix};
 
@@ -252,10 +253,240 @@ fn draco_error(display_path: &str) -> anyhow::Error {
     )
 }
 
+#[derive(Clone, Debug)]
+struct DecodedPng {
+    width: usize,
+    height: usize,
+    rgb: Vec<[f32; 3]>,
+}
+
+impl DecodedPng {
+    #[inline]
+    fn sample_repeat(&self, u: f32, v: f32) -> [f32; 3] {
+        let uu = u.rem_euclid(1.0);
+        let vv = v.rem_euclid(1.0);
+        let x = ((uu * self.width as f32).floor() as usize).min(self.width - 1);
+        let y = ((vv * self.height as f32).floor() as usize).min(self.height - 1);
+        self.rgb[y * self.width + x]
+    }
+}
+
+fn decode_png_linear_rgb(bytes: &[u8]) -> Option<DecodedPng> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_TEXTURE_DIM
+        || info.height > MAX_TEXTURE_DIM
+    {
+        return None;
+    }
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > MAX_TEXTURE_DECODED_BYTES {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_size];
+    let frame_info = reader.next_frame(&mut raw).ok()?;
+    raw.truncate(frame_info.buffer_size());
+
+    let w = frame_info.width as usize;
+    let h = frame_info.height as usize;
+    let mut rgb = Vec::with_capacity(w * h);
+    match frame_info.color_type {
+        png::ColorType::Rgba => {
+            for px in raw.as_chunks::<4>().0 {
+                rgb.push([
+                    srgb_u8_to_linear(px[0]),
+                    srgb_u8_to_linear(px[1]),
+                    srgb_u8_to_linear(px[2]),
+                ]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in raw.as_chunks::<3>().0 {
+                rgb.push([
+                    srgb_u8_to_linear(px[0]),
+                    srgb_u8_to_linear(px[1]),
+                    srgb_u8_to_linear(px[2]),
+                ]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.as_chunks::<2>().0 {
+                let g = srgb_u8_to_linear(px[0]);
+                rgb.push([g, g, g]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &px in &raw {
+                let g = srgb_u8_to_linear(px);
+                rgb.push([g, g, g]);
+            }
+        }
+        _ => return None,
+    }
+    if rgb.len() != w * h || rgb.is_empty() {
+        return None;
+    }
+    Some(DecodedPng {
+        width: w,
+        height: h,
+        rgb,
+    })
+}
+
+fn image_decoded_png<'s>(
+    img: &gltf::Image<'_>,
+    get_buffer: &dyn Fn(usize) -> Option<&'s [u8]>,
+    cache: &mut HashMap<usize, Option<Arc<DecodedPng>>>,
+) -> Option<Arc<DecodedPng>> {
+    let idx = img.index();
+    if let Some(cached) = cache.get(&idx) {
+        return cached.clone();
+    }
+    let computed = match img.source() {
+        gltf::image::Source::View { view, mime_type } => {
+            let is_png = mime_type.eq_ignore_ascii_case("image/png") || mime_type.is_empty();
+            if !is_png {
+                None
+            } else if let Some(buf) = get_buffer(view.buffer().index()) {
+                let start = view.offset();
+                let end = start.checked_add(view.length())?;
+                buf.get(start..end).and_then(decode_png_linear_rgb)
+            } else {
+                None
+            }
+        }
+        gltf::image::Source::Uri { uri, mime_type } => {
+            if uri.starts_with("data:")
+                && mime_type.is_none_or(|m| m.eq_ignore_ascii_case("image/png"))
+                && uri.starts_with("data:image/png;")
+            {
+                decode_data_uri(uri)
+                    .ok()
+                    .and_then(|bytes| decode_png_linear_rgb(&bytes))
+            } else {
+                None
+            }
+        }
+    }
+    .map(Arc::new);
+    cache.insert(idx, computed.clone());
+    computed
+}
+
+type AnimTrsOverride = (Option<Vec3>, Option<Quat>, Option<Vec3>);
+
+fn eval_animation_trs<'s>(
+    doc: &gltf::Document,
+    anim_name: Option<&str>,
+    time_sec: f64,
+    get_buffer: &dyn Fn(usize) -> Option<&'s [u8]>,
+) -> HashMap<usize, AnimTrsOverride> {
+    let mut out: HashMap<usize, AnimTrsOverride> = HashMap::new();
+    let anim = match anim_name {
+        Some(name) => doc
+            .animations()
+            .find(|a| a.name().is_some_and(|n| n.eq_ignore_ascii_case(name))),
+        None => doc.animations().next(),
+    };
+    let Some(anim) = anim else {
+        return out;
+    };
+
+    // Determine clip duration across all channels for stateless looping (`O(1)` seek).
+    let mut max_t = 0.0_f32;
+    for ch in anim.channels() {
+        let reader = ch.reader(|b| get_buffer(b.index()));
+        if let Some(inputs) = reader.read_inputs()
+            && let Some(last) = inputs.last()
+            && last.is_finite()
+        {
+            max_t = max_t.max(last);
+        }
+    }
+    let t = if max_t > 1e-6 {
+        (time_sec as f32).rem_euclid(max_t)
+    } else {
+        0.0
+    };
+
+    for ch in anim.channels() {
+        let node_idx = ch.target().node().index();
+        let reader = ch.reader(|b| get_buffer(b.index()));
+        let Some(inputs_iter) = reader.read_inputs() else {
+            continue;
+        };
+        let keys: Vec<f32> = inputs_iter.collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let Some(outputs) = reader.read_outputs() else {
+            continue;
+        };
+        let interp = ch.sampler().interpolation();
+        let is_cubic = interp == gltf::animation::Interpolation::CubicSpline;
+        let is_step = interp == gltf::animation::Interpolation::Step;
+
+        let idx1 = keys.partition_point(|&k| k <= t);
+        let (i0, i1, alpha) = if idx1 == 0 {
+            (0, 0, 0.0)
+        } else if idx1 >= keys.len() {
+            (keys.len() - 1, keys.len() - 1, 0.0)
+        } else {
+            let k0 = keys[idx1 - 1];
+            let k1 = keys[idx1];
+            let a = if is_step || (k1 - k0).abs() < 1e-6 {
+                0.0
+            } else {
+                ((t - k0) / (k1 - k0)).clamp(0.0, 1.0)
+            };
+            (idx1 - 1, idx1, a)
+        };
+        let stride = if is_cubic { 3 } else { 1 };
+        let off = if is_cubic { 1 } else { 0 };
+        let entry = out.entry(node_idx).or_insert((None, None, None));
+        match outputs {
+            gltf::animation::util::ReadOutputs::Translations(it) => {
+                let vals: Vec<[f32; 3]> = it.collect();
+                if let (Some(&a), Some(&b)) =
+                    (vals.get(i0 * stride + off), vals.get(i1 * stride + off))
+                {
+                    entry.0 = Some(Vec3::from_array(a).lerp(Vec3::from_array(b), alpha));
+                }
+            }
+            gltf::animation::util::ReadOutputs::Rotations(it) => {
+                let vals: Vec<[f32; 4]> = it.into_f32().collect();
+                if let (Some(&a), Some(&b)) =
+                    (vals.get(i0 * stride + off), vals.get(i1 * stride + off))
+                {
+                    let qa = Quat::from_xyzw(a[0], a[1], a[2], a[3]).normalize();
+                    let qb = Quat::from_xyzw(b[0], b[1], b[2], b[3]).normalize();
+                    entry.1 = Some(qa.slerp(qb, alpha));
+                }
+            }
+            gltf::animation::util::ReadOutputs::Scales(it) => {
+                let vals: Vec<[f32; 3]> = it.collect();
+                if let (Some(&a), Some(&b)) =
+                    (vals.get(i0 * stride + off), vals.get(i1 * stride + off))
+                {
+                    entry.2 = Some(Vec3::from_array(a).lerp(Vec3::from_array(b), alpha));
+                }
+            }
+            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
+        }
+    }
+    out
+}
+
 struct GlbBuildState {
     triangles: Vec<MeshTriangle>,
     visited_nodes: Vec<bool>,
     image_avg_cache: HashMap<usize, Option<[f32; 3]>>,
+    image_tex_cache: HashMap<usize, Option<Arc<DecodedPng>>>,
+    anim_trs: HashMap<usize, AnimTrsOverride>,
     node_count: usize,
     primitive_count: usize,
     vertex_count: usize,
@@ -265,6 +496,24 @@ struct GlbBuildState {
 }
 
 pub(crate) fn parse_glb_file(canon_path: &Path, display_path: &str) -> Result<ParsedGlb> {
+    parse_glb_file_impl(canon_path, display_path, None, None)
+}
+
+pub(crate) fn parse_glb_file_at_time(
+    canon_path: &Path,
+    display_path: &str,
+    anim_name: Option<&str>,
+    time_sec: f64,
+) -> Result<ParsedGlb> {
+    parse_glb_file_impl(canon_path, display_path, anim_name, Some(time_sec))
+}
+
+fn parse_glb_file_impl(
+    canon_path: &Path,
+    display_path: &str,
+    anim_name: Option<&str>,
+    time_sec: Option<f64>,
+) -> Result<ParsedGlb> {
     let file_meta = std::fs::metadata(canon_path)
         .with_context(|| format!("failed to stat GLB file {display_path}"))?;
     let file_size_bytes = file_meta.len();
@@ -331,10 +580,17 @@ pub(crate) fn parse_glb_file(canon_path: &Path, display_path: &str) -> Result<Pa
         }
     };
 
+    let anim_trs = match time_sec {
+        Some(t) => eval_animation_trs(doc, anim_name, t, &get_buffer),
+        None => HashMap::new(),
+    };
+
     let mut state = GlbBuildState {
         triangles: Vec::new(),
         visited_nodes: vec![false; doc.nodes().len()],
         image_avg_cache: HashMap::new(),
+        image_tex_cache: HashMap::new(),
+        anim_trs,
         node_count: 0,
         primitive_count: 0,
         vertex_count: 0,
@@ -397,6 +653,14 @@ pub(crate) fn parse_glb_file(canon_path: &Path, display_path: &str) -> Result<Pa
                 .unwrap_or_else(|| format!("mesh_{}", m.index()))
         })
         .collect();
+    let animations: Vec<String> = doc
+        .animations()
+        .map(|a| {
+            a.name()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("anim_{}", a.index()))
+        })
+        .collect();
 
     let meta = GlbMeta {
         path: display_path.to_string(),
@@ -414,6 +678,8 @@ pub(crate) fn parse_glb_file(canon_path: &Path, display_path: &str) -> Result<Pa
         dimensions: dimensions.to_array(),
         center: center.to_array(),
         mesh_names,
+        animation_count: animations.len(),
+        animations,
     };
 
     Ok(ParsedGlb {
@@ -453,7 +719,15 @@ fn visit_node<'s>(
             "{display_path}: glTF node visit count exceeds MAX_GLTF_NODE_VISITS ({MAX_GLTF_NODE_VISITS})"
         );
     }
-    let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+    let local = if let Some(&(ot, or, os)) = state.anim_trs.get(&node.index()) {
+        let (rt, rr, rs) = node.transform().decomposed();
+        let t = ot.unwrap_or_else(|| Vec3::from_array(rt));
+        let r = or.unwrap_or_else(|| Quat::from_xyzw(rr[0], rr[1], rr[2], rr[3]));
+        let s = os.unwrap_or_else(|| Vec3::from_array(rs));
+        Mat4::from_scale_rotation_translation(s, r, t)
+    } else {
+        Mat4::from_cols_array_2d(&node.transform().matrix())
+    };
     if !local.is_finite() {
         bail!(
             "{display_path}: node {} has non-finite transform matrix",
@@ -479,6 +753,9 @@ fn visit_node<'s>(
 struct PrimAttributes {
     positions: Vec<Vec3>,
     normals: Option<Vec<Vec3>>,
+    texcoords: Option<Vec<[f32; 2]>>,
+    base_tex: Option<Arc<DecodedPng>>,
+    base_factor_rgb: [f32; 3],
     vert_colors: Option<Vec<[f32; 3]>>,
     base_linear: [f32; 3],
     prim_color: u32,
@@ -559,15 +836,30 @@ fn read_prim_attributes<'s>(
         let cs: Vec<[f32; 3]> = c.into_rgb_f32().collect();
         (cs.len() == positions.len()).then_some(cs)
     });
+    let texcoords: Option<Vec<[f32; 2]>> = reader.read_tex_coords(0).and_then(|tc| {
+        let ts: Vec<[f32; 2]> = tc.into_f32().collect();
+        (ts.len() == positions.len()).then_some(ts)
+    });
 
     let mat = prim.material();
     let has_mat = mat.index().is_some();
     let pbr = mat.pbr_metallic_roughness();
     let base_factor = pbr.base_color_factor();
-    let mut base_linear = [base_factor[0], base_factor[1], base_factor[2]];
+    let base_factor_rgb = [base_factor[0], base_factor[1], base_factor[2]];
+    let mut base_linear = base_factor_rgb;
     let is_white_factor = base_factor[0] > 0.99 && base_factor[1] > 0.99 && base_factor[2] > 0.99;
+    let base_tex = if let (Some(_), Some(tex_info)) = (&texcoords, pbr.base_color_texture()) {
+        image_decoded_png(
+            &tex_info.texture().source(),
+            get_buffer,
+            &mut state.image_tex_cache,
+        )
+    } else {
+        None
+    };
     let mut used_tex_avg = false;
-    if is_white_factor
+    if base_tex.is_none()
+        && is_white_factor
         && let Some(tex_info) = pbr.base_color_texture()
         && let Some(avg) = image_linear_avg(
             &tex_info.texture().source(),
@@ -588,7 +880,7 @@ fn read_prim_attributes<'s>(
     let prim_color = if max_emissive > 0.5 {
         base_linear = emissive;
         ink(pack_linear_rgb(emissive))
-    } else if !has_mat && !used_tex_avg && vert_colors.is_none() {
+    } else if !has_mat && !used_tex_avg && base_tex.is_none() && vert_colors.is_none() {
         DEFAULT_GLB_COLOR_HEX
     } else {
         pack_linear_rgb(base_linear)
@@ -603,6 +895,9 @@ fn read_prim_attributes<'s>(
     Ok(Some(PrimAttributes {
         positions,
         normals,
+        texcoords,
+        base_tex,
+        base_factor_rgb,
         vert_colors,
         base_linear,
         prim_color,
@@ -644,7 +939,30 @@ fn emit_triangle(
     if !n_len.is_finite() || n_len < 1e-12 {
         return Ok(());
     }
-    let tri_color = if let Some(ref vc) = attrs.vert_colors {
+    let tri_color = if let (Some(tex), Some(uvs)) = (&attrs.base_tex, &attrs.texcoords) {
+        let u = (uvs[i0 as usize][0] + uvs[i1 as usize][0] + uvs[i2 as usize][0]) / 3.0;
+        let v = (uvs[i0 as usize][1] + uvs[i1 as usize][1] + uvs[i2 as usize][1]) / 3.0;
+        let tc = tex.sample_repeat(u, v);
+        let mut lin = [
+            tc[0] * attrs.base_factor_rgb[0],
+            tc[1] * attrs.base_factor_rgb[1],
+            tc[2] * attrs.base_factor_rgb[2],
+        ];
+        if let Some(ref vc) = attrs.vert_colors {
+            let c0 = vc[i0 as usize];
+            let c1 = vc[i1 as usize];
+            let c2 = vc[i2 as usize];
+            lin[0] *= (c0[0] + c1[0] + c2[0]) / 3.0;
+            lin[1] *= (c0[1] + c1[1] + c2[1]) / 3.0;
+            lin[2] *= (c0[2] + c1[2] + c2[2]) / 3.0;
+        }
+        let packed = pack_linear_rgb(lin);
+        if attrs.prim_color >= ink(0) {
+            ink(packed)
+        } else {
+            packed
+        }
+    } else if let Some(ref vc) = attrs.vert_colors {
         let c0 = vc[i0 as usize];
         let c1 = vc[i1 as usize];
         let c2 = vc[i2 as usize];

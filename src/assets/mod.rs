@@ -81,6 +81,9 @@ pub struct ModelOpts {
     pub tint: Option<u32>,
     pub color: Option<u32>,
     pub shadows: Option<bool>,
+    pub material: Option<crate::scene::PbrMaterial>,
+    pub anim: Option<String>,
+    pub time: Option<f64>,
 }
 
 impl Default for ModelOpts {
@@ -96,6 +99,9 @@ impl Default for ModelOpts {
             tint: None,
             color: None,
             shadows: None,
+            material: None,
+            anim: None,
+            time: None,
         }
     }
 }
@@ -117,6 +123,8 @@ pub struct GlbMeta {
     pub dimensions: [f32; 3],
     pub center: [f32; 3],
     pub mesh_names: Vec<String>,
+    pub animation_count: usize,
+    pub animations: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +177,16 @@ impl LocalAssetCache {
             primitives: HashMap::new(),
             models: HashMap::new(),
         }
+    }
+
+    pub fn load_glb_animated(
+        &self,
+        rel_path: &str,
+        anim_name: Option<&str>,
+        time_sec: f64,
+    ) -> Result<(Vec<MeshTriangle>, Vec3, Vec3)> {
+        self.registry
+            .load_glb_animated(rel_path, anim_name, time_sec)
     }
 
     pub fn get_or_create_primitive(&mut self, key: PrimitiveKey) -> Result<MeshHandle> {
@@ -442,6 +460,18 @@ impl AssetRegistry {
         Ok(mesh)
     }
 
+    pub fn load_glb_animated(
+        &self,
+        rel_path: &str,
+        anim_name: Option<&str>,
+        time_sec: f64,
+    ) -> Result<(Vec<MeshTriangle>, Vec3, Vec3)> {
+        let canon = self.resolve_sandboxed_glb_path(rel_path)?;
+        let parsed = glb::parse_glb_file_at_time(&canon, rel_path, anim_name, time_sec)?;
+        self.record_dependency_file(&canon);
+        Ok((parsed.triangles, parsed.aabb_min, parsed.aabb_max))
+    }
+
     pub fn load_glb_direct(&self, path: &Path) -> Result<Arc<RetainedMesh>> {
         if !path.is_file() {
             bail!("GLB file not found: {}", path.display());
@@ -478,6 +508,10 @@ impl AssetRegistry {
 
     pub fn resolve_sandboxed_luau_path(&self, rel_path: &str) -> Result<PathBuf> {
         self.resolve_sandboxed_path(rel_path, "luau", "include")
+    }
+
+    pub fn resolve_sandboxed_wgsl_path(&self, rel_path: &str) -> Result<PathBuf> {
+        self.resolve_sandboxed_path(rel_path, "wgsl", "transition.shader")
     }
 
     fn resolve_sandboxed_glb_path(&self, rel_path: &str) -> Result<PathBuf> {

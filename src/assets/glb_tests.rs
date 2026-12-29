@@ -517,3 +517,123 @@ fn emissive_sets_ink_flag_and_png_texture_sets_avg_color() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn uv_sampled_png_texture_and_stateless_trs_animation() {
+    let dir = std::env::temp_dir().join(format!("mg-render-glb-p22-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 2x1 RGB PNG: left pixel red (255,0,0), right pixel blue (0,0,255).
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 0, 0, 255]).unwrap();
+    }
+
+    // Two triangles: tri 0 has UVs around u=0.2 (red), tri 1 has UVs around u=0.8 (blue).
+    let positions: [[f32; 3]; 6] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+    ];
+    let uvs: [[f32; 2]; 6] = [
+        [0.1, 0.5],
+        [0.3, 0.5],
+        [0.2, 0.5],
+        [0.7, 0.5],
+        [0.9, 0.5],
+        [0.8, 0.5],
+    ];
+    let times: [f32; 2] = [0.0, 1.0];
+    let trans: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let uv_off = bin.len();
+    for uv in uvs {
+        for v in uv {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let t_off = bin.len();
+    for t in times {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    let tr_off = bin.len();
+    for tr in trans {
+        for v in tr {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_bytes);
+
+    let glb = build_glb(
+        serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 6 * 12 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 6 * 8 },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": tr_off, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": png_bytes.len() }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3", "min": [0, 0, 0], "max": [3, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [1.0] },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3" }
+            ],
+            "images": [{ "bufferView": 4, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 0 }] }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0,
+            "animations": [{
+                "name": "slide",
+                "samplers": [{ "input": 2, "interpolation": "LINEAR", "output": 3 }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
+            }]
+        }),
+        bin,
+    );
+    let path = dir.join("uv_anim.glb");
+    std::fs::write(&path, glb).unwrap();
+
+    let reg = AssetRegistry::new(dir.clone(), None);
+    let mesh = reg.get_or_load_glb("uv_anim.glb").unwrap();
+    let meta = mesh.meta.as_ref().unwrap();
+    assert_eq!(meta.animation_count, 1);
+    assert_eq!(meta.animations, vec!["slide".to_string()]);
+    {
+        let inner = reg.read();
+        let t0 = inner.all_triangles[mesh.tri_offset as usize];
+        let t1 = inner.all_triangles[mesh.tri_offset as usize + 1];
+        assert_eq!(t0.color, 0x00ff_0000, "UV left tri should sample red");
+        assert_eq!(t1.color, 0x0000_00ff, "UV right tri should sample blue");
+    }
+
+    let (tris_0, _, _) = reg
+        .load_glb_animated("uv_anim.glb", Some("slide"), 0.0)
+        .unwrap();
+    let (tris_mid, _, _) = reg
+        .load_glb_animated("uv_anim.glb", Some("slide"), 0.5)
+        .unwrap();
+    assert!((tris_0[0].a[0] - 0.0).abs() < 1e-4);
+    assert!((tris_mid[0].a[0] - 2.0).abs() < 1e-4);
+    let _ = std::fs::remove_dir_all(&dir);
+}

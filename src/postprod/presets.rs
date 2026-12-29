@@ -24,6 +24,18 @@ pub struct PostPreset {
     pub passes: &'static [PresetPass],
 }
 
+impl PostPreset {
+    /// Returns `true` when any pass samples G-buffer bindings (`depth_tex`, `normal_tex`, `matte_tex`),
+    /// which are only available in `mg-render render --post-preset` (direct VRAM handoff).
+    pub fn requires_gbuffer(&self) -> bool {
+        self.passes.iter().any(|pass| {
+            pass.wgsl.contains("depth_tex")
+                || pass.wgsl.contains("normal_tex")
+                || pass.wgsl.contains("matte_tex")
+        })
+    }
+}
+
 const PRINT_HALO_H: &str = include_str!("../shader/presets/print_halo_h.wgsl");
 const PRINT_HALO_V: &str = include_str!("../shader/presets/print_halo_v.wgsl");
 const PRINT_FINISH: &str = include_str!("../shader/presets/print_finish.wgsl");
@@ -715,6 +727,22 @@ mod tests {
         let rec = search_presets(Some("headlights recolor"), None, None);
         assert_eq!(rec.first().map(|p| p.name), Some("selective-recolor"));
         assert!(find_preset("selective-recolor").unwrap().consumes_mask);
+
+        let gbuf: Vec<&str> = all_presets()
+            .iter()
+            .filter(|p| p.requires_gbuffer())
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(
+            gbuf,
+            vec![
+                "gtao",
+                "ssr",
+                "sdf-raymarch",
+                "volumetric-fog",
+                "soft-smoke"
+            ]
+        );
 
         assert!(find_preset("FILM_PRINT").is_some());
     }

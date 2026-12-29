@@ -1258,6 +1258,11 @@ fn parse_shot_transition(
         );
     }
     let shader: Option<String> = tr_tbl.get("shader")?;
+    if kind == TransitionKind::Wgsl && shader.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        bail!(
+            "{scene_name}: shot #{shot_num} transition type \"wgsl\" requires a relative `shader = \"path.wgsl\"` field"
+        );
+    }
     Ok(Some(TransitionSpec {
         kind,
         frames: frames_raw as usize,

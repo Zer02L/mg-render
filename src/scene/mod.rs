@@ -24,10 +24,10 @@ pub use shadow::{
 pub use transition::{TransitionKind, TransitionSpec, blend_transition_rgba};
 pub use types::{
     AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INST_FLAG_CAST_SHADOW,
-    INST_FLAG_OVERRIDE_COLOR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES, MAX_INSTANCES,
-    MESH_TRI_SMOOTH_NORMAL, MannequinSpec, MeshId, MeshTriangle, RenderPass, SceneInstance,
-    ShadowMode, ShadowUniforms, Triangle, TubeSpec, decode_oct_normal, encode_oct_normal, group,
-    normal_matrix,
+    INST_FLAG_OVERRIDE_COLOR, INST_FLAG_PBR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES,
+    MAX_INSTANCES, MESH_TRI_SMOOTH_NORMAL, MannequinSpec, MeshId, MeshTriangle, PbrMaterial,
+    RenderPass, SceneInstance, ShadowMode, ShadowUniforms, Triangle, TubeSpec, decode_oct_normal,
+    encode_oct_normal, group, normal_matrix,
 };
 
 #[derive(Debug)]
@@ -142,7 +142,7 @@ impl SceneData {
             INST_FLAG_CAST_SHADOW
         } else {
             0
-        });
+        }) | spec.pbr_flags;
         self.instances.push(SceneInstance {
             mesh_id: spec.mesh_id,
             tri_count: spec.tri_count,
@@ -249,6 +249,10 @@ impl SceneData {
             group,
             override_color,
             cast_shadow,
+            pbr_flags: opts
+                .material
+                .map(crate::scene::PbrMaterial::pack_instance_flags)
+                .unwrap_or(0),
         })
     }
 

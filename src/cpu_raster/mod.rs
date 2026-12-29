@@ -250,6 +250,7 @@ impl CpuRasterizer {
                 is_ink,
                 n,
                 unlit,
+                0,
             );
         }
 
@@ -365,6 +366,7 @@ impl CpuRasterizer {
                         is_ink,
                         fn_vec,
                         base_col,
+                        inst.data.flags & (crate::scene::INST_FLAG_PBR | 0xFFFF_0000),
                     );
                 }
             }
@@ -643,6 +645,7 @@ fn try_rasterize_shadow_tri(
             is_ink: ctx.ground_is_ink,
             geom_normal: Vec3::Y,
             unlit_rgb: ctx.ground_rgb,
+            pbr_flags: 0,
         },
     );
 }

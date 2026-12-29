@@ -240,8 +240,14 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     }
     let wipe_mode = args.wipe.as_deref().map(WipeMode::parse).transpose()?;
 
-    if !args.input.is_file() {
-        bail!("input file not found: {}", args.input.display());
+    if !args.generate && args.input.is_none() {
+        bail!("provide an input video/PNG path or pass --generate");
+    }
+    if let Some(ref inp) = args.input
+        && !args.generate
+        && !inp.is_file()
+    {
+        bail!("input file not found: {}", inp.display());
     }
     if let Some(ref mp) = args.mask
         && !mp.is_file()
@@ -326,11 +332,20 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     };
     let (pass_specs, shader_paths, shader_sha256s) =
         load_pass_specs(&args, preset_opt, total_passes)?;
-    let input_sha256 = sha256_file(&args.input)?;
+    let input_path = args.input.clone();
+    let input_sha256 = if args.generate {
+        sha256_bytes(b"generate:blank-canvas")
+    } else {
+        sha256_file(input_path.as_deref().unwrap())?
+    };
     let mut params = load_params(preset_opt, args.params.as_deref(), use_shader_show_mask)?;
 
     let meta_base = PostprodMeta {
-        input: args.input.display().to_string(),
+        input: if args.generate {
+            "generate://blank".to_string()
+        } else {
+            input_path.as_deref().unwrap().display().to_string()
+        },
         input_sha256,
         preset: preset_opt.map(|p| p.name.to_string()),
         mask: args.mask.as_ref().map(|p| p.display().to_string()),
@@ -349,14 +364,24 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         started,
     };
 
-    let input_stem = args
-        .input
+    if args.generate {
+        return run_generate_mode(
+            &args,
+            meta_base,
+            &pass_specs,
+            &extras,
+            &mut params,
+            wipe_mode,
+        );
+    }
+    let input_ref = input_path.as_deref().unwrap();
+    let input_stem = input_ref
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("post");
     let mask_is_png = args.mask.as_deref().is_some_and(is_png_path);
 
-    if is_png_path(&args.input) {
+    if is_png_path(input_ref) {
         if let Some(ref mp) = args.mask
             && !is_png_path(mp)
         {
@@ -365,7 +390,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
                 mp.display()
             );
         }
-        let (src_w, src_h, src_rgba) = read_png_rgba(&args.input)?;
+        let (src_w, src_h, src_rgba) = read_png_rgba(input_ref)?;
         let (width, height) =
             resolve_post_dims(src_w, src_h, args.width, args.height, args.draft, false);
         validate_resolution(width, height, false)?;
@@ -416,9 +441,11 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         emit_report(&report, args.json);
         return Ok(());
     }
+    let mut args = args;
+    args.input = Some(input_ref.to_path_buf());
 
     let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
-    let meta = probe_input_video(&ffprobe, &args.input)?;
+    let meta = probe_input_video(&ffprobe, input_ref)?;
     let crop = parse_post_crop(
         meta.width,
         meta.height,
@@ -447,7 +474,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         check_no_overwrite(&[out_path.as_path()], args.force)?;
         let mut rgba = decode_single_frame(
             &ffmpeg,
-            &args.input,
+            input_ref,
             still_frame,
             width,
             height,
@@ -615,7 +642,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     } else {
         let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
         let audio_source = copy_audio.then(|| AudioPassthrough {
-            source_path: args.input.clone(),
+            source_path: input_ref.to_path_buf(),
             start_sec: (start_frame > 0).then_some(start_frame as f64 / meta.fps),
             duration_sec: Some(count as f64 / meta.fps),
         });
@@ -663,7 +690,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
 
     let mut reader = VideoReader::spawn(
         &ffmpeg,
-        &args.input,
+        input_ref,
         &VideoReaderConfig {
             width,
             height,
@@ -792,4 +819,199 @@ fn parse_post_crop(
     let cx = ((sw - cw) / 2) as u32;
     let cy = ((sh - ch) / 2) as u32;
     Ok(Some([cx, cy, cw as u32, ch as u32]))
+}
+
+fn run_generate_mode(
+    args: &PostprodArgs,
+    meta_base: PostprodMeta,
+    pass_specs: &[PostPassSpec],
+    extras: &PostprodExtras,
+    params: &mut PostParams,
+    wipe_mode: Option<WipeMode>,
+) -> Result<()> {
+    let width = args.width.unwrap_or(960);
+    let height = args.height.unwrap_or(540);
+    let fps = args.fps;
+    if !fps.is_finite() || !(1.0..=240.0).contains(&fps) {
+        bail!("--fps must be finite and in 1..=240 (got {fps})");
+    }
+    let for_video = args.still.is_none() && !args.no_video;
+    validate_resolution(width, height, for_video)?;
+
+    let frames = args.frames.unwrap_or(96);
+    if frames == 0 {
+        bail!("--frames must be >= 1 for --generate");
+    }
+    let start_frame = args.start.unwrap_or(0);
+    let duration_s = (start_frame + frames) as f64 / fps;
+    let blank_rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+
+    if let Some(still_idx) = args.still {
+        let out_path = args
+            .out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("renders").join(format!("gen-f{still_idx:04}.png")));
+        check_no_overwrite(&[out_path.as_path()], args.force)?;
+        let (adapter, zero_copy) = render_single_frame_png(
+            &out_path,
+            width,
+            height,
+            args.software,
+            pass_specs,
+            extras,
+            params,
+            &blank_rgba,
+            still_idx,
+            fps,
+            duration_s,
+            wipe_mode,
+        )?;
+        let report = meta_base.build_report(
+            width,
+            height,
+            fps,
+            still_idx,
+            1,
+            zero_copy,
+            adapter,
+            RunOutcome {
+                still_path: Some(out_path.display().to_string()),
+                ..Default::default()
+            },
+        );
+        emit_report(&report, args.json);
+        return Ok(());
+    }
+
+    let out_mp4 = args
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("renders").join("generated.mp4"));
+    let sheet_path = sidecar_path(&out_mp4, "sheet.png");
+    let manifest_path = sidecar_path(&out_mp4, "json");
+    let want_sheet = args.contact_sheet || args.draft;
+    let mut guarded = vec![manifest_path.as_path()];
+    if !args.no_video {
+        guarded.push(out_mp4.as_path());
+    }
+    if want_sheet {
+        guarded.push(sheet_path.as_path());
+    }
+    check_no_overwrite(&guarded, args.force)?;
+
+    let prefer_nv12 = !args.no_video && width.is_multiple_of(2) && height.is_multiple_of(2);
+    let mut renderer = PostprodRenderer::new(
+        width,
+        height,
+        args.software,
+        pass_specs,
+        extras,
+        prefer_nv12,
+    )?;
+    params.bake(fps);
+    let adapter = renderer.adapter_info().clone();
+    let zero_copy = renderer.is_zero_copy_readback();
+    let pixel_format = renderer.pixel_format();
+
+    let writer = if args.no_video {
+        None
+    } else {
+        let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+        let video_cfg = VideoConfig {
+            width,
+            height,
+            fps: fps.round().max(1.0) as u32,
+            fps_rate: None,
+            frame_count: frames,
+            draft: args.draft,
+            concurrent_writers: 1,
+            pixel_format,
+            lossless_data: false,
+            audio_source: None,
+        };
+        Some(VideoWriter::spawn(&out_mp4, &video_cfg, &resolved_enc)?)
+    };
+    let encoder = writer.as_ref().map(|w| w.encoder().to_string());
+    let sheet = want_sheet.then(|| {
+        ContactSheetCollector::new(
+            start_frame,
+            frames,
+            &[(start_frame, start_frame + frames)],
+            SheetMode::Uniform,
+            width,
+            height,
+        )
+    });
+    let frame_bytes = pixel_format.frame_bytes(width, height);
+    let mut shot_names = HashMap::new();
+    shot_names.insert(1usize, "generate".to_string());
+    let audit = Some(TemporalAuditor::new(width, height, shot_names));
+    let mut sink = PostVideoSink {
+        writer,
+        sheet,
+        audit,
+        local_buf: Some(Vec::with_capacity(frame_bytes)),
+        scratch_rgba: Vec::new(),
+        pixel_format,
+        width,
+        height,
+        frame_bytes,
+        fps_u32: fps.round().max(1.0) as u32,
+        #[cfg(feature = "overlay-2d")]
+        fps_f64: fps,
+        #[cfg(feature = "overlay-2d")]
+        frame_count: frames,
+        #[cfg(feature = "overlay-2d")]
+        overlay: None,
+    };
+
+    for i in 0..frames {
+        let f = start_frame + i;
+        let u = build_post_uniforms(width, height, f, fps, duration_s, params);
+        let wipe_x = wipe_mode.map(|w| w.split_x(i, frames));
+        renderer.submit_frame(
+            FrameTag {
+                frame_idx: f,
+                pass_idx: 0,
+                shot_num: 1,
+                lens_mm: 0.0,
+            },
+            &blank_rgba,
+            &u,
+            wipe_x,
+            &mut sink,
+        )?;
+    }
+    renderer.flush(&mut sink)?;
+
+    let mut outcome = RunOutcome {
+        encoder,
+        manifest_path: Some(manifest_path.display().to_string()),
+        ..Default::default()
+    };
+    if let Some(w) = sink.writer.take() {
+        let vmeta = w.finish()?;
+        let sha = sha256_file(&out_mp4)?;
+        outcome.video_path = Some(out_mp4.display().to_string());
+        outcome.video_sha256 = Some(sha);
+        outcome.video = Some(vmeta);
+    }
+    if let Some(s) = sink.sheet.take() {
+        s.finish(&sheet_path)?;
+        outcome.contact_sheet_path = Some(sheet_path.display().to_string());
+    }
+    outcome.audit = sink.audit.take().and_then(|a| a.finish());
+    let report = meta_base.build_report(
+        width,
+        height,
+        fps,
+        start_frame,
+        frames,
+        zero_copy,
+        adapter,
+        outcome,
+    );
+    write_manifest(&manifest_path, &report)?;
+    emit_report(&report, args.json);
+    Ok(())
 }

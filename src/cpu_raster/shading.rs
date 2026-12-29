@@ -96,6 +96,7 @@ pub(crate) fn shade_pbr_rgb(
     zenith: [f32; 3],
     is_ink: bool,
     sun_vis: f32,
+    pbr_flags: u32,
 ) -> [f32; 3] {
     if is_ink {
         return base_rgb;
@@ -114,8 +115,11 @@ pub(crate) fn shade_pbr_rgb(
     let ndh = n.dot(h).max(0.0);
     let vdh = v.dot(h).max(0.0);
 
-    let rough = 0.36_f32;
-    let metallic = 0.08_f32;
+    let mat = crate::scene::PbrMaterial::unpack_instance_flags(pbr_flags);
+    let rough = mat.roughness;
+    let metallic = mat.metallic;
+    let ao = mat.ao;
+    let emissive = mat.emissive;
     let a = rough * rough;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -142,8 +146,12 @@ pub(crate) fn shade_pbr_rgb(
         let env_col = sky_low[c] * 0.85 + (sky_high[c] * 1.15 - sky_low[c] * 0.85) * env_t;
         let amb_sky = sky_low[c] * 0.38
             + (sky_high[c] * 0.58 + sky_low[c] * 0.28 - sky_low[c] * 0.38) * amb_t;
-        let fres_env = f0 + ((1.0 - rough).max(f0) - f0) * f_env_pow;
-        let lin = (direct + amb_sky * albedo[c] + env_col * fres_env * 0.42).clamp(0.0, 1.0);
+        let fres_env = f0 + ((1.0_f32 - rough).max(f0) - f0) * f_env_pow;
+        let lin = (direct
+            + amb_sky * albedo[c] * ao
+            + env_col * fres_env * 0.42 * ao
+            + albedo[c] * emissive * 1.5)
+            .clamp(0.0, 1.0);
         out[c] = (lin.powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0);
     }
     out

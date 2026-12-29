@@ -172,7 +172,7 @@ fn apply_lighting(col: vec3<f32>, n: vec3<f32>, sun_vis: f32) -> vec3<f32> {
     return col * shade + vec3<f32>(3.0, 5.0, 8.0);
 }
 
-fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vis: f32) -> vec3<f32> {
+fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vis: f32, flags: u32) -> vec3<f32> {
     let albedo = pow(clamp(col / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     let v = normalize(u.origin.xyz - world_pos);
     let l = normalize(u.light.xyz);
@@ -182,9 +182,16 @@ fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vi
     let ndh = max(dot(n, h), 0.0);
     let vdh = max(dot(v, h), 0.0);
 
-    // Stylized procedural dielectric-semi-gloss PBR defaults (no extra GPU struct bytes).
-    let rough = 0.36;
-    let metallic = 0.08;
+    var rough = 0.36;
+    var metallic = 0.08;
+    var ao = 1.0;
+    var emissive = 0.0;
+    if ((flags & 4u) != 0u) {
+        rough = 0.04 + (f32((flags >> 16u) & 0xFu) / 15.0) * 0.96;
+        metallic = f32((flags >> 20u) & 0xFu) / 15.0;
+        ao = f32((flags >> 24u) & 0xFu) / 15.0;
+        emissive = f32((flags >> 28u) & 0xFu) / 15.0;
+    }
     let a = rough * rough;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -206,9 +213,9 @@ fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vi
     let env_t = clamp(r_vec.y * 0.8 + 0.35, 0.0, 1.0);
     let env_col = mix(sky_low * 0.85, sky_high * 1.15, env_t);
     let amb_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    let ambient = mix(sky_low * 0.38, sky_high * 0.58 + sky_low * 0.28, amb_t) * albedo;
+    let ambient = mix(sky_low * 0.38, sky_high * 0.58 + sky_low * 0.28, amb_t) * albedo * ao;
     let fres_env = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let lin = direct + ambient + env_col * fres_env * 0.42;
+    let lin = direct + ambient + env_col * fres_env * 0.42 * ao + albedo * emissive * 1.5;
     return clamp(pow(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2)) * 255.0, vec3<f32>(0.0), vec3<f32>(255.0));
 }
 
@@ -223,7 +230,7 @@ fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, world_pos: vec3<f32>, flags
         return base_rgb;
     }
     if ((u.settings.w & 4u) != 0u) {
-        return apply_pbr_lighting(base_rgb, vn, world_pos, sun_vis);
+        return apply_pbr_lighting(base_rgb, vn, world_pos, sun_vis, flags);
     }
     return apply_lighting(base_rgb, vn, sun_vis);
 }
@@ -531,7 +538,8 @@ fn vs_instanced(
         }
         let is_ink = tint_ink || (!override_col && tri.color >= 0x01000000u);
         out.rgb = col;
-        out.flags = select(0u, 1u, is_ink);
+        let pbr_bits = select(0u, inst.flags & 0xFFFF0004u, (inst.flags & 4u) != 0u);
+        out.flags = select(0u, 1u, is_ink) | pbr_bits;
     }
     return out;
 }

@@ -13,6 +13,7 @@ struct PresetSummary {
     name: &'static str,
     category: &'static str,
     pass_count: usize,
+    requires_gbuffer: bool,
     signature: &'static str,
     tags: &'static [&'static str],
 }
@@ -40,6 +41,7 @@ struct PresetRecipeReport {
     bypass: &'static str,
     params_doc: &'static [&'static str],
     default_params: Value,
+    requires_gbuffer: bool,
     tags: &'static [&'static str],
     passes: Vec<&'static str>,
     example_command: String,
@@ -80,10 +82,19 @@ fn build_example_cmd(preset: &PostPreset, extracted_dir: Option<&Path>) -> Strin
                 dir.join("params.json").display()
             )
         }
-        None => format!(
-            "mg-render postprod input.mp4 --preset {} --draft --out renders/out.mp4",
-            preset.name
-        ),
+        None => {
+            if preset.requires_gbuffer() {
+                format!(
+                    "mg-render render scene.luau --post-preset {} --draft --out renders/out.mp4",
+                    preset.name
+                )
+            } else {
+                format!(
+                    "mg-render postprod input.mp4 --preset {} --draft --out renders/out.mp4",
+                    preset.name
+                )
+            }
+        }
     }
 }
 
@@ -103,6 +114,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             bypass: preset.bypass,
             params_doc: preset.params_doc,
             default_params,
+            requires_gbuffer: preset.requires_gbuffer(),
             tags: preset.tags,
             passes: preset.passes.iter().map(|p| p.file_name).collect(),
             example_command: build_example_cmd(preset, None),
@@ -110,8 +122,13 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
         if args.json {
             println!("{}", serde_json::to_string_pretty(&rep)?);
         } else {
+            let mode_tag = if rep.requires_gbuffer {
+                " [render-only]"
+            } else {
+                ""
+            };
             println!(
-                "{} [{}] ({} pass{})",
+                "{} [{}] ({} pass{}){mode_tag}",
                 rep.name,
                 rep.category,
                 rep.passes.len(),
@@ -182,6 +199,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             bypass: preset.bypass,
             params_doc: preset.params_doc,
             default_params,
+            requires_gbuffer: preset.requires_gbuffer(),
             tags: preset.tags,
             passes: preset.passes.iter().map(|p| p.file_name).collect(),
             example_command: example_command.clone(),
@@ -225,6 +243,7 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
             name: p.name,
             category: p.category,
             pass_count: p.passes.len(),
+            requires_gbuffer: p.requires_gbuffer(),
             signature: p.signature,
             tags: p.tags,
         })
@@ -242,9 +261,14 @@ pub(crate) fn cmd_presets(args: PresetsArgs) -> Result<()> {
         println!("no matching presets found");
     } else {
         for p in &rep.presets {
+            let tag = if p.requires_gbuffer {
+                " [render-only]"
+            } else {
+                ""
+            };
             println!(
-                "{:<18} {:<11} {}p  {}",
-                p.name, p.category, p.pass_count, p.signature
+                "{:<18} {:<11} {}p{}  {}",
+                p.name, p.category, p.pass_count, tag, p.signature
             );
         }
     }

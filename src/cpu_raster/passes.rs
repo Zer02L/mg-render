@@ -414,6 +414,7 @@ pub(super) fn raster_guide(
     draw_grid: bool,
     geom_normal: glam::Vec3,
     unlit_rgb: [f32; 3],
+    pbr_flags: u32,
 ) {
     let span_len = s.max_x - s.min_x;
     let mut e0_row = s.e0_start;
@@ -423,7 +424,7 @@ pub(super) fn raster_guide(
     let is_ground = group == 0;
     let use_shadow_map = shadow_map.is_some() && !is_ink && group <= 9;
 
-    if flat_shading && !draw_grid && !use_shadow_map {
+    if flat_shading && !draw_grid && !use_shadow_map && !ctx.pbr {
         let base_rgb = s.rgb[0];
         for y in s.min_y..=s.max_y {
             if let Some(skip) =
@@ -521,6 +522,7 @@ pub(super) fn raster_guide(
                                     ctx.zenith,
                                     is_ink,
                                     sun_vis,
+                                    pbr_flags,
                                 )
                             } else if use_shadow_map {
                                 shade_vertex_rgb_lit(
@@ -558,6 +560,7 @@ pub(super) fn raster_guide(
                                     ctx.zenith,
                                     is_ink,
                                     sun_vis,
+                                    pbr_flags,
                                 )
                             } else {
                                 shade_vertex_rgb_lit(base_rgb, vn, ctx.sun, is_ink, sun_vis)

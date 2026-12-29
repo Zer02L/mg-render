@@ -38,6 +38,62 @@ pub const INST_FLAG_OVERRIDE_COLOR: u32 = 1;
 /// Bit 1 on `InstanceData::flags` enables planar shadow projection for the instance.
 pub const INST_FLAG_CAST_SHADOW: u32 = 2;
 
+/// Bit 2 on `InstanceData::flags` marks packed per-instance PBR parameters in bits `16..32`.
+pub const INST_FLAG_PBR: u32 = 4;
+
+/// Optional per-instance PBR material override packed into 16 bits of `InstanceData::flags`
+/// (zero struct size growth, stays 80 B).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PbrMaterial {
+    pub roughness: f32,
+    pub metallic: f32,
+    pub ao: f32,
+    pub emissive: f32,
+}
+
+impl Default for PbrMaterial {
+    fn default() -> Self {
+        Self {
+            roughness: 0.36,
+            metallic: 0.08,
+            ao: 1.0,
+            emissive: 0.0,
+        }
+    }
+}
+
+impl PbrMaterial {
+    pub fn pack_instance_flags(self) -> u32 {
+        let r = (((self.roughness.clamp(0.04, 1.0) - 0.04) / 0.96) * 15.0)
+            .round()
+            .clamp(0.0, 15.0) as u32;
+        let m = (self.metallic.clamp(0.0, 1.0) * 15.0)
+            .round()
+            .clamp(0.0, 15.0) as u32;
+        let ao = (self.ao.clamp(0.0, 1.0) * 15.0).round().clamp(0.0, 15.0) as u32;
+        let em = (self.emissive.clamp(0.0, 1.0) * 15.0)
+            .round()
+            .clamp(0.0, 15.0) as u32;
+        INST_FLAG_PBR | (r << 16) | (m << 20) | (ao << 24) | (em << 28)
+    }
+
+    pub fn unpack_instance_flags(flags: u32) -> Self {
+        if (flags & INST_FLAG_PBR) == 0 {
+            return Self::default();
+        }
+        let r = 0.04 + (((flags >> 16) & 0xF) as f32 / 15.0) * 0.96;
+        let m = ((flags >> 20) & 0xF) as f32 / 15.0;
+        let ao = ((flags >> 24) & 0xF) as f32 / 15.0;
+        let em = ((flags >> 28) & 0xF) as f32 / 15.0;
+        Self {
+            roughness: r,
+            metallic: m,
+            ao,
+            emissive: em,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MeshId(pub u32);
 
@@ -265,6 +321,7 @@ pub struct InstanceSpec {
     pub group: u32,
     pub override_color: bool,
     pub cast_shadow: bool,
+    pub pbr_flags: u32,
 }
 
 /// Typed parameters for `SceneData::box_prim`.

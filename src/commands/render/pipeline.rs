@@ -6,10 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
-use crate::gpu::{FrameConsumer, FrameTag, HeadlessRenderer, PostUniforms};
+use crate::gpu::{
+    FrameConsumer, FrameTag, GpuTransitionRunner, HeadlessRenderer, PostUniforms,
+    load_and_validate_postprod_shader,
+};
 use crate::lua_rt::{EvalFrameConfig, PreparedFrame, SceneRuntime, SceneVars};
 use crate::postprod::PostParams;
-use crate::scene::{RenderPass, SceneInstance, ShadowMode, Triangle, blend_transition_rgba};
+use crate::scene::{
+    RenderPass, SceneInstance, ShadowMode, TransitionKind, Triangle, blend_transition_rgba,
+};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 
 use super::backend::{FrameRenderer, uniforms_for_pass};
@@ -92,6 +97,17 @@ pub(crate) fn run_sequence(
     #[cfg(not(feature = "overlay-2d"))]
     let need_overlay = false;
     let need_transitions = has_transitions_in_range(rt, cfg.start_frame, cfg.count);
+    // Keep GPU zero-copy NV12 fast-path when only 2D overlays are active (no transitions).
+    if need_overlay
+        && !need_transitions
+        && matches!(renderer, FrameRenderer::Gpu(_))
+        && cfg.effective_jobs == 1
+    {
+        let FrameRenderer::Gpu(gpu) = renderer else {
+            unreachable!();
+        };
+        return run_gpu_single_with_overlay(gpu, rt, sink, cfg, framing_records);
+    }
     if need_overlay || need_transitions {
         return run_composited_rgba(renderer, rt, sink, cfg, framing_records, need_overlay);
     }
@@ -117,6 +133,8 @@ fn run_composited_rgba(
     #[cfg_attr(not(feature = "overlay-2d"), allow(unused_variables))] need_overlay: bool,
 ) -> Result<()> {
     let mut cached_prev_shot: Option<(usize, Vec<u8>)> = None;
+    let mut tr_runners: HashMap<std::path::PathBuf, GpuTransitionRunner> = HashMap::new();
+    let mut warned_cpu_wgsl = false;
 
     for i in 0..cfg.count {
         let frame_idx = cfg.start_frame + i;
@@ -218,14 +236,72 @@ fn run_composited_rgba(
                 }
             };
             let t = (local_frame + 1) as f32 / (tr.frames + 1) as f32;
-            bufs[guide_idx] = blend_transition_rgba(
-                tr.kind,
-                &prev_buf,
-                &bufs[guide_idx],
-                cfg.width,
-                cfg.height,
-                t,
-            );
+            if tr.kind == TransitionKind::Wgsl
+                && let Some(ref rel_shader) = tr.shader
+            {
+                let canon = cfg.registry.resolve_sandboxed_wgsl_path(rel_shader)?;
+                cfg.registry.record_dependency_file(&canon);
+                if renderer.is_gpu() {
+                    let runner = match tr_runners.entry(canon.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let (prepared, rep) = load_and_validate_postprod_shader(&canon)?;
+                            let r = GpuTransitionRunner::new(
+                                cfg.width,
+                                cfg.height,
+                                &prepared,
+                                rep.uses_orig_tex,
+                                false,
+                            )?;
+                            e.insert(r)
+                        }
+                    };
+                    let fps_f = cfg.fps.max(1) as f64;
+                    let mut params = [[0.0f32; 4]; 8];
+                    params[0][0] = t;
+                    let tr_u = PostUniforms {
+                        resolution: [
+                            cfg.width as f32,
+                            cfg.height as f32,
+                            1.0 / cfg.width.max(1) as f32,
+                            1.0 / cfg.height.max(1) as f32,
+                        ],
+                        time: [
+                            (frame_idx as f64 / fps_f) as f32,
+                            frame_idx as f32,
+                            fps_f as f32,
+                            (cfg.total_frames as f64 / fps_f) as f32,
+                        ],
+                        params,
+                    };
+                    bufs[guide_idx] = runner.blend(&prev_buf, &bufs[guide_idx], &tr_u)?;
+                } else {
+                    if !warned_cpu_wgsl {
+                        eprintln!(
+                            "warning: WGSL transition {} is GPU-only; falling back to crossfade on --cpu-raster",
+                            rel_shader
+                        );
+                        warned_cpu_wgsl = true;
+                    }
+                    bufs[guide_idx] = blend_transition_rgba(
+                        TransitionKind::Crossfade,
+                        &prev_buf,
+                        &bufs[guide_idx],
+                        cfg.width,
+                        cfg.height,
+                        t,
+                    );
+                }
+            } else {
+                bufs[guide_idx] = blend_transition_rgba(
+                    tr.kind,
+                    &prev_buf,
+                    &bufs[guide_idx],
+                    cfg.width,
+                    cfg.height,
+                    t,
+                );
+            }
         }
 
         // 2D overlay compositing (visual Guide/Clean passes only; never depth/matte/normal/edge/wire).
@@ -472,6 +548,71 @@ fn run_cpu_parallel(
         drop(rxs);
         loop_res
     })
+}
+
+fn run_gpu_single_with_overlay(
+    gpu: &mut HeadlessRenderer,
+    rt: &mut SceneRuntime,
+    sink: &mut FrameSink,
+    cfg: &SequenceConfig<'_>,
+    framing_records: &mut Vec<ShotFraming>,
+) -> Result<()> {
+    gpu.configure_passes(cfg.passes);
+    for i in 0..cfg.count {
+        let frame_idx = cfg.start_frame + i;
+        let (shot_num, lens_mm) = rt.evaluate_frame(frame_idx, cfg.eval_pass)?;
+        let base_u = rt.scene_data().build_uniforms_ext(
+            cfg.width,
+            cfg.height,
+            cfg.eval_pass,
+            cfg.guides,
+            cfg.depth_range,
+        )?;
+        let sd = rt.scene_data();
+        if let Some((sn, sname)) = cfg.midpoint_shots.get(&frame_idx) {
+            framing_records.push(analyze_frame_framing(
+                *sn,
+                sname,
+                frame_idx,
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                cfg.registry,
+            ));
+        }
+        gpu.upload_frame(cfg.registry, &sd.triangles, &sd.instances)?;
+        #[cfg(feature = "overlay-2d")]
+        if let Some(ov) =
+            rt.render_overlay_for_frame(frame_idx, cfg.width, cfg.height, Some(base_u))?
+        {
+            gpu.upload_overlay(ov.data());
+        } else {
+            gpu.clear_overlay();
+        }
+        let post_u = cfg.post_params.map(|p| {
+            eval_post_uniforms(
+                p,
+                cfg.width,
+                cfg.height,
+                frame_idx,
+                cfg.fps,
+                cfg.total_frames,
+            )
+        });
+        let base_shadow = base_u.light[3];
+        for (pass_idx, &p) in cfg.passes.iter().enumerate() {
+            let u = uniforms_for_pass(&base_u, p, base_shadow, cfg.guides);
+            let tag = FrameTag {
+                frame_idx,
+                pass_idx,
+                shot_num,
+                lens_mm,
+            };
+            gpu.submit_pass_with_post(tag, &u, post_u.as_ref(), sink)?;
+        }
+    }
+    gpu.clear_overlay();
+    gpu.flush(sink)
 }
 
 fn run_gpu_single(

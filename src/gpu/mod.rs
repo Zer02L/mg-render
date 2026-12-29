@@ -3,12 +3,14 @@
 mod batch;
 mod context;
 mod nv12;
+mod overlay_comp;
 mod pipeline;
 mod postprod;
 mod probe;
 mod readback;
 mod renderer;
 mod shader_abi;
+mod transition;
 
 #[allow(unused_imports)]
 pub use context::GpuContext;
@@ -28,3 +30,4 @@ pub use shader_abi::{
     PostUniforms, ShaderValidationReport, load_and_validate_postprod_shader,
     prepare_postprod_shader_source, validate_postprod_shader,
 };
+pub(crate) use transition::GpuTransitionRunner;

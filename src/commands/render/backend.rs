@@ -218,7 +218,8 @@ pub(crate) fn uniforms_for_pass(
     u.settings[1] = 0;
     let guides_bit = if guides && pass.is_visual() { 1 } else { 0 };
     let clean_bit = if pass.is_clean() { 2 } else { 0 };
-    u.settings[3] = guides_bit | clean_bit;
+    let pbr_bit = base.settings[3] & 4;
+    u.settings[3] = guides_bit | clean_bit | pbr_bit;
     u.light[3] = if pass == RenderPass::Guide {
         base_shadow
     } else {

@@ -70,6 +70,7 @@ struct CapabilitiesReport {
     shadow_modes: Vec<&'static str>,
     templates: Vec<&'static str>,
     presets: Vec<&'static str>,
+    gbuffer_presets: Vec<&'static str>,
     transition_types: Vec<&'static str>,
     gpu_available: bool,
     cpu_raster_available: bool,
@@ -90,6 +91,11 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         .iter()
         .map(|p| p.name)
         .collect();
+    let gbuffer_presets: Vec<&'static str> = crate::postprod::all_presets()
+        .iter()
+        .filter(|p| p.requires_gbuffer())
+        .map(|p| p.name)
+        .collect();
     let report = CapabilitiesReport {
         schema_version: SCHEMA_VERSION,
         version: env!("CARGO_PKG_VERSION"),
@@ -104,6 +110,8 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
             "inspect-glb",
             "diff",
             "render",
+            "concat",
+            "skills",
             "postprod",
             "presets",
             "sample",
@@ -114,6 +122,7 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         shadow_modes: vec!["planar", "map", "off"],
         templates: crate::commands::templates::TEMPLATE_NAMES.to_vec(),
         presets,
+        gbuffer_presets,
         transition_types: vec!["crossfade", "wipe", "dip_black", "wgsl"],
         gpu_available: gpu.available,
         cpu_raster_available: true,
@@ -140,6 +149,7 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
         println!("shadows:     {}", report.shadow_modes.join(", "));
         println!("templates:   {}", report.templates.join(", "));
         println!("presets:     {}", report.presets.join(", "));
+        println!("gbuf-only:   {}", report.gbuffer_presets.join(", "));
         println!("transitions: {}", report.transition_types.join(", "));
         println!(
             "runtime:     gpu={}, cpu_raster={}, ffmpeg={}",

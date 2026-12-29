@@ -22,8 +22,10 @@ pub use subtitles::SubtitleTrack;
 
 /// Maximum memory budget for cached rasterized SVG pixmaps (64 MiB).
 const MAX_SVG_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of cached decoded `ui:video` frames (bounds memory & guarantees zero FD leaks).
+const MAX_VIDEO_FRAME_CACHE: usize = 16;
 
-/// Cache of loaded fonts, parsed subtitle tracks, rasterized SVGs, and decoded PNG images.
+/// Cache of loaded fonts, parsed subtitle tracks, rasterized SVGs, PNG images, and bounded `ui:video` frames.
 pub struct OverlayAssets {
     fonts_dir: Option<PathBuf>,
     default_font: Option<FontArc>,
@@ -32,6 +34,9 @@ pub struct OverlayAssets {
     svgs: HashMap<String, Arc<Pixmap>>,
     svg_bytes: usize,
     images: HashMap<PathBuf, Arc<Pixmap>>,
+    video_metas: HashMap<PathBuf, crate::video::InputVideoMeta>,
+    video_frames: HashMap<(PathBuf, usize, u32, u32), Arc<Pixmap>>,
+    video_frame_order: std::collections::VecDeque<(PathBuf, usize, u32, u32)>,
 }
 
 impl Default for OverlayAssets {
@@ -50,6 +55,9 @@ impl OverlayAssets {
             svgs: HashMap::new(),
             svg_bytes: 0,
             images: HashMap::new(),
+            video_metas: HashMap::new(),
+            video_frames: HashMap::new(),
+            video_frame_order: std::collections::VecDeque::new(),
         }
     }
 
@@ -136,26 +144,105 @@ impl OverlayAssets {
         }
         registry.record_dependency_file(&canon);
         let (w, h, rgba) = crate::inspect::read_png_rgba(&canon)?;
-        let mut pm = Pixmap::new(w, h)
-            .ok_or_else(|| anyhow::anyhow!("failed to allocate image pixmap {w}x{h}"))?;
-        // Convert straight RGBA -> premultiplied RGBA for tiny-skia.
-        let dst = pm.data_mut();
-        for (src_px, dst_px) in rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let a = src_px[3] as u16;
-            dst_px[0] = ((src_px[0] as u16 * a + 127) / 255) as u8;
-            dst_px[1] = ((src_px[1] as u16 * a + 127) / 255) as u8;
-            dst_px[2] = ((src_px[2] as u16 * a + 127) / 255) as u8;
-            dst_px[3] = src_px[3];
-        }
-        let pm = Arc::new(pm);
+        let pm = Arc::new(straight_rgba_to_pixmap(w, h, &rgba)?);
         self.images.insert(canon, Arc::clone(&pm));
         Ok(pm)
     }
+
+    /// Statelessly decode one frame of a sandboxed `ui:video` asset (`O(1)` seek, zero FD leaks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn video_frame(
+        &mut self,
+        rel_path: &str,
+        time_sec: f64,
+        trim_start_sec: f64,
+        duration_sec: Option<f64>,
+        loop_clip: bool,
+        playback_rate: f64,
+        dst_w: u32,
+        dst_h: u32,
+        registry: &AssetRegistry,
+    ) -> Result<Option<Arc<Pixmap>>> {
+        if !time_sec.is_finite() || time_sec < 0.0 {
+            return Ok(None);
+        }
+        if let Some(dur) = duration_sec
+            && time_sec >= dur
+        {
+            return Ok(None);
+        }
+        let canon = resolve_sandboxed_overlay_file(registry, rel_path, "video")?;
+        let (ffmpeg, ffprobe) = crate::video::find_ffmpeg_ffprobe()?;
+        let meta = match self.video_metas.get(&canon) {
+            Some(m) => m.clone(),
+            None => {
+                registry.record_dependency_file(&canon);
+                let m = crate::video::probe_input_video(&ffprobe, &canon)?;
+                self.video_metas.insert(canon.clone(), m.clone());
+                m
+            }
+        };
+        let src_frames = meta
+            .nb_frames
+            .map(|n| n as usize)
+            .unwrap_or_else(|| (meta.duration * meta.fps).round().max(1.0) as usize)
+            .max(1);
+        let src_t = (trim_start_sec.max(0.0) + time_sec * playback_rate.max(0.01)).max(0.0);
+        let mut frame_idx = (src_t * meta.fps.max(1.0)).floor() as usize;
+        if loop_clip {
+            frame_idx %= src_frames;
+        } else if frame_idx >= src_frames {
+            return Ok(None);
+        }
+
+        // Preserve source resolution capped reasonably, or decode directly to target box if smaller.
+        let req_w = meta.width.min(dst_w.max(2).next_multiple_of(2)).max(2);
+        let req_h = meta.height.min(dst_h.max(2).next_multiple_of(2)).max(2);
+        let scale_needed = req_w != meta.width || req_h != meta.height;
+        let key = (canon.clone(), frame_idx, req_w, req_h);
+        if let Some(cached) = self.video_frames.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+
+        let rgba = crate::video::decode_single_frame(
+            &ffmpeg,
+            &canon,
+            frame_idx,
+            req_w,
+            req_h,
+            scale_needed,
+            meta.fps,
+            meta.start_time,
+        )?;
+        let pm = Arc::new(straight_rgba_to_pixmap(req_w, req_h, &rgba)?);
+        if self.video_frames.len() >= MAX_VIDEO_FRAME_CACHE
+            && let Some(old_key) = self.video_frame_order.pop_front()
+        {
+            self.video_frames.remove(&old_key);
+        }
+        self.video_frame_order.push_back(key.clone());
+        self.video_frames.insert(key, Arc::clone(&pm));
+        Ok(Some(pm))
+    }
+}
+
+fn straight_rgba_to_pixmap(w: u32, h: u32, rgba: &[u8]) -> Result<Pixmap> {
+    let mut pm =
+        Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("failed to allocate pixmap {w}x{h}"))?;
+    let dst = pm.data_mut();
+    for (src_px, dst_px) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src_px[3] as u16;
+        dst_px[0] = ((src_px[0] as u16 * a + 127) / 255) as u8;
+        dst_px[1] = ((src_px[1] as u16 * a + 127) / 255) as u8;
+        dst_px[2] = ((src_px[2] as u16 * a + 127) / 255) as u8;
+        dst_px[3] = src_px[3];
+    }
+    Ok(pm)
 }
 
 fn resolve_sandboxed_overlay_file(

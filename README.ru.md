@@ -188,6 +188,9 @@ return {
 | `mg-render sample <input> --at <x,y> \| --box <x,y,w,h> [--frame N] [--json]` | Пипетка RGB/OKLab/OKLCH по кадру видео или PNG для `selective-recolor` и цветокоррекции. |
 | `mg-render audio-keys <input> --out <params.json> [--band all\|bass\|mid\|high\|overall] [--slot paramsN] [--json]` | Анализ аудиодорожки в RDP-упрощённые keyframed `params.json` для `postprod`. |
 | `mg-render track <input> --point <x,y> [--point2 <x2,y2>] --out <params.json> [--slot paramsN] [--debug-out path.png] [--json]` | 2D-трекинг 1 точки (`[x,y,dx,dy]`) или 2 точек (`[mid_x,mid_y,scale,angle_rad]`) пирамидальным Lucas–Kanade (FB + ZNCC, экстраполированный re-acquire, предупреждение на однородном патче). |
+| `mg-render capabilities [--json]` | Сводка включённых features, пассов, шаблонов, пресетов (вкл. `gbuffer_presets`), типов переходов и энкодеров. |
+| `mg-render concat <s1.mp4> <s2.mp4> ... --out <out.mp4> [--audio-scene scene.luau] [--force] [--json]` | Бесшовная склейка MP4-шардов `--shard I/N` с опциональным подмешиванием аудиодорожки сцены. |
+| `mg-render skills [--target .agents/skills] [--force] [--json]` | Установка встроенных AI-скиллов прямо из бинаря (без Node/npx). |
 
 Основные флаги `render`:
 - `--draft` (`960×540`, zero-copy packed NV12 readback, быстрое кодирование, авто контакт-лист)
@@ -222,7 +225,7 @@ return {
   - [examples/courier_run.luau](examples/courier_run.luau) — 11 шотов, 528 кадров (`22.0 s @ 24 fps`), сцена бенчмарка.
   - [examples/glb_showcase.luau](examples/glb_showcase.luau) — 2 шота с `.glb`-конвоем и инстансингом столбиков на базе [examples/assets/rover.glb](examples/assets/rover.glb).
   - [examples/shaders/](examples/shaders/grade.wgsl) — `grade.wgsl`, 3-пассовый bloom (`blur_h.wgsl`, `blur_v.wgsl`, `bloom_composite.wgsl`) и keyframed `bloom_params.json`.
-- **Тесты:** `cargo test` (`73` unit-теста + `43` пиксельных/интеграционных теста в [tests/pixel_regression/](tests/pixel_regression/main.rs): центроиды геометрии, загрузка `.glb`/иерархия/зеркальные нормали/DAG+индекс DoS/эмиссия+средний цвет PNG/Draco/песочница/`inspect-glb`, паритет GPU↔CPU по всем 7 пассам с Phong-светом, сглаженными нормалями, барицентрическим `wire` и силуэтным `edge`, тени в цвет грунта с сеткой на произвольном `ground_y`, `OcclusionProbe`, песочный `include()`, `validate --shader` ABI и сдвиг строк ошибок, `PostParams` keyframes, `postprod` PNG/3-pass bloom/копирование аудио/`--no-audio`/`--still`, параллельный `validate --all-frames`, многопассовый экспорт MP4 за один прогон, 2×2 `--quad-view`, `diff`, портретный и 11-шотовый `4×3` контакт-листы, детерминизм `--jobs` и `--cpu-raster`, `h264_nvenc` + fallback, `--guides`, MP4 через `ffprobe` и SHA-256).
+- **Тесты:** `cargo test --workspace` (`89` unit-тестов + `59` пиксельных/интеграционных тестов в [tests/pixel_regression/](tests/pixel_regression/main.rs): включая `overlay-2d` с GPU zero-copy NV12, `ui:video` PiP, SVG градиенты/дуги/`clipPath`, `postprod --generate`, UV-текстуры и stateless TRS-анимации `.glb`, `audio-mix` BS.1770-4, `BeatGrid`, `--set`, реальные GPU WGSL-переходы, `--cache` (аудио, переходы, `.cube` LUT), `--shard`/`concat`, `skills`, per-instance PBR + 8-tap Vogel PCF, и все базовые проверки GPU↔CPU паритета и `ffprobe`/SHA-256).
 - **Документация и планы:**
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — карта модулей, схема потока данных, инварианты GPU/CPU и инструкции по расширению.
   - [docs/BENCHMARK.md](docs/BENCHMARK.md) — стресс-тест на 11 шотов и замеры `v0.3.1`.
