@@ -18,6 +18,7 @@ pub struct VideoReaderConfig {
     pub width: u32,
     pub height: u32,
     pub scale_needed: bool,
+    pub crop: Option<[u32; 4]>, // [x, y, w, h] applied before scale
     pub start_frame: usize,
     pub frame_count: Option<usize>,
     pub r_frame_rate: String,
@@ -74,15 +75,19 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
 fn build_decode_filter(
     start_frame: usize,
     only_frame: Option<usize>,
+    crop: Option<[u32; 4]>,
     width: u32,
     height: u32,
     scale_needed: bool,
 ) -> String {
-    let mut filters = Vec::with_capacity(3);
+    let mut filters = Vec::with_capacity(4);
     if let Some(f) = only_frame {
         filters.push(format!("select=eq(n\\,{f})"));
     } else if start_frame > 0 {
         filters.push(format!("select=gte(n\\,{start_frame})"));
+    }
+    if let Some([cx, cy, cw, ch]) = crop {
+        filters.push(format!("crop={cw}:{ch}:{cx}:{cy}"));
     }
     if scale_needed {
         filters.push(format!("scale={width}:{height}:flags=lanczos"));
@@ -155,6 +160,7 @@ impl VideoReader {
             let vf = build_decode_filter(
                 cfg.start_frame,
                 None,
+                cfg.crop,
                 cfg.width,
                 cfg.height,
                 cfg.scale_needed,
@@ -324,7 +330,7 @@ pub fn decode_single_frame(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-i"]);
     cmd.arg(input);
-    let vf = build_decode_filter(0, Some(frame_idx), out_w, out_h, scale_needed);
+    let vf = build_decode_filter(0, Some(frame_idx), None, out_w, out_h, scale_needed);
     cmd.args([
         "-vf",
         &vf,

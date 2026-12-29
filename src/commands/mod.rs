@@ -7,6 +7,7 @@ mod postprod;
 mod presets;
 mod render;
 mod sample;
+mod templates;
 mod track;
 
 use anyhow::{Context, Result, bail};
@@ -18,10 +19,11 @@ use crate::scene::RenderPass;
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Doctor(args) => basic::cmd_doctor(args.json),
+        Command::Capabilities(args) => basic::cmd_capabilities(args.json),
         Command::List(args) => basic::cmd_list(&args.dir, args.json),
-        Command::New(args) => basic::cmd_new(&args.name, &args.dir),
+        Command::New(args) => basic::cmd_new(&args.name, &args.dir, &args.template),
         Command::Validate(args) => basic::cmd_validate(args),
-        Command::Info(args) => basic::cmd_info(&args.scene, args.json),
+        Command::Info(args) => basic::cmd_info(&args.scene, &args.vars, args.json),
         Command::InspectGlb(args) => inspect_glb::cmd_inspect_glb(args),
         Command::Diff(args) => basic::cmd_diff(args),
         Command::Render(args) => render::cmd_render(args),

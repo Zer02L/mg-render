@@ -60,51 +60,94 @@ struct CombinedValidateReport {
     params_report: Option<ParamsValidationReport>,
 }
 
-const STARTER_TEMPLATE: &str = r#"-- Minimal mg-render scene template.
--- Units: metres, Y up, right-handed. All durations are whole frames.
-return {
-    fps = 24,
-    shots = {
-        {
-            name = "establish",
-            frames = 48,
-            stage = function(scene, beat)
-                local t = ease_in_out(beat.u)
-                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
-                scene:ground(80, 0x8d959b, 0, 1.0)
-
-                scene:group(SET)
-                scene:box(vec(0, 1.0, -5), vec(6, 2, 1.2), 0x4b5c6b)
-
-                scene:group(LEAD)
-                local x = mix(-4.5, 4.5, t)
-                local y = 0.7 + math.abs(math.sin(beat.shot_time * 4.5)) * 0.9
-                scene:ball(vec(x, y, 0), 0.7, 0xff511b, 16)
-
-                scene:camera(vec(0, 2.8, 10.5), vec(x * 0.35, 1.0, -0.5), 35)
-            end,
-        },
-        {
-            name = "close-track",
-            frames = 48,
-            stage = function(scene, beat)
-                local t = ease_in_out(beat.u)
-                scene:sky(0xe8e1ce, 0x758596, vec(0.65, 0.83, 0.42), 90)
-                scene:ground(80, 0x8d959b, 0, 1.0)
-
-                scene:group(SET)
-                scene:box(vec(0, 1.0, -5), vec(6, 2, 1.2), 0x4b5c6b)
-
-                scene:group(LEAD)
-                local x = mix(4.5, 1.0, t)
-                scene:ball(vec(x, 0.7, 0), 0.7, 0xff511b, 16)
-
-                scene:camera(vec(x - 2.6, 1.1, 3.6), vec(x, 0.8, 0), 50)
-            end,
-        },
-    },
+#[derive(Serialize)]
+struct CapabilitiesReport {
+    schema_version: u32,
+    version: &'static str,
+    features: Vec<&'static str>,
+    subcommands: Vec<&'static str>,
+    passes: Vec<&'static str>,
+    shadow_modes: Vec<&'static str>,
+    templates: Vec<&'static str>,
+    presets: Vec<&'static str>,
+    transition_types: Vec<&'static str>,
+    gpu_available: bool,
+    cpu_raster_available: bool,
+    ffmpeg_ok: bool,
+    hw_encoders: Vec<String>,
 }
-"#;
+
+pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
+    let gpu = probe_gpu();
+    let ffmpeg = probe_ffmpeg();
+    let features = vec![
+        #[cfg(feature = "overlay-2d")]
+        "overlay-2d",
+        #[cfg(feature = "audio-mix")]
+        "audio-mix",
+    ];
+    let presets: Vec<&'static str> = crate::postprod::all_presets()
+        .iter()
+        .map(|p| p.name)
+        .collect();
+    let report = CapabilitiesReport {
+        schema_version: SCHEMA_VERSION,
+        version: env!("CARGO_PKG_VERSION"),
+        features,
+        subcommands: vec![
+            "doctor",
+            "capabilities",
+            "list",
+            "new",
+            "validate",
+            "info",
+            "inspect-glb",
+            "diff",
+            "render",
+            "postprod",
+            "presets",
+            "sample",
+            "audio-keys",
+            "track",
+        ],
+        passes: vec!["guide", "wire", "depth", "matte", "clean", "normal", "edge"],
+        shadow_modes: vec!["planar", "map", "off"],
+        templates: crate::commands::templates::TEMPLATE_NAMES.to_vec(),
+        presets,
+        transition_types: vec!["crossfade", "wipe", "dip_black", "wgsl"],
+        gpu_available: gpu.available,
+        cpu_raster_available: true,
+        ffmpeg_ok: ffmpeg.ok,
+        hw_encoders: ffmpeg.hw_encoders,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "mg-render {} (schema v{})",
+            report.version, report.schema_version
+        );
+        println!(
+            "features:    {}",
+            if report.features.is_empty() {
+                "(none)".to_string()
+            } else {
+                report.features.join(", ")
+            }
+        );
+        println!("passes:      {}", report.passes.join(", "));
+        println!("shadows:     {}", report.shadow_modes.join(", "));
+        println!("templates:   {}", report.templates.join(", "));
+        println!("presets:     {}", report.presets.join(", "));
+        println!("transitions: {}", report.transition_types.join(", "));
+        println!(
+            "runtime:     gpu={}, cpu_raster={}, ffmpeg={}",
+            report.gpu_available, report.cpu_raster_available, report.ffmpeg_ok
+        );
+    }
+    Ok(())
+}
 
 pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
     let wgsl_res = validate_builtin_wgsl();
@@ -249,7 +292,7 @@ pub(crate) fn cmd_list(dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_new(name: &str, dir: &Path) -> Result<()> {
+pub(crate) fn cmd_new(name: &str, dir: &Path, template: &str) -> Result<()> {
     if name.is_empty()
         || !name
             .chars()
@@ -257,15 +300,15 @@ pub(crate) fn cmd_new(name: &str, dir: &Path) -> Result<()> {
     {
         bail!("scene name must use lowercase ASCII letters, digits, '-' or '_'");
     }
+    let body = crate::commands::templates::resolve_template(template)?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create directory {}", dir.display()))?;
     let path = dir.join(format!("{name}.luau"));
     if path.exists() {
         bail!("file already exists: {}", path.display());
     }
-    std::fs::write(&path, STARTER_TEMPLATE)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    println!("created {}", path.display());
+    std::fs::write(&path, body).with_context(|| format!("failed to write {}", path.display()))?;
+    println!("created {} (template={template})", path.display());
     Ok(())
 }
 
@@ -287,8 +330,12 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
     let scene_report = match args.scene.as_deref() {
         Some(scene_path) => {
             validate_builtin_wgsl()?;
-            let mut rt =
-                SceneRuntime::load_file_with_assets(scene_path, args.assets_dir.as_deref())?;
+            let vars = crate::lua_rt::parse_scene_vars(&args.vars)?;
+            let mut rt = SceneRuntime::load_file_with_assets_and_vars(
+                scene_path,
+                args.assets_dir.as_deref(),
+                &vars,
+            )?;
             Some(rt.validate(ValidateConfig {
                 wgsl_ok: true,
                 all_frames: args.all_frames,
@@ -391,8 +438,9 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_info(scene_path: &Path, json: bool) -> Result<()> {
-    let rt = SceneRuntime::load_file(scene_path)?;
+pub(crate) fn cmd_info(scene_path: &Path, raw_vars: &[String], json: bool) -> Result<()> {
+    let vars = crate::lua_rt::parse_scene_vars(raw_vars)?;
+    let rt = SceneRuntime::load_file_with_assets_and_vars(scene_path, None, &vars)?;
     if json {
         let rep = InfoReport {
             schema_version: SCHEMA_VERSION,
@@ -400,8 +448,13 @@ pub(crate) fn cmd_info(scene_path: &Path, json: bool) -> Result<()> {
         };
         println!("{}", serde_json::to_string_pretty(&rep)?);
     } else {
+        let bpm_tag = rt
+            .info
+            .beat_grid
+            .map(|b| format!("  {:.1} bpm", b.bpm))
+            .unwrap_or_default();
         println!(
-            "{}  {} fps  {} frames  {:.3}s",
+            "{}  {} fps  {} frames  {:.3}s{bpm_tag}",
             rt.path, rt.info.fps, rt.info.total_frames, rt.info.duration_seconds
         );
         for s in &rt.info.shots {

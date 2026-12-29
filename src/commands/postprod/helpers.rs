@@ -82,6 +82,12 @@ pub(super) struct PostVideoSink {
     pub(super) height: u32,
     pub(super) frame_bytes: usize,
     pub(super) fps_u32: u32,
+    #[cfg(feature = "overlay-2d")]
+    pub(super) fps_f64: f64,
+    #[cfg(feature = "overlay-2d")]
+    pub(super) frame_count: usize,
+    #[cfg(feature = "overlay-2d")]
+    pub(super) overlay: Option<crate::lua_rt::OverlayScriptRuntime>,
 }
 
 impl FrameConsumer for PostVideoSink {
@@ -94,7 +100,11 @@ impl FrameConsumer for PostVideoSink {
             .unwrap_or_else(|| Vec::with_capacity(self.frame_bytes))
     }
 
-    fn on_frame(&mut self, tag: FrameTag, buf: Vec<u8>) -> Result<()> {
+    fn on_frame(
+        &mut self,
+        tag: FrameTag,
+        #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))] mut buf: Vec<u8>,
+    ) -> Result<()> {
         if self.pixel_format == VideoPixelFormat::Nv12 {
             let need_sheet = self.sheet.as_ref().is_some_and(|s| s.wants(tag.frame_idx));
             if need_sheet {
@@ -107,6 +117,18 @@ impl FrameConsumer for PostVideoSink {
                 a.capture_nv12(tag.frame_idx, tag.shot_num, &buf);
             }
         } else {
+            #[cfg(feature = "overlay-2d")]
+            if let Some(ref ov_rt) = self.overlay
+                && let Some(pm) = ov_rt.render_frame(
+                    tag.frame_idx,
+                    self.frame_count,
+                    self.fps_f64,
+                    self.width,
+                    self.height,
+                )?
+            {
+                crate::overlay::composite_pixmap_over_rgba(&mut buf, self.width, self.height, &pm);
+            }
             if let Some(ref mut s) = self.sheet {
                 s.capture(tag.frame_idx, &buf, 1, self.fps_u32, 0.0)?;
             }

@@ -1,8 +1,10 @@
 //! Scene state, GPU-aligned geometry/uniform layouts, math helpers, and primitive emitters.
 
 mod math;
+pub mod particles;
 mod primitives;
 mod shadow;
+pub mod transition;
 mod types;
 
 use anyhow::{Result, bail};
@@ -14,10 +16,12 @@ pub use math::{
     Frame, aabb_corners, ease_in_out, ease_spring, hex_to_rgb255, ink, look_at_basis, noise_u32,
     pack_rgb, rx, ry, rz, smoothstep,
 };
+pub use particles::{MAX_PARTICLES_PER_CALL, ParticleShape, ParticleSpec};
 pub use shadow::{
     CPU_SHADOW_MAP_RES, GPU_SHADOW_MAP_RES, compute_shadow_uniforms, is_shadow_caster_group,
     project_light_uvd,
 };
+pub use transition::{TransitionKind, TransitionSpec, blend_transition_rgba};
 pub use types::{
     AxialPrimSpec, BallSpec, BoxSpec, CameraUniforms, INST_FLAG_CAST_SHADOW,
     INST_FLAG_OVERRIDE_COLOR, InstanceData, InstanceSpec, MAX_EFFECTIVE_TRIANGLES, MAX_INSTANCES,
@@ -45,6 +49,7 @@ pub struct SceneData {
     pub grid_spacing: f32,
     pub group: u32,
     pub shadows: bool,
+    pub pbr: bool,
     pub clean: bool,
     pub camera_set: bool,
 }
@@ -69,6 +74,7 @@ impl Default for SceneData {
             grid_spacing: 0.0,
             group: group::GROUND,
             shadows: true,
+            pbr: false,
             clean: false,
             camera_set: false,
         }
@@ -94,6 +100,7 @@ impl SceneData {
         self.grid_spacing = 0.0;
         self.group = group::GROUND;
         self.shadows = true;
+        self.pbr = false;
         self.clean = clean;
         self.camera_set = false;
     }
@@ -325,7 +332,8 @@ impl SceneData {
         // Anchor focal length to the long sensor edge so portrait (9:16) keeps realistic FOV.
         let focal_px = self.lens_mm * (width.max(height) as f32) / 36.0;
         let flags = (if guides && pass.is_visual() { 1 } else { 0 })
-            | (if pass.is_clean() { 2 } else { 0 });
+            | (if pass.is_clean() { 2 } else { 0 })
+            | (if self.pbr { 4 } else { 0 });
         let (depth_near, depth_far) = depth_range.unwrap_or((0.0, 0.0));
 
         Ok(CameraUniforms {

@@ -120,7 +120,8 @@ pub(super) fn run_still_mode(
     let zero_copy = renderer.is_zero_copy_readback();
     let msaa = renderer.msaa_samples();
 
-    let bufs = renderer.render_passes_one(
+    #[cfg_attr(not(feature = "overlay-2d"), allow(unused_mut))]
+    let mut bufs = renderer.render_passes_one(
         &base_u,
         &rt.scene_data().triangles,
         &rt.scene_data().instances,
@@ -129,6 +130,16 @@ pub(super) fn run_still_mode(
         args.guides,
         post_u.as_ref(),
     )?;
+    #[cfg(feature = "overlay-2d")]
+    if rt.has_overlay()
+        && let Some(ov) = rt.render_overlay_for_frame(still_frame, width, height, Some(base_u))?
+    {
+        for (i, &p) in render_passes.iter().enumerate() {
+            if matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                crate::overlay::composite_pixmap_over_rgba(&mut bufs[i], width, height, &ov);
+            }
+        }
+    }
     let (retained_meshes, models_loaded) = registry.retained_summary();
 
     let (report_pass, pass_outputs) = if args.quad_view {
@@ -201,6 +212,14 @@ pub(super) fn run_still_mode(
         pass_outputs,
         framing,
         audit: None,
+        audio_audit: None,
+        vars: if rt.vars.is_empty() {
+            None
+        } else {
+            Some(rt.vars.clone())
+        },
+        cache_hit_shots: None,
+        cache_miss_shots: None,
         retained_meshes,
         models_loaded,
         elapsed_seconds: req.started.elapsed().as_secs_f64(),

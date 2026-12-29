@@ -1,4 +1,5 @@
 pub(crate) mod backend;
+mod cache;
 mod pipeline;
 mod sink;
 mod still;
@@ -19,13 +20,14 @@ use crate::gpu::{
 use crate::inspect::{
     ContactSheetCollector, CutStripCollector, TemporalAuditReport, TemporalAuditor,
 };
-use crate::lua_rt::SceneRuntime;
+use crate::lua_rt::{SceneRuntime, SceneVars, parse_scene_vars, vars_sha256};
 use crate::postprod::{CubeLut, LutSpace, PostParams, all_presets, find_preset};
 use crate::scene::RenderPass;
 use crate::sha256::sha256_bytes;
 use crate::telemetry::ShotFraming;
 use crate::video::{
-    VideoConfig, VideoPixelFormat, VideoProbeMeta, VideoWriter, resolve_video_encoder,
+    AudioPassthrough, VideoConfig, VideoPixelFormat, VideoProbeMeta, VideoWriter,
+    find_ffmpeg_ffprobe, resolve_video_encoder,
 };
 
 use super::{
@@ -80,6 +82,18 @@ pub(super) struct RenderReport {
     framing: Vec<ShotFraming>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audit: Option<TemporalAuditReport>,
+    #[cfg(feature = "audio-mix")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_audit: Option<crate::audio_mix::AudioAuditReport>,
+    #[cfg(not(feature = "audio-mix"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_audit: Option<()>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vars: Option<SceneVars>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_hit_shots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_miss_shots: Option<usize>,
     retained_meshes: usize,
     models_loaded: Vec<String>,
     elapsed_seconds: f64,
@@ -259,6 +273,7 @@ fn spawn_video_writers(
     fps: u32,
     frame_count: usize,
     pixel_format: VideoPixelFormat,
+    audio_source: Option<&AudioPassthrough>,
 ) -> Result<Vec<Option<VideoWriter>>> {
     if args.no_video {
         return Ok((0..pass_video_paths.len()).map(|_| None).collect());
@@ -268,6 +283,9 @@ fn spawn_video_writers(
     let mut writers = Vec::with_capacity(concurrent_writers);
     for (idx, p_path) in pass_video_paths.iter().enumerate() {
         let lossless_data = args.data_lossless && !passes[idx].is_visual();
+        let attach_audio = (passes[idx] == RenderPass::Guide)
+            .then(|| audio_source.cloned())
+            .flatten();
         let video_cfg = VideoConfig {
             width,
             height,
@@ -278,7 +296,7 @@ fn spawn_video_writers(
             concurrent_writers,
             pixel_format,
             lossless_data,
-            audio_source: None,
+            audio_source: attach_audio,
         };
         writers.push(Some(VideoWriter::spawn(p_path, &video_cfg, &resolved_enc)?));
     }
@@ -320,13 +338,18 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         );
     }
     let scene_sha256 = sha256_bytes(scene_source.as_bytes());
+    let scene_vars = parse_scene_vars(&args.vars)?;
     let scene_root = match args.scene.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     let registry = Arc::new(AssetRegistry::new(scene_root, args.assets_dir.clone()));
-    let mut rt =
-        SceneRuntime::load_source_with_registry(&scene_name, &scene_source, Arc::clone(&registry))?;
+    let mut rt = SceneRuntime::load_source_with_registry_and_vars(
+        &scene_name,
+        &scene_source,
+        Arc::clone(&registry),
+        &scene_vars,
+    )?;
     let fps = rt.info.fps;
     let inline_post = build_inline_post_config(&args, fps)?;
     if inline_post.is_some() && !passes.contains(&RenderPass::Guide) {
@@ -405,9 +428,18 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     } else {
         RenderPass::Guide
     };
+    #[cfg(feature = "overlay-2d")]
+    let has_overlay = rt.has_overlay();
+    #[cfg(not(feature = "overlay-2d"))]
+    let has_overlay = false;
+    let has_transitions = pipeline::has_transitions_in_range(&rt, start_frame, count);
     let has_data_lossless = args.data_lossless && passes.iter().any(|p| !p.is_visual());
-    let prefer_nv12 =
-        !args.no_video && !has_data_lossless && width.is_multiple_of(2) && height.is_multiple_of(2);
+    let prefer_nv12 = !args.no_video
+        && !has_data_lossless
+        && !has_overlay
+        && !has_transitions
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2);
     let mut renderer = FrameRenderer::open_with_options(
         width,
         height,
@@ -446,6 +478,94 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
             height,
         )
     });
+    // Optional content-addressed shot caching (--cache <dir>) for multi-shot single-pass renders.
+    if let Some(ref cache_dir) = args.cache
+        && !args.no_video
+        && !is_multi_pass
+        && args.shot.is_none()
+        && args.start.is_none()
+        && args.frames.is_none()
+        && rt.info.shots.len() >= 2
+        && !has_transitions
+    {
+        return run_cached_render(
+            &args,
+            &mut rt,
+            &registry,
+            &scene_name,
+            &scene_source,
+            &scene_sha256,
+            passes[0],
+            width,
+            height,
+            fps,
+            depth_range,
+            inline_post.as_ref(),
+            cache_dir,
+            &paths,
+            started,
+        );
+    }
+
+    // Optional pure-Rust audio mixing + voice ducking (attached strictly to `guide`).
+    #[cfg_attr(not(feature = "audio-mix"), allow(unused_mut))]
+    let mut temp_audio_cleanup: Option<PathBuf> = None;
+    #[cfg(feature = "audio-mix")]
+    let (audio_source, audio_audit): (
+        Option<AudioPassthrough>,
+        Option<crate::audio_mix::AudioAuditReport>,
+    ) = if !args.no_audio
+        && !args.no_video
+        && !rt.audio_clips.is_empty()
+        && passes.contains(&RenderPass::Guide)
+    {
+        let ff = find_ffmpeg_ffprobe().map(|(f, _)| f).ok();
+        let total_samples = ((count as f64) * (crate::audio_mix::MIX_SAMPLE_RATE as f64)
+            / (fps.max(1) as f64))
+            .round() as usize;
+        let offset_sec = start_frame as f64 / fps.max(1) as f64;
+        let shifted: Vec<_> = rt
+            .audio_clips
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                if c.at_sec < offset_sec {
+                    c.trim_start_sec += offset_sec - c.at_sec;
+                    c.at_sec = 0.0;
+                } else {
+                    c.at_sec -= offset_sec;
+                }
+                c
+            })
+            .collect();
+        let (mixed, audit_rep) = crate::audio_mix::mix_audio_clips_with_master(
+            &shifted,
+            &registry,
+            total_samples,
+            ff.as_deref(),
+            rt.audio_master.as_ref(),
+        )?;
+        let wav_path = paths.pass_video_paths[0].with_extension("mix-tmp.wav");
+        crate::audio_mix::write_wav_i16_atomic(
+            &wav_path,
+            &mixed,
+            crate::audio_mix::MIX_SAMPLE_RATE,
+        )?;
+        temp_audio_cleanup = Some(wav_path.clone());
+        (
+            Some(AudioPassthrough {
+                source_path: wav_path,
+                start_sec: None,
+                duration_sec: Some(count as f64 / fps.max(1) as f64),
+            }),
+            audit_rep,
+        )
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "audio-mix"))]
+    let (audio_source, audio_audit): (Option<AudioPassthrough>, Option<()>) = (None, None);
+
     let writers = spawn_video_writers(
         &args,
         &passes,
@@ -455,6 +575,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         fps,
         count,
         pixel_format,
+        audio_source.as_ref(),
     )?;
     let encoder_used = writers
         .first()
@@ -486,6 +607,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let seq_cfg = SequenceConfig {
         scene_name: &scene_name,
         scene_source: &scene_source,
+        vars: &scene_vars,
         registry: &registry,
         midpoint_shots: &shot_plan.midpoint_shots,
         passes: &passes,
@@ -516,6 +638,9 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         &paths.sheet_out_path,
         &paths.cuts_out_path,
     )?;
+    if let Some(wav) = temp_audio_cleanup {
+        let _ = std::fs::remove_file(wav);
+    }
     let pass_outputs = sink_out.pass_outputs;
     let sheet_path = sink_out.sheet_path;
     let cuts_path = sink_out.cuts_path;
@@ -557,6 +682,14 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         pass_outputs,
         framing: framing_records,
         audit: sink_out.audit,
+        audio_audit,
+        vars: if scene_vars.is_empty() {
+            None
+        } else {
+            Some(scene_vars)
+        },
+        cache_hit_shots: None,
+        cache_miss_shots: None,
         retained_meshes,
         models_loaded,
         elapsed_seconds: started.elapsed().as_secs_f64(),
@@ -662,4 +795,244 @@ pub(super) fn emit_render_report(report: &RenderReport, json: bool) {
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cached_render(
+    args: &RenderArgs,
+    rt: &mut SceneRuntime,
+    registry: &Arc<AssetRegistry>,
+    scene_name: &str,
+    scene_source: &str,
+    scene_sha256: &str,
+    pass: RenderPass,
+    width: u32,
+    height: u32,
+    fps: u32,
+    depth_range: Option<(f32, f32)>,
+    inline_post: Option<&InlinePostConfig>,
+    cache_dir: &Path,
+    paths: &RenderPaths,
+    started: Instant,
+) -> Result<()> {
+    std::fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create cache dir {}", cache_dir.display()))?;
+    let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
+    let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
+    let enc_name = resolved_enc.selected.as_str().to_string();
+    let shots = rt.info.shots.clone();
+    let mut segments = Vec::with_capacity(shots.len());
+    let mut cache_hits = 0usize;
+    let mut framing_records = Vec::new();
+    let eval_pass = if pass.is_clean() {
+        RenderPass::Clean
+    } else {
+        RenderPass::Guide
+    };
+    #[cfg(feature = "overlay-2d")]
+    let has_overlay = rt.has_overlay();
+    #[cfg(not(feature = "overlay-2d"))]
+    let has_overlay = false;
+    let prefer_nv12 = !(args.data_lossless && !pass.is_visual())
+        && !has_overlay
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2);
+
+    let mut renderer = FrameRenderer::open_with_options(
+        width,
+        height,
+        args.software,
+        args.cpu_raster,
+        args.msaa,
+        resolve_jobs(args.jobs, rt.info.total_frames)?,
+        prefer_nv12,
+    );
+    renderer.set_shadow_mode(args.shadows);
+    if let Some(ip) = inline_post {
+        renderer.configure_inline_post(ip)?;
+    }
+    let pixel_format = renderer.pixel_format();
+    let adapter = renderer.adapter_info().clone();
+    let zero_copy = renderer.is_zero_copy_readback();
+    let msaa = renderer.msaa_samples();
+
+    // Pre-evaluate representative frames once so AssetRegistry records all transitive `.glb`/overlay deps.
+    for s in &shots {
+        let _ = rt.evaluate_frame(s.first, eval_pass)?;
+        #[cfg(feature = "overlay-2d")]
+        if has_overlay {
+            let _ = rt.render_overlay_for_frame(s.first, width, height, None);
+        }
+    }
+    let deps_hash = registry.deps_sha256();
+    let cached_vars = rt.vars.clone();
+    let vars_hash = vars_sha256(&cached_vars);
+    let post_hash = inline_post.map_or_else(
+        || "none".to_string(),
+        |ip| {
+            let mut h = String::new();
+            for sp in &ip.specs {
+                h.push_str(&sp.wgsl);
+                h.push('|');
+            }
+            h.push_str(&format!("{:?}|{}", ip.params, ip.lut.is_some()));
+            sha256_bytes(h.as_bytes())
+        },
+    );
+
+    for s in &shots {
+        let key = cache::shot_cache_key(
+            scene_sha256,
+            &deps_hash,
+            &vars_hash,
+            &post_hash,
+            pass,
+            width,
+            height,
+            fps,
+            msaa,
+            args.guides,
+            args.shadows,
+            args.data_lossless && !pass.is_visual(),
+            depth_range,
+            s.shot,
+            s.first,
+            s.frames,
+            &enc_name,
+        );
+        let seg_path = cache::shot_cache_path(cache_dir, &key);
+        if seg_path.is_file() {
+            cache_hits += 1;
+            segments.push(seg_path);
+            continue;
+        }
+        let writer = VideoWriter::spawn(
+            &seg_path,
+            &VideoConfig {
+                width,
+                height,
+                fps,
+                fps_rate: None,
+                frame_count: s.frames,
+                draft: args.draft,
+                concurrent_writers: 1,
+                pixel_format,
+                lossless_data: args.data_lossless && !pass.is_visual(),
+                audio_source: None,
+            },
+            &resolved_enc,
+        )?;
+        let mut sink = FrameSink::new(
+            vec![Some(writer)],
+            None,
+            None,
+            None,
+            pixel_format,
+            width,
+            height,
+            fps,
+        );
+        let empty_mid = HashMap::new();
+        let seq_cfg = SequenceConfig {
+            scene_name,
+            scene_source,
+            vars: &cached_vars,
+            registry,
+            midpoint_shots: &empty_mid,
+            passes: &[pass],
+            eval_pass,
+            width,
+            height,
+            fps,
+            total_frames: rt.info.total_frames,
+            start_frame: s.first,
+            count: s.frames,
+            effective_jobs: resolve_jobs(args.jobs, s.frames)?,
+            guides: args.guides,
+            shadow_mode: args.shadows,
+            depth_range,
+            post_params: inline_post.map(|ip| &ip.params),
+        };
+        run_sequence(&mut renderer, rt, &mut sink, &seq_cfg, &mut framing_records)?;
+        let _ = sink.finish(
+            &[pass],
+            std::slice::from_ref(&seg_path),
+            &paths.sheet_out_path,
+            &paths.cuts_out_path,
+        )?;
+        segments.push(seg_path);
+    }
+
+    let out_mp4 = &paths.pass_video_paths[0];
+    let video_meta = cache::concat_mp4_segments(
+        &ffmpeg,
+        &ffprobe,
+        &segments,
+        out_mp4,
+        fps,
+        rt.info.total_frames,
+        width,
+        height,
+    )?;
+    let video_sha = crate::sha256::sha256_file(out_mp4)?;
+    eprintln!(
+        "cache: {cache_hits}/{} shot(s) reused from {}",
+        shots.len(),
+        cache_dir.display()
+    );
+    let (retained_meshes, models_loaded) = registry.retained_summary();
+    let pass_out = PassOutputReport {
+        pass: pass.as_str().to_string(),
+        video_path: Some(out_mp4.display().to_string()),
+        video_sha256: Some(video_sha.clone()),
+        still_path: None,
+        video: Some(video_meta.clone()),
+    };
+    let report = RenderReport {
+        schema_version: crate::cli::SCHEMA_VERSION,
+        ok: true,
+        scene: rt.path.clone(),
+        scene_sha256: scene_sha256.to_string(),
+        pass: pass.as_str().to_string(),
+        width,
+        height,
+        fps,
+        start_frame: 0,
+        frame_count: rt.info.total_frames,
+        jobs: resolve_jobs(args.jobs, rt.info.total_frames)?,
+        msaa,
+        guides: args.guides,
+        shadows: args.shadows.as_str().to_string(),
+        data_lossless: args.data_lossless,
+        post_passes: inline_post.map_or(0, InlinePostConfig::pass_count),
+        post_uses_gbuffer: inline_post.is_some_and(InlinePostConfig::uses_gbuffer),
+        depth_range: depth_range.map(|(n, f)| [n, f]),
+        zero_copy_readback: zero_copy,
+        encoder: Some(enc_name),
+        adapter,
+        video_path: Some(out_mp4.display().to_string()),
+        video_sha256: Some(video_sha),
+        still_path: None,
+        contact_sheet_path: None,
+        cuts_path: None,
+        manifest_path: Some(paths.manifest_path.display().to_string()),
+        video: Some(video_meta),
+        pass_outputs: vec![pass_out],
+        framing: framing_records,
+        audit: None,
+        audio_audit: None,
+        vars: if rt.vars.is_empty() {
+            None
+        } else {
+            Some(rt.vars.clone())
+        },
+        cache_hit_shots: Some(cache_hits),
+        cache_miss_shots: Some(shots.len().saturating_sub(cache_hits)),
+        retained_meshes,
+        models_loaded,
+        elapsed_seconds: started.elapsed().as_secs_f64(),
+    };
+    write_manifest(&paths.manifest_path, &report)?;
+    emit_render_report(&report, args.json);
+    Ok(())
 }

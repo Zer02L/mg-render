@@ -331,6 +331,7 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             width: tw,
             height: th,
             scale_needed,
+            crop: None,
             start_frame: args.start,
             frame_count: args.frames,
             r_frame_rate: meta.r_frame_rate.clone(),

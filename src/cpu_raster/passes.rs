@@ -4,7 +4,7 @@ use crate::scene::smoothstep;
 
 use super::raster::{FrameContext, TriSetup};
 use super::shading::{
-    ground_grid_factor, matte_color, matte_color_u8, normal_to_u8, shade_vertex_rgb,
+    ground_grid_factor, matte_color, matte_color_u8, normal_to_u8, shade_pbr_rgb, shade_vertex_rgb,
     shade_vertex_rgb_lit, wire_ink_from_red, wire_line_color,
 };
 use super::shadow_map::CpuShadowMap;
@@ -499,7 +499,7 @@ pub(super) fn raster_guide(
                         zbuf[px_idx] = depth_rev;
                         let z = 1.0 / inv_z.max(1e-12);
                         let pix_x = (x as f32) - 0.5 * ctx.wf;
-                        let wp = if draw_grid || use_shadow_map {
+                        let wp = if draw_grid || use_shadow_map || ctx.pbr {
                             ctx.origin + ctx.forward * z + ctx.right * (pix_x * z * ctx.inv_focal)
                                 - ctx.up * (pix_y * z * ctx.inv_focal)
                         } else {
@@ -510,7 +510,19 @@ pub(super) fn raster_guide(
                             _ => 1.0,
                         };
                         let mut surf_rgb = if flat_shading {
-                            if use_shadow_map {
+                            if ctx.pbr {
+                                shade_pbr_rgb(
+                                    unlit_rgb,
+                                    geom_normal,
+                                    wp,
+                                    ctx.origin,
+                                    ctx.sun,
+                                    ctx.horizon,
+                                    ctx.zenith,
+                                    is_ink,
+                                    sun_vis,
+                                )
+                            } else if use_shadow_map {
                                 shade_vertex_rgb_lit(
                                     unlit_rgb,
                                     geom_normal,
@@ -535,7 +547,21 @@ pub(super) fn raster_guide(
                             ];
                             let raw_n = (s.n[0] * b0w + s.n[1] * b1w + s.n[2] * b2w) * z;
                             let vn = raw_n / raw_n.length().max(1e-10);
-                            shade_vertex_rgb_lit(base_rgb, vn, ctx.sun, is_ink, sun_vis)
+                            if ctx.pbr {
+                                shade_pbr_rgb(
+                                    base_rgb,
+                                    vn,
+                                    wp,
+                                    ctx.origin,
+                                    ctx.sun,
+                                    ctx.horizon,
+                                    ctx.zenith,
+                                    is_ink,
+                                    sun_vis,
+                                )
+                            } else {
+                                shade_vertex_rgb_lit(base_rgb, vn, ctx.sun, is_ink, sun_vis)
+                            }
                         };
                         if draw_grid {
                             let z_px = 1.0 / (inv_z + s.inv_z_dx).max(1e-6);

@@ -6,14 +6,16 @@ mod primitives;
 use anyhow::{Context, Result, bail};
 use glam::{Mat3, Vec3};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use crate::scene::{MeshId, MeshTriangle};
 
 use glb::parse_glb_file;
-use primitives::{build_primitive_mesh, build_telemetry_points};
+use primitives::{
+    build_extrude_mesh, build_lathe_mesh, build_primitive_mesh, build_telemetry_points,
+};
 
 pub const MAX_GLB_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_GLB_VERTICES: usize = 500_000;
@@ -28,6 +30,20 @@ pub enum PrimitiveKey {
     Sphere(u8),
     Cylinder(u8),
     Cone(u8),
+}
+
+/// Hashable key for cached procedural `lathe`/`extrude` meshes inside `AssetRegistry`.
+fn procedural_hash_bytes(tag: &str, pts: &[(f32, f32)], extra: &[u32]) -> String {
+    let mut raw = Vec::with_capacity(tag.len() + pts.len() * 8 + extra.len() * 4);
+    raw.extend_from_slice(tag.as_bytes());
+    for &(x, y) in pts {
+        raw.extend_from_slice(&x.to_bits().to_le_bytes());
+        raw.extend_from_slice(&y.to_bits().to_le_bytes());
+    }
+    for &e in extra {
+        raw.extend_from_slice(&e.to_le_bytes());
+    }
+    crate::sha256::sha256_bytes(&raw)
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -183,6 +199,48 @@ impl LocalAssetCache {
         self.models.insert(rel_path.to_string(), handle);
         Ok(handle)
     }
+
+    pub fn get_or_create_lathe(
+        &mut self,
+        profile: &[(f32, f32)],
+        segments: usize,
+        close_caps: bool,
+    ) -> Result<MeshHandle> {
+        let key = format!(
+            "proc:lathe:{}",
+            procedural_hash_bytes("lathe", profile, &[segments as u32, u32::from(close_caps)])
+        );
+        if let Some(&h) = self.models.get(&key) {
+            return Ok(h);
+        }
+        let mesh = self
+            .registry
+            .get_or_create_lathe(&key, profile, segments, close_caps)?;
+        let handle = MeshHandle::from(mesh.as_ref());
+        self.models.insert(key, handle);
+        Ok(handle)
+    }
+
+    pub fn get_or_create_extrude(
+        &mut self,
+        poly: &[(f32, f32)],
+        depth: f32,
+        bevel: f32,
+    ) -> Result<MeshHandle> {
+        let key = format!(
+            "proc:extrude:{}",
+            procedural_hash_bytes("extrude", poly, &[depth.to_bits(), bevel.to_bits()])
+        );
+        if let Some(&h) = self.models.get(&key) {
+            return Ok(h);
+        }
+        let mesh = self
+            .registry
+            .get_or_create_extrude(&key, poly, depth, bevel)?;
+        let handle = MeshHandle::from(mesh.as_ref());
+        self.models.insert(key, handle);
+        Ok(handle)
+    }
 }
 
 pub struct RegistryInner {
@@ -192,6 +250,7 @@ pub struct RegistryInner {
     by_path: HashMap<PathBuf, MeshId>,
     rel_path_cache: HashMap<String, MeshId>,
     loaded_model_paths: Vec<String>,
+    deps: BTreeMap<PathBuf, String>,
 }
 
 pub struct AssetRegistry {
@@ -214,6 +273,7 @@ impl AssetRegistry {
                 by_path: HashMap::new(),
                 rel_path_cache: HashMap::new(),
                 loaded_model_paths: Vec::new(),
+                deps: BTreeMap::new(),
             }),
         }
     }
@@ -234,6 +294,46 @@ impl AssetRegistry {
         (inner.meshes.len(), paths)
     }
 
+    /// Record a dependency file's content hash for content-addressed caching & hot-reload.
+    pub fn record_dependency_bytes(&self, canon_path: &Path, bytes: &[u8]) {
+        let hash = crate::sha256::sha256_bytes(bytes);
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.deps.insert(canon_path.to_path_buf(), hash);
+    }
+
+    /// Hash a dependency file on disk and record it in the registry (best-effort on already-read paths).
+    pub fn record_dependency_file(&self, canon_path: &Path) {
+        if let Ok(hash) = crate::sha256::sha256_file(canon_path) {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            inner.deps.insert(canon_path.to_path_buf(), hash);
+        }
+    }
+
+    /// Deterministic SHA-256 across all recorded transitive dependencies (include, glb, svg, png, srt, audio).
+    pub fn deps_sha256(&self) -> String {
+        let inner = self.read();
+        if inner.deps.is_empty() {
+            return "none".to_string();
+        }
+        let mut payload = String::new();
+        for (p, h) in &inner.deps {
+            let key = p
+                .strip_prefix(&self.scene_root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| p.display().to_string());
+            payload.push_str(&key);
+            payload.push(':');
+            payload.push_str(h);
+            payload.push('\n');
+        }
+        crate::sha256::sha256_bytes(payload.as_bytes())
+    }
+
+    /// Snapshot of all canonical dependency file paths recorded so far.
+    pub fn dependency_paths(&self) -> Vec<PathBuf> {
+        self.read().deps.keys().cloned().collect()
+    }
+
     pub fn get_or_create_primitive(&self, key: PrimitiveKey) -> Result<Arc<RetainedMesh>> {
         {
             let inner = self.read();
@@ -250,6 +350,56 @@ impl AssetRegistry {
         let mesh =
             register_mesh_locked(&mut inner, tris, aabb_min, aabb_max, telemetry_points, None)?;
         inner.by_primitive.insert(key, mesh.id);
+        Ok(mesh)
+    }
+
+    pub fn get_or_create_lathe(
+        &self,
+        cache_key: &str,
+        profile: &[(f32, f32)],
+        segments: usize,
+        close_caps: bool,
+    ) -> Result<Arc<RetainedMesh>> {
+        {
+            let inner = self.read();
+            if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+                return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+            }
+        }
+        let (tris, aabb_min, aabb_max) = build_lathe_mesh(profile, segments, close_caps);
+        let telemetry_points = build_telemetry_points(&tris, aabb_min, aabb_max);
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+            return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+        }
+        let mesh =
+            register_mesh_locked(&mut inner, tris, aabb_min, aabb_max, telemetry_points, None)?;
+        inner.rel_path_cache.insert(cache_key.to_string(), mesh.id);
+        Ok(mesh)
+    }
+
+    pub fn get_or_create_extrude(
+        &self,
+        cache_key: &str,
+        poly: &[(f32, f32)],
+        depth: f32,
+        bevel: f32,
+    ) -> Result<Arc<RetainedMesh>> {
+        {
+            let inner = self.read();
+            if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+                return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+            }
+        }
+        let (tris, aabb_min, aabb_max) = build_extrude_mesh(poly, depth, bevel);
+        let telemetry_points = build_telemetry_points(&tris, aabb_min, aabb_max);
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = inner.rel_path_cache.get(cache_key) {
+            return Ok(Arc::clone(&inner.meshes[id.0 as usize]));
+        }
+        let mesh =
+            register_mesh_locked(&mut inner, tris, aabb_min, aabb_max, telemetry_points, None)?;
+        inner.rel_path_cache.insert(cache_key.to_string(), mesh.id);
         Ok(mesh)
     }
 
@@ -272,6 +422,7 @@ impl AssetRegistry {
         }
 
         let parsed = parse_glb_file(&canon, rel_path)?;
+        self.record_dependency_file(&canon);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = inner.by_path.get(&canon) {
             inner.rel_path_cache.insert(rel_path.to_string(), id);
@@ -314,6 +465,15 @@ impl AssetRegistry {
         inner.by_path.insert(canon, mesh.id);
         inner.loaded_model_paths.push(display);
         Ok(mesh)
+    }
+
+    #[cfg(any(feature = "overlay-2d", feature = "audio-mix"))]
+    pub fn allowed_roots(&self) -> Vec<&Path> {
+        let mut roots = vec![self.scene_root.as_path()];
+        if let Some(ref extra) = self.assets_root {
+            roots.push(extra.as_path());
+        }
+        roots
     }
 
     pub fn resolve_sandboxed_luau_path(&self, rel_path: &str) -> Result<PathBuf> {

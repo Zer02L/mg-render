@@ -6,7 +6,7 @@ const BAR_COLOR: [u8; 4] = [10, 14, 20, 220];
 const TEXT_COLOR: [u8; 4] = [240, 245, 250, 255];
 pub(crate) const ACCENT_COLOR: [u8; 4] = [255, 118, 42, 255];
 
-pub(crate) fn draw_hud_label(
+pub fn draw_hud_label(
     canvas: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,

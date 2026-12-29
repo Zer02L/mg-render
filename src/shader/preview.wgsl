@@ -127,7 +127,17 @@ fn is_shadow_caster_group(g: u32) -> bool {
     return (g != 0u) && (g != 10u) && (g != 11u) && (g != 13u);
 }
 
-fn sample_shadow_map(world_pos: vec3<f32>, geom_n: vec3<f32>, group: u32, flags: u32) -> f32 {
+fn vogel_disk_sample(i: i32, count: i32, rot: f32) -> vec2<f32> {
+    let r = sqrt((f32(i) + 0.5) / f32(count));
+    let theta = f32(i) * 2.3999632 + rot;
+    return vec2<f32>(cos(theta), sin(theta)) * r;
+}
+
+fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn sample_shadow_map(world_pos: vec3<f32>, geom_n: vec3<f32>, group: u32, flags: u32, frag_xy: vec2<f32>) -> f32 {
     if (shadow_u.params.w <= 0.5 || u.settings.x != 0u || (flags & 3u) != 0u || group > 9u) {
         return 1.0;
     }
@@ -137,13 +147,16 @@ fn sample_shadow_map(world_pos: vec3<f32>, geom_n: vec3<f32>, group: u32, flags:
     let uv = vec2<f32>(lc.x * inv_w * 0.5 + 0.5, 0.5 - lc.y * inv_w * 0.5);
     let z_l = lc.z * inv_w;
 
+    // 8-tap rotated Vogel disk PCF for smooth penumbra without banding.
     let inv_res = shadow_u.params.x;
-    let o = 0.5 * inv_res;
-    let c0 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-o, -o), z_l);
-    let c1 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(o, -o), z_l);
-    let c2 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-o, o), z_l);
-    let c3 = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(o, o), z_l);
-    let pcf = (c0 + c1 + c2 + c3) * 0.25;
+    let radius = 1.65 * inv_res;
+    let rot = interleaved_gradient_noise(frag_xy) * 6.2831853;
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let off = vogel_disk_sample(i, 8, rot) * radius;
+        sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + off, z_l);
+    }
+    let pcf = sum * 0.125;
 
     let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     let border = smoothstep(0.0, 0.06, edge_d);
@@ -159,7 +172,47 @@ fn apply_lighting(col: vec3<f32>, n: vec3<f32>, sun_vis: f32) -> vec3<f32> {
     return col * shade + vec3<f32>(3.0, 5.0, 8.0);
 }
 
-fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, flags: u32, sun_vis: f32) -> vec3<f32> {
+fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vis: f32) -> vec3<f32> {
+    let albedo = pow(clamp(col / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    let v = normalize(u.origin.xyz - world_pos);
+    let l = normalize(u.light.xyz);
+    let h = normalize(v + l);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+
+    // Stylized procedural dielectric-semi-gloss PBR defaults (no extra GPU struct bytes).
+    let rough = 0.36;
+    let metallic = 0.08;
+    let a = rough * rough;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / max(3.14159265 * denom * denom, 1e-5);
+    let k = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+    let g_v = ndv / (ndv * (1.0 - k) + k);
+    let g_l = ndl / (ndl * (1.0 - k) + k);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdh, 5.0);
+    let spec = (d_ggx * g_v * g_l * fres) / max(4.0 * ndv * max(ndl, 0.001), 0.001);
+    let kd = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+    let sun_col = vec3<f32>(1.18, 1.12, 1.02) * sun_vis;
+    let direct = (kd * albedo / 3.14159265 + spec) * sun_col * ndl;
+
+    // Analytical procedural sky IBL (horizon/zenith gradient + Fresnel grazing reflection).
+    let sky_low = pow(clamp(u.horizon.rgb / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    let sky_high = pow(clamp(u.zenith.rgb / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    let r_vec = reflect(-v, n);
+    let env_t = clamp(r_vec.y * 0.8 + 0.35, 0.0, 1.0);
+    let env_col = mix(sky_low * 0.85, sky_high * 1.15, env_t);
+    let amb_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let ambient = mix(sky_low * 0.38, sky_high * 0.58 + sky_low * 0.28, amb_t) * albedo;
+    let fres_env = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+    let lin = direct + ambient + env_col * fres_env * 0.42;
+    return clamp(pow(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2)) * 255.0, vec3<f32>(0.0), vec3<f32>(255.0));
+}
+
+fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, world_pos: vec3<f32>, flags: u32, sun_vis: f32) -> vec3<f32> {
     let is_ink = (flags & 1u) != 0u;
     let is_shadow = (flags & 2u) != 0u;
     if (is_shadow) {
@@ -168,6 +221,9 @@ fn shade_surface(base_rgb: vec3<f32>, vn: vec3<f32>, flags: u32, sun_vis: f32) -
     }
     if (is_ink) {
         return base_rgb;
+    }
+    if ((u.settings.w & 4u) != 0u) {
+        return apply_pbr_lighting(base_rgb, vn, world_pos, sun_vis);
     }
     return apply_lighting(base_rgb, vn, sun_vis);
 }
@@ -544,9 +600,9 @@ fn fs_surface(v: VsOut) -> @location(0) vec4<f32> {
     let pass_id = u.settings.x;
     let vn = v.normal / max(length(v.normal), 1e-10);
     let gn = v.geom_normal / max(length(v.geom_normal), 1e-10);
-    let vis = sample_shadow_map(v.world_pos, gn, v.group, v.flags);
+    let vis = sample_shadow_map(v.world_pos, gn, v.group, v.flags, v.position.xy);
     let sun_vis = mix(1.0 - shadow_u.params.z, 1.0, vis);
-    let lit_rgb = shade_surface(v.rgb, vn, v.flags, sun_vis);
+    let lit_rgb = shade_surface(v.rgb, vn, v.world_pos, v.flags, sun_vis);
 
     if (pass_id == 1u) {
         // Uniform control flow: fwidth only runs for the wireframe pass.

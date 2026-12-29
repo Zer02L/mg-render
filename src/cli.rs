@@ -24,6 +24,8 @@ pub struct Cli {
 pub enum Command {
     /// Inspect GPU/Vulkan adapters, CPU fallback, ffmpeg, ffprobe, and encoder availability.
     Doctor(DoctorArgs),
+    /// Report compiled features, supported passes, presets, templates, and JSON schema version.
+    Capabilities(CapabilitiesArgs),
     /// List `.luau` scene files inside a workspace directory.
     List(ListArgs),
     /// Create a starter `.luau` scene file.
@@ -54,6 +56,7 @@ impl Command {
     pub fn wants_json(&self) -> bool {
         match self {
             Self::Doctor(a) => a.json,
+            Self::Capabilities(a) => a.json,
             Self::List(a) => a.json,
             Self::New(_) => false,
             Self::Validate(a) => a.json,
@@ -77,6 +80,12 @@ pub struct DoctorArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct CapabilitiesArgs {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct ListArgs {
     /// Directory to search recursively for `.luau` scenes.
     #[arg(long, default_value = "films")]
@@ -91,11 +100,17 @@ pub struct NewArgs {
     pub name: String,
     #[arg(long, default_value = "films")]
     pub dir: PathBuf,
+    /// Scene template: 3d-guide, explainer, reel-9x16, storyboard, or product-showcase.
+    #[arg(long, default_value = "3d-guide")]
+    pub template: String,
 }
 
 #[derive(Args, Debug)]
 pub struct SceneArgs {
     pub scene: PathBuf,
+    /// Repeatable typed scene variable overrides (`--set key=value`), exposed to Luau as `vars`.
+    #[arg(long = "set")]
+    pub vars: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -125,6 +140,9 @@ pub struct ValidateArgs {
     /// Number of parallel Luau VM worker threads for `--all-frames`.
     #[arg(long)]
     pub jobs: Option<usize>,
+    /// Repeatable typed scene variable overrides (`--set key=value`), exposed to Luau as `vars`.
+    #[arg(long = "set")]
+    pub vars: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -290,6 +308,18 @@ pub struct RenderArgs {
     #[arg(long)]
     pub assets_dir: Option<PathBuf>,
 
+    /// Disable mixing declarative Luau `audio = { ... }` tracks into the `guide` MP4.
+    #[arg(long)]
+    pub no_audio: bool,
+
+    /// Content-addressed shot cache directory (re-renders only changed shots, assembles via lossless ffmpeg concat).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Repeatable typed scene variable overrides (`--set key=value`), exposed to Luau as `vars`.
+    #[arg(long = "set")]
+    pub vars: Vec<String>,
+
     /// Allow overwriting existing output files (.mp4, .json, .png).
     #[arg(long)]
     pub force: bool,
@@ -342,6 +372,18 @@ pub struct PostprodArgs {
     /// Optional Adobe `.cube` 1D/3D LUT applied after preset/shader passes.
     #[arg(long)]
     pub lut: Option<PathBuf>,
+
+    /// Optional sandboxed Luau overlay script (`function(ui, beat) ... end`) composited on top of every frame.
+    #[arg(long)]
+    pub overlay: Option<PathBuf>,
+
+    /// Reframe input to a target aspect ratio (`9:16`, `1:1`, or `16:9`) via center crop inside the decoder.
+    #[arg(long)]
+    pub aspect: Option<String>,
+
+    /// Reframe input using an explicit crop rectangle `x,y,w,h` inside the decoder.
+    #[arg(long)]
+    pub crop: Option<String>,
 
     /// Blend factor for `--lut` (0.0..=1.0).
     #[arg(long, default_value_t = 1.0)]

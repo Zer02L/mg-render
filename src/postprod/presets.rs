@@ -45,6 +45,13 @@ const FOG_HAZE: &str = include_str!("../shader/presets/fog_haze.wgsl");
 const RECOLOR_BLOOM_H: &str = include_str!("../shader/presets/recolor_bloom_h.wgsl");
 const RECOLOR_BLOOM_V: &str = include_str!("../shader/presets/recolor_bloom_v.wgsl");
 const RECOLOR_COMPOSITE: &str = include_str!("../shader/presets/recolor_composite.wgsl");
+const GTAO: &str = include_str!("../shader/presets/gtao.wgsl");
+const SSR: &str = include_str!("../shader/presets/ssr.wgsl");
+const SDF_RAYMARCH: &str = include_str!("../shader/presets/sdf_raymarch.wgsl");
+const VOLUMETRIC_FOG: &str = include_str!("../shader/presets/volumetric_fog.wgsl");
+const SOFT_SMOKE: &str = include_str!("../shader/presets/soft_smoke.wgsl");
+const STYLIZED_FIRE: &str = include_str!("../shader/presets/stylized_fire.wgsl");
+const GOD_RAYS: &str = include_str!("../shader/presets/god_rays.wgsl");
 
 static BUILTIN_PRESETS: &[PostPreset] = &[
     PostPreset {
@@ -408,6 +415,174 @@ static BUILTIN_PRESETS: &[PostPreset] = &[
             },
         ],
     },
+    PostPreset {
+        name: "gtao",
+        category: "lighting",
+        signature: "Stateless G-buffer ambient occlusion (golden-angle spiral) with short sun contact shadows.",
+        optics: "8-tap camera-depth horizon occlusion weighted by normal agreement plus 4-step sun contact shadow rays over depth_tex and normal_tex (GPU-only inline G-buffer).",
+        risk: "High strength or large radius darkens flat grazing walls and broad interior planes.",
+        check: "Verify foot/wheel ground contact shadows brighten silhouettes without dirtying open skies or walls.",
+        bypass: "Unprocessed guide frame (no AO).",
+        params_doc: &["params0 = [strength, radius_px, bias, contact_strength]"],
+        default_params_json: r#"{
+  "params0": [0.72, 18.0, 0.06, 0.5]
+}"#,
+        tags: &[
+            "gtao",
+            "ao",
+            "ambient",
+            "occlusion",
+            "contact",
+            "gbuffer",
+            "lighting",
+        ],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "gtao.wgsl",
+            wgsl: GTAO,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "ssr",
+        category: "lighting",
+        signature: "Lightweight stateless screen-space reflections with Fresnel gating over G-buffer depth and normals.",
+        optics: "14-step screen-space ray march with sky fallback and grazing Fresnel blend using depth_tex and normal_tex.",
+        risk: "Large step sizes miss thin geometry or show reflections of off-screen foreground objects fading at frame edges.",
+        check: "Inspect glossy floors or wet road angles during camera pans for smooth edge fadeout.",
+        bypass: "Unprocessed guide frame.",
+        params_doc: &["params0 = [strength, step_px, thickness, fresnel_power]"],
+        default_params_json: r#"{
+  "params0": [0.42, 12.0, 1.6, 3.0]
+}"#,
+        tags: &["ssr", "reflection", "glossy", "wet", "gbuffer", "lighting"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "ssr.wgsl",
+            wgsl: SSR,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "sdf-raymarch",
+        category: "stylized",
+        signature: "Analytical stateless SDF raymarcher (smooth union metaballs + torus) occluded by scene depth_tex.",
+        optics: "48-step sphere tracing with polynomial smooth union (smin), central-difference normals, Blinn-Phong specular, and hard depth test against real 3D geometry.",
+        risk: "Center coordinates live in camera-relative space; verify composition across shots with different lenses.",
+        check: "Confirm SDF sculpture hides cleanly behind closer foreground meshes via depth_tex.",
+        bypass: "Unprocessed guide frame.",
+        params_doc: &[
+            "params0 = [blend_strength, smooth_k, scale, orbit_speed]",
+            "params1 = [center_x, center_y, center_z, hue_shift]",
+        ],
+        default_params_json: r#"{
+  "params0": [1.0, 0.42, 1.0, 1.0],
+  "params1": [0.0, 0.0, 5.2, 0.0]
+}"#,
+        tags: &["sdf", "raymarch", "metaball", "smooth", "gbuffer", "3d"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "sdf_raymarch.wgsl",
+            wgsl: SDF_RAYMARCH,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "volumetric-fog",
+        category: "atmosphere",
+        signature: "Depth-aware animated FBM ground fog layered cleanly across real 3D distances (O(1) seek).",
+        optics: "Exponential depth extinction from depth_tex modulated by vertical falloff and 4-octave scrolling FBM noise.",
+        risk: "Overly dense fog washes out distant landmarks and reduces silhouette contrast on wide shots.",
+        check: "Verify foreground actors remain crisp while background planes separate naturally.",
+        bypass: "Unprocessed guide frame.",
+        params_doc: &[
+            "params0 = [density, max_dist_m, height_falloff, scroll_speed]",
+            "params1 = [tint_r, tint_g, tint_b, noise_scale]",
+        ],
+        default_params_json: r#"{
+  "params0": [0.55, 28.0, 1.35, 0.14],
+  "params1": [0.68, 0.74, 0.82, 3.6]
+}"#,
+        tags: &["fog", "volumetric", "fbm", "atmosphere", "depth", "gbuffer"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "volumetric_fog.wgsl",
+            wgsl: VOLUMETRIC_FOG,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "soft-smoke",
+        category: "atmosphere",
+        signature: "Stateless rising curl-FBM smoke plume with soft depth fading against scene geometry.",
+        optics: "Single-pass analytical rising plume shaped with exponential falloff, animated sway, 4-octave FBM erosion, and depth_tex soft fade.",
+        risk: "Bright plumes behind white actors lower legibility; keep opacity moderate on guide passes.",
+        check: "Jump to two distant frames (`--still`) to confirm deterministic stateless motion.",
+        bypass: "Unprocessed guide frame.",
+        params_doc: &[
+            "params0 = [opacity, origin_x, origin_y, width]",
+            "params1 = [rise_speed, scale, warmth, fade_depth_m]",
+        ],
+        default_params_json: r#"{
+  "params0": [0.72, 0.5, 0.88, 0.16],
+  "params1": [0.75, 6.0, 0.35, 12.0]
+}"#,
+        tags: &["smoke", "plume", "fx", "fbm", "volumetric", "gbuffer"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "soft_smoke.wgsl",
+            wgsl: SOFT_SMOKE,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "stylized-fire",
+        category: "atmosphere",
+        signature: "Additive stateless FBM fire plume with hot yellow-white core and red-orange outer tongues.",
+        optics: "Tapered analytical flame envelope eroded by rising 4-octave FBM noise mapped through a 3-stop thermal ramp.",
+        risk: "High intensity can clip nearby highlights unless paired with bloom or gentle shoulder rolloff.",
+        check: "Verify flame anchors cleanly to the intended prop UV coordinates across camera cuts.",
+        bypass: "Unprocessed frame.",
+        params_doc: &[
+            "params0 = [intensity, origin_x, origin_y, width]",
+            "params1 = [height, speed, scale, core_heat]",
+        ],
+        default_params_json: r#"{
+  "params0": [1.25, 0.5, 0.88, 0.14],
+  "params1": [0.46, 2.2, 7.5, 1.15]
+}"#,
+        tags: &["fire", "flame", "fx", "glow", "fbm", "stylized"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "stylized_fire.wgsl",
+            wgsl: STYLIZED_FIRE,
+            scale_div: 1,
+        }],
+    },
+    PostPreset {
+        name: "god-rays",
+        category: "lighting",
+        signature: "Radial volumetric light shafts radiating from a configurable sun position.",
+        optics: "16-tap radial luminance occlusion march weighted by exponential decay and warm-to-cool tint.",
+        risk: "Low luminance threshold floods bright skies with milky streaks.",
+        check: "Keep threshold above midtone ground luminance so shafts carve cleanly behind silhouettes.",
+        bypass: "Unprocessed frame.",
+        params_doc: &[
+            "params0 = [intensity, sun_x, sun_y, decay]",
+            "params1 = [threshold, density, tint_warmth, unused]",
+        ],
+        default_params_json: r#"{
+  "params0": [0.42, 0.72, 0.22, 0.92],
+  "params1": [0.58, 0.85, 0.65, 0.0]
+}"#,
+        tags: &["god-rays", "shafts", "sun", "volumetric", "lighting"],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "god_rays.wgsl",
+            wgsl: GOD_RAYS,
+            scale_div: 1,
+        }],
+    },
 ];
 
 pub fn all_presets() -> &'static [PostPreset] {
@@ -498,7 +673,7 @@ mod tests {
 
     #[test]
     fn all_builtin_presets_validate_and_have_complete_metadata() {
-        assert_eq!(all_presets().len(), 13);
+        assert_eq!(all_presets().len(), 20);
         let mut names = HashSet::new();
         for p in all_presets() {
             assert!(names.insert(p.name), "duplicate preset name: {}", p.name);

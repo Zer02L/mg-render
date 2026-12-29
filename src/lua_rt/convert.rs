@@ -195,6 +195,13 @@ pub(crate) fn opt_i32(args: &[Value], idx: usize, default: i32) -> mlua::Result<
 }
 
 pub(crate) fn parse_model_opts(tbl: &Table) -> mlua::Result<ModelOpts> {
+    parse_model_opts_with_extra(tbl, &[])
+}
+
+pub(crate) fn parse_model_opts_with_extra(
+    tbl: &Table,
+    extra_ignored: &[&str],
+) -> mlua::Result<ModelOpts> {
     let mut opts = ModelOpts::default();
     for pair in tbl.pairs::<Value, Value>() {
         let (k, v) = pair?;
@@ -239,6 +246,7 @@ pub(crate) fn parse_model_opts(tbl: &Table) -> mlua::Result<ModelOpts> {
                     }
                 };
             }
+            other if extra_ignored.contains(&other) => {}
             other => {
                 return Err(mlua::Error::runtime(format!(
                     "unknown scene:model option {other:?}; allowed keys: height, width, depth, scale, anchor, rot, group, tint, color, shadows"

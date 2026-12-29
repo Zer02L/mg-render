@@ -419,17 +419,21 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
 
     let (ffmpeg, ffprobe) = find_ffmpeg_ffprobe()?;
     let meta = probe_input_video(&ffprobe, &args.input)?;
-    let for_video = args.still.is_none() && !args.no_video;
-    let (width, height) = resolve_post_dims(
+    let crop = parse_post_crop(
         meta.width,
         meta.height,
-        args.width,
-        args.height,
-        args.draft,
-        for_video,
-    );
+        args.aspect.as_deref(),
+        args.crop.as_deref(),
+    )?;
+    let (src_w, src_h) = match crop {
+        Some([_, _, cw, ch]) => (cw, ch),
+        None => (meta.width, meta.height),
+    };
+    let for_video = args.still.is_none() && !args.no_video;
+    let (width, height) =
+        resolve_post_dims(src_w, src_h, args.width, args.height, args.draft, for_video);
     validate_resolution(width, height, for_video)?;
-    let scale_needed = (width, height) != (meta.width, meta.height);
+    let scale_needed = (width, height) != (src_w, src_h);
 
     if let Some(still_frame) = args.still {
         if let Some(total) = meta.nb_frames
@@ -557,7 +561,22 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     }
     check_no_overwrite(&guarded, args.force)?;
 
-    let prefer_nv12 = !args.no_video && width.is_multiple_of(2) && height.is_multiple_of(2);
+    #[cfg(feature = "overlay-2d")]
+    let overlay_rt = match args.overlay.as_deref() {
+        Some(p) => Some(crate::lua_rt::OverlayScriptRuntime::load_file(p)?),
+        None => None,
+    };
+    #[cfg(not(feature = "overlay-2d"))]
+    if args.overlay.is_some() {
+        bail!("--overlay requires building mg-render with the `overlay-2d` feature");
+    }
+    #[cfg(feature = "overlay-2d")]
+    let has_overlay = overlay_rt.is_some();
+    #[cfg(not(feature = "overlay-2d"))]
+    let has_overlay = false;
+
+    let prefer_nv12 =
+        !args.no_video && !has_overlay && width.is_multiple_of(2) && height.is_multiple_of(2);
     let mut renderer = PostprodRenderer::new(
         width,
         height,
@@ -597,7 +616,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         let resolved_enc = resolve_video_encoder(args.hw, args.draft)?;
         let audio_source = copy_audio.then(|| AudioPassthrough {
             source_path: args.input.clone(),
-            start_sec: (start_frame > 0).then(|| start_frame as f64 / meta.fps),
+            start_sec: (start_frame > 0).then_some(start_frame as f64 / meta.fps),
             duration_sec: Some(count as f64 / meta.fps),
         });
         let video_cfg = VideoConfig {
@@ -634,6 +653,12 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
         height,
         frame_bytes,
         fps_u32: meta.fps.round().max(1.0) as u32,
+        #[cfg(feature = "overlay-2d")]
+        fps_f64: meta.fps,
+        #[cfg(feature = "overlay-2d")]
+        frame_count: count,
+        #[cfg(feature = "overlay-2d")]
+        overlay: overlay_rt,
     };
 
     let mut reader = VideoReader::spawn(
@@ -643,6 +668,7 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             width,
             height,
             scale_needed,
+            crop,
             start_frame,
             frame_count: Some(count),
             r_frame_rate: meta.r_frame_rate.clone(),
@@ -720,4 +746,50 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
     write_manifest(&manifest_path, &report)?;
     emit_report(&report, args.json);
     Ok(())
+}
+
+fn parse_post_crop(
+    src_w: u32,
+    src_h: u32,
+    aspect: Option<&str>,
+    crop_spec: Option<&str>,
+) -> Result<Option<[u32; 4]>> {
+    if aspect.is_some() && crop_spec.is_some() {
+        bail!("--aspect and --crop are mutually exclusive");
+    }
+    if let Some(raw) = crop_spec {
+        let parts: Vec<u32> = raw
+            .split(',')
+            .map(|s| s.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| anyhow::anyhow!("--crop expects `x,y,w,h` integers (got {raw:?})"))?;
+        if parts.len() != 4 {
+            bail!("--crop expects 4 comma-separated integers `x,y,w,h` (got {raw:?})");
+        }
+        let [x, y, w, h] = [parts[0], parts[1], parts[2], parts[3]];
+        if w == 0 || h == 0 || x.saturating_add(w) > src_w || y.saturating_add(h) > src_h {
+            bail!("--crop {x},{y},{w},{h} outside source frame {src_w}x{src_h}");
+        }
+        return Ok(Some([x, y, w, h]));
+    }
+    let Some(asp) = aspect else {
+        return Ok(None);
+    };
+    let (aw, ah) = match asp.trim() {
+        "9:16" => (9u64, 16u64),
+        "1:1" => (1u64, 1u64),
+        "16:9" => (16u64, 9u64),
+        "4:5" => (4u64, 5u64),
+        other => bail!("unsupported --aspect {other:?}; expected 9:16, 1:1, 4:5, or 16:9"),
+    };
+    let sw = src_w as u64;
+    let sh = src_h as u64;
+    let (cw, ch) = if sw * ah > sh * aw {
+        (((sh * aw / ah) & !1).max(2), (sh & !1).max(2))
+    } else {
+        ((sw & !1).max(2), ((sw * ah / aw) & !1).max(2))
+    };
+    let cx = ((sw - cw) / 2) as u32;
+    let cy = ((sh - ch) / 2) as u32;
+    Ok(Some([cx, cy, cw as u32, ch as u32]))
 }

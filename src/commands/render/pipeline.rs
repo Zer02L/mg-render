@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
 use crate::gpu::{FrameConsumer, FrameTag, HeadlessRenderer, PostUniforms};
-use crate::lua_rt::{EvalFrameConfig, PreparedFrame, SceneRuntime};
+use crate::lua_rt::{EvalFrameConfig, PreparedFrame, SceneRuntime, SceneVars};
 use crate::postprod::PostParams;
-use crate::scene::{RenderPass, SceneInstance, ShadowMode, Triangle};
+use crate::scene::{RenderPass, SceneInstance, ShadowMode, Triangle, blend_transition_rgba};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 
 use super::backend::{FrameRenderer, uniforms_for_pass};
@@ -54,6 +54,7 @@ pub(super) fn eval_post_uniforms(
 pub(crate) struct SequenceConfig<'a> {
     pub(crate) scene_name: &'a str,
     pub(crate) scene_source: &'a str,
+    pub(crate) vars: &'a SceneVars,
     pub(crate) registry: &'a Arc<AssetRegistry>,
     pub(crate) midpoint_shots: &'a HashMap<usize, (usize, String)>,
     pub(crate) passes: &'a [RenderPass],
@@ -71,6 +72,14 @@ pub(crate) struct SequenceConfig<'a> {
     pub(crate) post_params: Option<&'a PostParams>,
 }
 
+pub(crate) fn has_transitions_in_range(rt: &SceneRuntime, start: usize, count: usize) -> bool {
+    let end = start + count;
+    rt.info
+        .shots
+        .iter()
+        .any(|s| s.shot >= 2 && s.transition.is_some() && s.first < end && s.end_exclusive > start)
+}
+
 pub(crate) fn run_sequence(
     renderer: &mut FrameRenderer,
     rt: &mut SceneRuntime,
@@ -78,6 +87,14 @@ pub(crate) fn run_sequence(
     cfg: &SequenceConfig<'_>,
     framing_records: &mut Vec<ShotFraming>,
 ) -> Result<()> {
+    #[cfg(feature = "overlay-2d")]
+    let need_overlay = rt.has_overlay();
+    #[cfg(not(feature = "overlay-2d"))]
+    let need_overlay = false;
+    let need_transitions = has_transitions_in_range(rt, cfg.start_frame, cfg.count);
+    if need_overlay || need_transitions {
+        return run_composited_rgba(renderer, rt, sink, cfg, framing_records, need_overlay);
+    }
     match renderer {
         FrameRenderer::CpuParallel(_) => run_cpu_parallel(sink, cfg, framing_records),
         FrameRenderer::Cpu(_) if cfg.effective_jobs > 1 => {
@@ -89,6 +106,159 @@ pub(crate) fn run_sequence(
         }
         FrameRenderer::Gpu(gpu) => run_gpu_parallel(gpu, sink, cfg, framing_records),
     }
+}
+
+fn run_composited_rgba(
+    renderer: &mut FrameRenderer,
+    rt: &mut SceneRuntime,
+    sink: &mut FrameSink,
+    cfg: &SequenceConfig<'_>,
+    framing_records: &mut Vec<ShotFraming>,
+    #[cfg_attr(not(feature = "overlay-2d"), allow(unused_variables))] need_overlay: bool,
+) -> Result<()> {
+    let mut cached_prev_shot: Option<(usize, Vec<u8>)> = None;
+
+    for i in 0..cfg.count {
+        let frame_idx = cfg.start_frame + i;
+        let (shot_num, local_frame, transition, prev_end_frame) = {
+            let (shot, local) = rt.shot_for_frame(frame_idx)?;
+            let prev_end = if shot.shot >= 2 {
+                Some(rt.shot_info(shot.shot - 1).end_exclusive - 1)
+            } else {
+                None
+            };
+            (shot.shot, local, shot.transition.clone(), prev_end)
+        };
+
+        let (_, lens_mm) = rt.evaluate_frame(frame_idx, cfg.eval_pass)?;
+        let base_u = rt.scene_data().build_uniforms_ext(
+            cfg.width,
+            cfg.height,
+            cfg.eval_pass,
+            cfg.guides,
+            cfg.depth_range,
+        )?;
+        if let Some((sn, sname)) = cfg.midpoint_shots.get(&frame_idx) {
+            let sd = rt.scene_data();
+            framing_records.push(analyze_frame_framing(
+                *sn,
+                sname,
+                frame_idx,
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                cfg.registry,
+            ));
+        }
+        let post_u = cfg.post_params.map(|p| {
+            eval_post_uniforms(
+                p,
+                cfg.width,
+                cfg.height,
+                frame_idx,
+                cfg.fps,
+                cfg.total_frames,
+            )
+        });
+        let mut bufs = {
+            let sd = rt.scene_data();
+            renderer.render_passes_one(
+                &base_u,
+                &sd.triangles,
+                &sd.instances,
+                cfg.registry,
+                cfg.passes,
+                cfg.guides,
+                post_u.as_ref(),
+            )?
+        };
+
+        // Shot transition blending (Guide pass only; control passes stay crisp).
+        if let Some(ref tr) = transition
+            && local_frame < tr.frames
+            && let Some(prev_f) = prev_end_frame
+            && let Some(guide_idx) = cfg.passes.iter().position(|p| *p == RenderPass::Guide)
+        {
+            let prev_buf = match cached_prev_shot.as_ref() {
+                Some((cached_f, b)) if *cached_f == prev_f => b.clone(),
+                _ => {
+                    rt.evaluate_frame(prev_f, RenderPass::Guide)?;
+                    let pu = rt.scene_data().build_uniforms_ext(
+                        cfg.width,
+                        cfg.height,
+                        RenderPass::Guide,
+                        cfg.guides,
+                        cfg.depth_range,
+                    )?;
+                    let prev_post = cfg.post_params.map(|p| {
+                        eval_post_uniforms(
+                            p,
+                            cfg.width,
+                            cfg.height,
+                            prev_f,
+                            cfg.fps,
+                            cfg.total_frames,
+                        )
+                    });
+                    let mut pb = {
+                        let sd = rt.scene_data();
+                        renderer.render_passes_one(
+                            &pu,
+                            &sd.triangles,
+                            &sd.instances,
+                            cfg.registry,
+                            &[RenderPass::Guide],
+                            cfg.guides,
+                            prev_post.as_ref(),
+                        )?
+                    };
+                    let b = pb.remove(0);
+                    cached_prev_shot = Some((prev_f, b.clone()));
+                    b
+                }
+            };
+            let t = (local_frame + 1) as f32 / (tr.frames + 1) as f32;
+            bufs[guide_idx] = blend_transition_rgba(
+                tr.kind,
+                &prev_buf,
+                &bufs[guide_idx],
+                cfg.width,
+                cfg.height,
+                t,
+            );
+        }
+
+        // 2D overlay compositing (visual Guide/Clean passes only; never depth/matte/normal/edge/wire).
+        #[cfg(feature = "overlay-2d")]
+        if need_overlay
+            && let Some(ov) =
+                rt.render_overlay_for_frame(frame_idx, cfg.width, cfg.height, Some(base_u))?
+        {
+            for (pass_idx, &p) in cfg.passes.iter().enumerate() {
+                if matches!(p, RenderPass::Guide | RenderPass::Clean) {
+                    crate::overlay::composite_pixmap_over_rgba(
+                        &mut bufs[pass_idx],
+                        cfg.width,
+                        cfg.height,
+                        &ov,
+                    );
+                }
+            }
+        }
+
+        for (pass_idx, buf) in bufs.into_iter().enumerate() {
+            sink.on_frame(
+                FrameTag {
+                    frame_idx,
+                    pass_idx,
+                    shot_num,
+                    lens_mm,
+                },
+                buf,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn run_cpu_single(
@@ -149,10 +319,11 @@ fn cpu_worker_loop(
     rgba_rx: Receiver<Vec<u8>>,
     tx: Sender<Result<PreparedCpuFrame>>,
 ) {
-    let mut worker_rt = match SceneRuntime::load_source_with_registry(
+    let mut worker_rt = match SceneRuntime::load_source_with_registry_and_vars(
         cfg.scene_name,
         cfg.scene_source,
         Arc::clone(&reg),
+        cfg.vars,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -368,14 +539,18 @@ fn gpu_worker_loop(
     irecycle_rx: Receiver<Vec<SceneInstance>>,
     tx: Sender<Result<PreparedFrame>>,
 ) {
-    let mut worker_rt =
-        match SceneRuntime::load_source_with_registry(cfg.scene_name, cfg.scene_source, reg) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(Err(e));
-                return;
-            }
-        };
+    let mut worker_rt = match SceneRuntime::load_source_with_registry_and_vars(
+        cfg.scene_name,
+        cfg.scene_source,
+        reg,
+        cfg.vars,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Err(e));
+            return;
+        }
+    };
     let mut i = worker_id;
     while i < cfg.count {
         if cancel.load(Ordering::Relaxed) {

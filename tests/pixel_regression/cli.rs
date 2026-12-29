@@ -342,7 +342,7 @@ fn presets_cli_find_show_extract_and_validate() {
     );
     let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("parse presets json");
     assert_eq!(list_json["schema_version"].as_u64(), Some(1));
-    assert_eq!(list_json["total"].as_u64(), Some(13));
+    assert_eq!(list_json["total"].as_u64(), Some(20));
 
     let find_out = run_cli(&["presets", "--find", "halation grain", "--json"]);
     assert!(find_out.status.success());

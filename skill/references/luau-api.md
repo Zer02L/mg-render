@@ -81,3 +81,40 @@ return {
 - Passes: `guide` (default per-fragment Phong + sky + ground-tinted shadows) | `wire` (anti-aliased barycentric wireframe) | `depth` (normalized depth map, optional `--depth-range near,far` or use `suggested_depth_range` from `validate`) | `matte` (semantic group ID mask) | `normal` (camera-space smooth normal map) | `edge` (silhouette & crease lineart via 3×3 Sobel on `depth`/`normal`/`matte`, no flat-face diagonals) | `clean` (empty plate without actors/props/fx).
 - Multi-pass: `--passes guide,depth,matte,wire,normal,edge` evaluates Luau and uploads geometry **once** per frame.
 - Overlays & inspection: `--guides` (thirds, 90% safe-frame, center crosshair), `--msaa 1|4` (default `4` for `guide`/`clean`/`wire`; `depth`/`matte`/`normal`/`edge` stay crisp `1x`), `--still <N> --quad-view` (2×2 PNG), `--sheet-mode auto|shots|uniform` (per-shot grid for `2..=16` shots), `mg-render diff a.png b.png`.
+
+## v2 Features: `overlay`, `audio`, `transition`
+
+### Declarative 2D Overlay (`overlay-2d` feature)
+Define `overlay = function(ui, beat) ... end` at top-level or inside any shot (and/or standalone via `mg-render postprod in.mp4 --overlay fx.luau`). Composited strictly onto visual `guide`/`clean` passes (never `depth`/`matte`/`normal`/`edge`).
+
+- `ui:width()`, `ui:height()`, `ui:project(vec(x, y, z))` → `{ x, y }` or `nil`
+- `ui:panel({ x?, y?, w?, h?, pad?, gap?, dir?, row?, bg?, border?, border_width?, radius?, align?, justify? }, function() ... end)` (`taffy` flexbox)
+- `ui:text(str, { font?, size?, color?, align?, line_height?, max_width?, outline?, outline_px?, shadow?, bold?, highlight_word?, highlight_color?, x?, y?, w? })`
+- `ui:svg(markup_or_path, { x?, y?, w?, h?, tint? })`
+- `ui:image(path, { x?, y?, w?, h?, opacity? })` (PNG, sandboxed path)
+- `ui:subtitles(path, { font?, size?, y?, color?, active_color?, bg?, style = "karaoke" | "line" | "box" })` (`.srt`, `.vtt`, Whisper word-level JSON)
+- `ui:progress(value, { x?, y?, w?, h?, fg?, bg?, radius? })`
+- `ui:bar_chart({ { label, value, color }, ... }, { x?, y?, w?, h?, font?, label_color? })`
+- `ui:callout(label, world_vec3_or_xy, label_xy?, { color?, bg?, font?, size? })`
+- Helpers: `title_card(ui, title, subtitle?, opts?)`, `lower_third(ui, name, role?, opts?)`, `caption_bar(ui, text, opts?)`, `counter(from, to, u, decimals?)`
+
+### Declarative Audio Mix & Auto-Ducking (`audio-mix` feature)
+Top-level `audio = { ... }` (muxed as AAC into `guide` MP4 only; disable with `--no-audio`). Control passes stay silent.
+
+```lua
+audio = {
+    { src = "assets/voice.wav", at = 0, role = "voice", gain_db = 0 },
+    { src = "assets/music.wav", loop = true, gain_db = -10, fade_in = 0.4, fade_out = 0.8,
+      duck = { depth_db = -14, attack_ms = 120, hold_ms = 250, release_ms = 450, merge_gap_ms = 200, curve = "equal_power" } },
+    { src = "assets/sfx.wav", at_frame = 24, role = "sfx", pan = -0.3 },
+}
+```
+Roles: `"voice"`, `"music"`, `"sfx"`. Duck curves: `"linear"`, `"equal_power"`, `"s_curve"`, `"exponential"`.
+
+### Shot Transitions
+On shot `#2+`: `transition = { type = "crossfade" | "wipe" | "dip_black" | "wgsl", frames = 12, shader = "..." }`.
+
+### Templates & Shot Cache
+- `mg-render new <name> --template 3d-guide|explainer|reel-9x16|storyboard|product-showcase`
+- `mg-render render scene.luau --cache .mg-cache --out out.mp4`
+- `mg-render capabilities --json`

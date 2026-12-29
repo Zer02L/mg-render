@@ -212,7 +212,19 @@ impl VideoWriter {
             );
         }
         if allow_audio {
-            cmd.args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+            let is_wav = cfg.audio_source.as_ref().is_some_and(|a| {
+                a.source_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            });
+            if is_wav {
+                cmd.args([
+                    "-map", "0:v:0", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k",
+                ]);
+            } else {
+                cmd.args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]);
+            }
         }
         if input_nv12 {
             cmd.args(["-color_range", "tv"]);

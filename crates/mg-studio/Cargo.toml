@@ -1,0 +1,24 @@
+[package]
+name = "mg-studio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Interactive live-preview player with hot-reload for mg-render Luau scenes"
+license = "MIT"
+
+[dependencies]
+mg-render = { path = "../.." }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+pollster = "1.0.3"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
+winit = "0.30.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }

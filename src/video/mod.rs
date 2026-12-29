@@ -8,6 +8,7 @@ mod writer;
 pub use discover::{
     FfmpegStatus, HwAccel, find_ffmpeg_ffprobe, probe_ffmpeg, resolve_video_encoder,
 };
+pub(crate) use probe::verify_mp4_ext;
 pub use probe::{VideoProbeMeta, probe_audio_media, probe_input_video};
 pub use reader::{MaskVideoConfig, VideoReader, VideoReaderConfig, decode_single_frame};
 pub(crate) use writer::spawn_stderr_reader;

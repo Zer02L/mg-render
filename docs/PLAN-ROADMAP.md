@@ -1,6 +1,6 @@
 # План развития `mg-render` (`v0.2` → `v1.0`)
 
-> **Статус:** `v1.0.0` выпущена — закрыты все основные этапы дорожной карты (`v0.1`–`v1.0`): [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md), `v0.3` (`.glb` + GPU-инстансинг), [PLAN-V031.md](PLAN-V031.md) (безопасность, Phong, `edge`, `OcclusionProbe`, `include()`, `GpuContext`, `validate --shader`, `schema_version: 1`, `flake.lock`), `v0.4` (`postprod`, граф WGSL-шейдеров с ping-pong, двусторонний FFmpeg-пайп с копированием аудио, keyframed `--params`) и `v1.0` (`cargo-dist 0.34.0`, GitHub Releases + установщики/апдейтер, `flake.nix` `checks`/`apps` и CI `nix flake check`). Важный опциональный бэклог — [PLAN-V032.md](PLAN-V032.md) (`v0.3.2`, Shadow Map) и [PLAN-FUTURE.md](PLAN-FUTURE.md) (Tier 2 расширения + идеи по оптимизации); `v0.5` остаётся опциональным.
+> **Статус:** `v1.0.0` выпущена — закрыты все основные этапы дорожной карты (`v0.1`–`v1.0`): [PLAN-MVP.md](PLAN-MVP.md), [PLAN-IMPROVEMENTS.md](PLAN-IMPROVEMENTS.md), [PLAN-V02.md](PLAN-V02.md), `v0.3` (`.glb` + GPU-инстансинг), [PLAN-V031.md](PLAN-V031.md) (безопасность, Phong, `edge`, `OcclusionProbe`, `include()`, `GpuContext`, `validate --shader`, `schema_version: 1`, `flake.lock`), `v0.3.2` ([PLAN-V032.md](PLAN-V032.md), Shadow Map `--shadows planar|map|off`), `v0.4` (`postprod`, граф WGSL-шейдеров с ping-pong, двусторонний FFmpeg-пайп с копированием аудио, keyframed `--params`, 13 пресетов, `--mask`, `--lut`, `--wipe`, `sample`, `audio-keys`, `track`, inline VRAM G-buffer) и `v1.0` (`cargo-dist 0.34.0`, GitHub Releases + установщики/апдейтер, `flake.nix` `checks`/`apps` и CI `nix flake check`). Актуальный план развития — [PLAN-V2.md](PLAN-V2.md).
 
 Развитие строится поверх тонкого и предсказуемого MVP (`v0.1`), описанного в [PLAN-MVP.md](PLAN-MVP.md).
 
@@ -34,8 +34,8 @@
   - **Паритет со всеми 6 пассами и `--cpu-raster`:** storage-buffer triangle pulling (`vs_instanced` + `InstanceData`) сохраняет корректные барицентрики для `wire` на индексированных мешах, плоские проекционные тени на `ground_y` и фильтрацию групп `matte`/`clean`.
   - **Песочница и лимиты для кода ИИ:** запрет path traversal и symlink escape в `scene:model(...)`, лимиты размера файла/вершин/треугольников/инстансов, генерация flat-нормалей при отсутствии нормалей, обход иерархии узлов glTF (включая non-uniform/отрицательный scale) и понятная ошибка на `KHR_draco_mesh_compression`.
 
-### `v0.3.2` (важный опциональный) — Настоящие тени через Shadow Map (`--shadows planar|map|off`)
-- [ ] **Детальный план вынесен в [PLAN-V032.md](PLAN-V032.md):** ортогональный depth-pass (`2048×2048` `Depth32Float` + `2×2` PCF на GPU, `512×512` на `--cpu-raster`), texel snapping без мерцания, тени на `SET`/`PROP` (мосты, платформы, крыши) и самозатенение при сохранении быстрого `planar` по умолчанию и `0` новых зависимостей.
+### `v0.3.2` — Настоящие тени через Shadow Map (`--shadows planar|map|off`)
+- [x] **Реализовано ([PLAN-V032.md](PLAN-V032.md)):** ортогональный depth-pass (`2048×2048` `Depth32Float` + `2×2` PCF на GPU, `512×512` на `--cpu-raster`), texel snapping без мерцания, тени на `SET`/`PROP` (мосты, платформы, крыши) и самозатенение при сохранении быстрого `planar` по умолчанию и `0` новых зависимостей.
 
 ### `v0.4` — Постпродакшн-режим (`postprod`, кастомные WGSL и граф проходов)
 - [x] **Двусторонний пайп:** `ffmpeg (decode → rgba)` → `orig_texs` upload ring (3 буфера) → fullscreen-pass с пользовательским `.wgsl` → `readback ring (3 буфера)` → `ffmpeg (encode, -map 0:v:0 -map 1:a? -c:a copy, -t <video_dur>)`.

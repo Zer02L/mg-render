@@ -83,6 +83,72 @@ pub(crate) fn shade_vertex_rgb_lit(
     }
 }
 
+/// Procedural GGX + Fresnel + analytical sky IBL matching `apply_pbr_lighting` in `preview.wgsl`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shade_pbr_rgb(
+    base_rgb: [f32; 3],
+    n: Vec3,
+    world_pos: Vec3,
+    cam_origin: Vec3,
+    sun: Vec3,
+    horizon: [f32; 3],
+    zenith: [f32; 3],
+    is_ink: bool,
+    sun_vis: f32,
+) -> [f32; 3] {
+    if is_ink {
+        return base_rgb;
+    }
+    let to_lin = |c: f32| (c / 255.0).clamp(0.0, 1.0).powf(2.2);
+    let albedo = [
+        to_lin(base_rgb[0]),
+        to_lin(base_rgb[1]),
+        to_lin(base_rgb[2]),
+    ];
+    let v = (cam_origin - world_pos).normalize_or_zero();
+    let l = sun.normalize_or_zero();
+    let h = (v + l).normalize_or_zero();
+    let ndl = n.dot(l).max(0.0);
+    let ndv = n.dot(v).max(0.001);
+    let ndh = n.dot(h).max(0.0);
+    let vdh = v.dot(h).max(0.0);
+
+    let rough = 0.36_f32;
+    let metallic = 0.08_f32;
+    let a = rough * rough;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / (std::f32::consts::PI * denom * denom).max(1e-5);
+    let k = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+    let g_v = ndv / (ndv * (1.0 - k) + k);
+    let g_l = ndl / (ndl * (1.0 - k) + k);
+    let f_pow = (1.0 - vdh).powi(5);
+    let f_env_pow = (1.0 - ndv).powi(5);
+    let sky_low = [to_lin(horizon[0]), to_lin(horizon[1]), to_lin(horizon[2])];
+    let sky_high = [to_lin(zenith[0]), to_lin(zenith[1]), to_lin(zenith[2])];
+    let r_vec = -v - n * (2.0 * (-v).dot(n));
+    let env_t = (r_vec.y * 0.8 + 0.35).clamp(0.0, 1.0);
+    let amb_t = (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
+    let sun_col = [1.18 * sun_vis, 1.12 * sun_vis, 1.02 * sun_vis];
+
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let f0 = 0.04 + (albedo[c] - 0.04) * metallic;
+        let fres = f0 + (1.0 - f0) * f_pow;
+        let spec = (d_ggx * g_v * g_l * fres) / (4.0 * ndv * ndl.max(0.001)).max(0.001);
+        let kd = (1.0 - fres) * (1.0 - metallic);
+        let direct = (kd * albedo[c] / std::f32::consts::PI + spec) * sun_col[c] * ndl;
+        let env_col = sky_low[c] * 0.85 + (sky_high[c] * 1.15 - sky_low[c] * 0.85) * env_t;
+        let amb_sky = sky_low[c] * 0.38
+            + (sky_high[c] * 0.58 + sky_low[c] * 0.28 - sky_low[c] * 0.38) * amb_t;
+        let fres_env = f0 + ((1.0 - rough).max(f0) - f0) * f_env_pow;
+        let lin = (direct + amb_sky * albedo[c] + env_col * fres_env * 0.42).clamp(0.0, 1.0);
+        out[c] = (lin.powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0);
+    }
+    out
+}
+
 #[inline]
 pub(crate) fn shade_vertex_rgb(base_rgb: [f32; 3], n: Vec3, sun: Vec3, is_ink: bool) -> [f32; 3] {
     shade_vertex_rgb_lit(base_rgb, n, sun, is_ink, 1.0)

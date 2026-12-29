@@ -7,4 +7,6 @@ mod passes;
 mod postprod;
 mod shadows;
 mod track;
+mod v2_features;
+mod v3_features;
 mod video;

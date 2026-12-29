@@ -5,6 +5,9 @@ mod convert;
 mod stdlib;
 #[cfg(test)]
 mod tests;
+pub mod vars;
+
+pub use vars::{SceneVar, SceneVars, parse_scene_vars, register_scene_vars, vars_sha256};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mlua::{Function, Lua, RegistryKey, Table, Value, VmState};
@@ -18,7 +21,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::assets::{AssetRegistry, LocalAssetCache};
-use crate::scene::{CameraUniforms, RenderPass, SceneData, SceneInstance, Triangle};
+#[cfg(feature = "audio-mix")]
+use crate::audio_mix::{AudioClipSpec, AudioRole, DuckConfig, DuckCurve, MasterConfig};
+#[cfg(feature = "overlay-2d")]
+use crate::overlay::{
+    OverlayAssets, layout::render_overlay_doc, luau::LuaUi, luau::register_overlay_helpers,
+};
+use crate::scene::{
+    CameraUniforms, RenderPass, SceneData, SceneInstance, TransitionKind, TransitionSpec, Triangle,
+};
 use crate::telemetry::{ShotFraming, analyze_frame_framing_with_depth};
 
 use bindings::LuaScene;
@@ -102,6 +113,10 @@ fn register_include(lua: &Lua, registry: Arc<AssetRegistry>) -> Result<()> {
         }
         let src = std::fs::read_to_string(&canon)
             .map_err(|e| mlua::Error::runtime(format!("include {rel_path:?}: {e}")))?;
+        state
+            .borrow()
+            .registry
+            .record_dependency_bytes(&canon, src.as_bytes());
 
         state.borrow_mut().active_stack.push(canon.clone());
         let _pop = IncludePopGuard {
@@ -133,6 +148,49 @@ pub struct ShotInfo {
     pub start_seconds: f64,
     pub duration_seconds: f64,
     pub cut_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition: Option<TransitionSpec>,
+}
+
+/// Optional derived musical timing grid layered on top of integer `frame`/`fps`.
+#[derive(Copy, Clone, Debug, Serialize)]
+pub struct BeatGrid {
+    pub bpm: f64,
+    pub beat_offset_sec: f64,
+    pub beats_per_bar: u32,
+}
+
+impl BeatGrid {
+    /// Continuous beat position at `frame` (`fps` is always the authoritative primary clock).
+    #[inline]
+    pub fn beat_at_frame(self, frame: usize, fps: u32) -> f64 {
+        let t = frame as f64 / fps.max(1) as f64;
+        (t - self.beat_offset_sec) * (self.bpm / 60.0)
+    }
+
+    #[inline]
+    pub fn populate_table(self, beat_tbl: &Table, frame: usize, fps: u32) -> mlua::Result<()> {
+        let b = self.beat_at_frame(frame, fps);
+        let b_idx = b.floor() as i64;
+        let bpb = self.beats_per_bar.max(1) as i64;
+        let bar = b_idx.div_euclid(bpb) + 1;
+        let beat_u = b.rem_euclid(1.0);
+        let prev_idx = if frame == 0 {
+            b_idx - 1
+        } else {
+            self.beat_at_frame(frame - 1, fps).floor() as i64
+        };
+        let on_beat = frame == 0 && beat_u < 1e-6 || b_idx > prev_idx;
+        let on_bar = on_beat && b_idx.rem_euclid(bpb) == 0;
+        beat_tbl.set("bpm", self.bpm)?;
+        beat_tbl.set("beat", b)?;
+        beat_tbl.set("beat_index", b_idx)?;
+        beat_tbl.set("bar", bar)?;
+        beat_tbl.set("beat_u", beat_u)?;
+        beat_tbl.set("on_beat", on_beat)?;
+        beat_tbl.set("on_bar", on_bar)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,6 +202,8 @@ pub struct FilmInfo {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beat_grid: Option<BeatGrid>,
     pub shots: Vec<ShotInfo>,
 }
 
@@ -272,6 +332,17 @@ pub struct SceneRuntime {
     scene_key: RegistryKey,
     beat_key: RegistryKey,
     stage_keys: Vec<RegistryKey>,
+    #[cfg(feature = "overlay-2d")]
+    global_overlay_key: Option<RegistryKey>,
+    #[cfg(feature = "overlay-2d")]
+    shot_overlay_keys: Vec<Option<RegistryKey>>,
+    #[cfg(feature = "overlay-2d")]
+    overlay_assets: RefCell<OverlayAssets>,
+    #[cfg(feature = "audio-mix")]
+    pub audio_clips: Vec<AudioClipSpec>,
+    #[cfg(feature = "audio-mix")]
+    pub audio_master: Option<MasterConfig>,
+    pub vars: SceneVars,
     source: String,
     pub info: FilmInfo,
     pub path: String,
@@ -283,6 +354,14 @@ impl SceneRuntime {
     }
 
     pub fn load_file_with_assets(path: &Path, assets_dir: Option<&Path>) -> Result<Self> {
+        Self::load_file_with_assets_and_vars(path, assets_dir, &SceneVars::new())
+    }
+
+    pub fn load_file_with_assets_and_vars(
+        path: &Path,
+        assets_dir: Option<&Path>,
+        vars: &SceneVars,
+    ) -> Result<Self> {
         let source = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read scene file {}", path.display()))?;
         let scene_root = match path.parent() {
@@ -293,14 +372,19 @@ impl SceneRuntime {
             scene_root,
             assets_dir.map(Path::to_path_buf),
         ));
-        Self::load_source_with_registry(&path.display().to_string(), &source, registry)
+        Self::load_source_with_registry_and_vars(
+            &path.display().to_string(),
+            &source,
+            registry,
+            vars,
+        )
     }
 
     #[cfg(test)]
     pub fn load_source(name: &str, source: &str) -> Result<Self> {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let registry = Arc::new(AssetRegistry::new(root, None));
-        Self::load_source_with_registry(name, source, registry)
+        Self::load_source_with_registry_and_vars(name, source, registry, &SceneVars::new())
     }
 
     pub fn load_source_with_registry(
@@ -308,8 +392,20 @@ impl SceneRuntime {
         source: &str,
         registry: Arc<AssetRegistry>,
     ) -> Result<Self> {
+        Self::load_source_with_registry_and_vars(name, source, registry, &SceneVars::new())
+    }
+
+    pub fn load_source_with_registry_and_vars(
+        name: &str,
+        source: &str,
+        registry: Arc<AssetRegistry>,
+        vars: &SceneVars,
+    ) -> Result<Self> {
         let lua = Lua::new();
         register_globals(&lua)?;
+        register_scene_vars(&lua, vars)?;
+        #[cfg(feature = "overlay-2d")]
+        register_overlay_helpers(&lua)?;
         register_include(&lua, Arc::clone(&registry))?;
         lua.sandbox(true).context("failed to enable Luau sandbox")?;
         lua.set_memory_limit(LUAU_MEMORY_LIMIT_BYTES)
@@ -363,7 +459,26 @@ impl SceneRuntime {
 
         let mut shots = Vec::new();
         let mut stage_keys = Vec::new();
+        #[cfg(feature = "overlay-2d")]
+        let mut shot_overlay_keys: Vec<Option<RegistryKey>> = Vec::new();
         let mut cursor = 0usize;
+
+        #[cfg(feature = "overlay-2d")]
+        let global_overlay_key: Option<RegistryKey> =
+            match root.get::<Option<Function>>("overlay")? {
+                Some(f) => Some(
+                    lua.create_registry_value(f)
+                        .map_err(|e| format_luau_error(name, source, e))?,
+                ),
+                None => None,
+            };
+
+        let beat_grid = parse_beat_grid(&root, fps, name)?;
+
+        #[cfg(feature = "audio-mix")]
+        let audio_clips = parse_audio_clips(&root, fps, beat_grid, name)?;
+        #[cfg(feature = "audio-mix")]
+        let audio_master = parse_audio_master(&root, name)?;
 
         for (idx, shot_val) in shots_tbl.sequence_values::<Table>().enumerate() {
             let shot_tbl = shot_val.map_err(|e| format_luau_error(name, source, e))?;
@@ -390,6 +505,18 @@ impl SceneRuntime {
                 .create_registry_value(stage_fn)
                 .map_err(|e| format_luau_error(name, source, e))?;
             stage_keys.push(key);
+            #[cfg(feature = "overlay-2d")]
+            {
+                let ov_key = match shot_tbl.get::<Option<Function>>("overlay")? {
+                    Some(f) => Some(
+                        lua.create_registry_value(f)
+                            .map_err(|e| format_luau_error(name, source, e))?,
+                    ),
+                    None => None,
+                };
+                shot_overlay_keys.push(ov_key);
+            }
+            let transition = parse_shot_transition(&shot_tbl, name, shot_num, frames)?;
             shots.push(ShotInfo {
                 shot: shot_num,
                 name: shot_name,
@@ -399,6 +526,7 @@ impl SceneRuntime {
                 start_seconds: cursor as f64 / fps as f64,
                 duration_seconds: frames as f64 / fps as f64,
                 cut_in: idx > 0,
+                transition,
             });
             cursor += frames;
         }
@@ -413,6 +541,7 @@ impl SceneRuntime {
             duration_seconds: cursor as f64 / fps as f64,
             width: scene_width,
             height: scene_height,
+            beat_grid,
             shots,
         };
 
@@ -431,10 +560,98 @@ impl SceneRuntime {
             scene_key,
             beat_key,
             stage_keys,
+            #[cfg(feature = "overlay-2d")]
+            global_overlay_key,
+            #[cfg(feature = "overlay-2d")]
+            shot_overlay_keys,
+            #[cfg(feature = "overlay-2d")]
+            overlay_assets: RefCell::new(OverlayAssets::default()),
+            #[cfg(feature = "audio-mix")]
+            audio_clips,
+            #[cfg(feature = "audio-mix")]
+            audio_master,
+            vars: vars.clone(),
             source: source.to_string(),
             info,
             path: name.to_string(),
         })
+    }
+
+    pub fn asset_registry(&self) -> Arc<AssetRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    #[cfg(feature = "overlay-2d")]
+    pub fn has_overlay(&self) -> bool {
+        self.global_overlay_key.is_some() || self.shot_overlay_keys.iter().any(Option::is_some)
+    }
+
+    #[cfg(feature = "overlay-2d")]
+    pub fn render_overlay_for_frame(
+        &self,
+        frame: usize,
+        width: u32,
+        height: u32,
+        camera: Option<CameraUniforms>,
+    ) -> Result<Option<tiny_skia::Pixmap>> {
+        let (shot, local_frame) = self.shot_for_frame(frame)?;
+        let shot_idx = shot.shot - 1;
+        let shot_fn_key = self
+            .shot_overlay_keys
+            .get(shot_idx)
+            .and_then(|o| o.as_ref());
+        if self.global_overlay_key.is_none() && shot_fn_key.is_none() {
+            return Ok(None);
+        }
+        let fps = self.info.fps;
+        let length = shot.frames;
+        let u = if length <= 1 {
+            0.0
+        } else {
+            local_frame as f64 / (length - 1) as f64
+        };
+        let beat: Table = self.lua.registry_value(&self.beat_key)?;
+        beat.set("frame", frame)?;
+        beat.set("shot", shot.shot)?;
+        beat.set("local_frame", local_frame)?;
+        beat.set("length", length)?;
+        beat.set("fps", fps)?;
+        beat.set("time", frame as f64 / fps as f64)?;
+        beat.set("shot_time", local_frame as f64 / fps as f64)?;
+        beat.set("u", u)?;
+        beat.set("clean", false)?;
+        if let Some(bg) = self.info.beat_grid {
+            bg.populate_table(&beat, frame, fps)?;
+        }
+
+        let ui = LuaUi::new(width, height, camera);
+        let ui_ud = self.lua.create_userdata(ui.clone())?;
+        self.guard.arm();
+
+        if let Some(fk) = shot_fn_key {
+            let f: Function = self.lua.registry_value(fk)?;
+            f.call::<()>((Value::UserData(ui_ud.clone()), beat.clone()))
+                .map_err(|e| format_luau_error(&self.path, &self.source, e))?;
+        }
+        if let Some(ref gk) = self.global_overlay_key {
+            let f: Function = self.lua.registry_value(gk)?;
+            f.call::<()>((Value::UserData(ui_ud), beat))
+                .map_err(|e| format_luau_error(&self.path, &self.source, e))?;
+        }
+        let doc = ui.take_doc();
+        if doc.is_empty() {
+            return Ok(None);
+        }
+        let mut assets = self.overlay_assets.borrow_mut();
+        let pm = render_overlay_doc(
+            &doc,
+            width,
+            height,
+            frame as f64 / fps as f64,
+            &mut assets,
+            &self.registry,
+        )?;
+        Ok(Some(pm))
     }
 
     #[cfg(test)]
@@ -488,6 +705,9 @@ impl SceneRuntime {
         beat.set("shot_time", local_frame as f64 / fps as f64)?;
         beat.set("u", u)?;
         beat.set("clean", pass.is_clean())?;
+        if let Some(bg) = self.info.beat_grid {
+            bg.populate_table(&beat, frame, fps)?;
+        }
 
         let stage_fn: Function = self.lua.registry_value(&self.stage_keys[shot_idx])?;
         let scene_val: Value = self.lua.registry_value(&self.scene_key)?;
@@ -675,6 +895,42 @@ impl SceneRuntime {
             });
         }
 
+        // Early CPU QA: BeatGrid shot boundary alignment warnings.
+        if let Some(bg) = self.info.beat_grid {
+            for s in shots {
+                if !s.cut_in {
+                    continue;
+                }
+                let b = bg.beat_at_frame(s.first, self.info.fps);
+                let dist_beats = (b - b.round()).abs();
+                let dist_frames = dist_beats * (60.0 / bg.bpm) * self.info.fps as f64;
+                if dist_frames > 1.0 {
+                    warnings.push(format!(
+                        "beat_align: shot {} ({}) cut at F{:04} is {dist_frames:.1} frames off nearest beat (beat={b:.2}, bpm={})",
+                        s.shot, s.name, s.first, bg.bpm
+                    ));
+                }
+            }
+        }
+
+        // Early CPU QA: audio timeline sanity checks (missing files, extreme gain).
+        #[cfg(feature = "audio-mix")]
+        for (idx, clip) in self.audio_clips.iter().enumerate() {
+            if !clip.gain_db.is_finite() || clip.gain_db > 24.0 || clip.gain_db < -96.0 {
+                warnings.push(format!(
+                    "audio_sanity: audio[{}] ({}) has unusual gain_db={}",
+                    idx + 1,
+                    clip.src,
+                    clip.gain_db
+                ));
+            }
+            if let Err(e) =
+                crate::audio_mix::resolve_sandboxed_audio_path(&self.registry, &clip.src)
+            {
+                warnings.push(format!("audio_missing: audio[{}]: {e}", idx + 1));
+            }
+        }
+
         let suggested_depth_range =
             (depth_min.is_finite() && depth_max.is_finite() && depth_max >= depth_min).then(|| {
                 let near = ((depth_min * 0.85).max(0.1) * 10.0).floor() / 10.0;
@@ -721,16 +977,18 @@ impl SceneRuntime {
         let scene_name = &self.path;
         let scene_source = &self.source;
         let reg = &self.registry;
+        let vars = &self.vars;
 
         let worker_results: Vec<WorkerResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..jobs)
                 .map(|worker_id| {
                     let reg_c = Arc::clone(reg);
                     scope.spawn(move || -> Result<WorkerResult> {
-                        let mut wrt = SceneRuntime::load_source_with_registry(
+                        let mut wrt = SceneRuntime::load_source_with_registry_and_vars(
                             scene_name,
                             scene_source,
                             reg_c,
+                            vars,
                         )?;
                         let mut res = WorkerResult::default();
                         let mut f = worker_id;
@@ -866,6 +1124,42 @@ impl SceneRuntime {
             });
         }
 
+        // Early CPU QA: BeatGrid shot boundary alignment warnings.
+        if let Some(bg) = self.info.beat_grid {
+            for s in shots {
+                if !s.cut_in {
+                    continue;
+                }
+                let b = bg.beat_at_frame(s.first, self.info.fps);
+                let dist_beats = (b - b.round()).abs();
+                let dist_frames = dist_beats * (60.0 / bg.bpm) * self.info.fps as f64;
+                if dist_frames > 1.0 {
+                    warnings.push(format!(
+                        "beat_align: shot {} ({}) cut at F{:04} is {dist_frames:.1} frames off nearest beat (beat={b:.2}, bpm={})",
+                        s.shot, s.name, s.first, bg.bpm
+                    ));
+                }
+            }
+        }
+
+        // Early CPU QA: audio timeline sanity checks (missing files, extreme gain).
+        #[cfg(feature = "audio-mix")]
+        for (idx, clip) in self.audio_clips.iter().enumerate() {
+            if !clip.gain_db.is_finite() || clip.gain_db > 24.0 || clip.gain_db < -96.0 {
+                warnings.push(format!(
+                    "audio_sanity: audio[{}] ({}) has unusual gain_db={}",
+                    idx + 1,
+                    clip.src,
+                    clip.gain_db
+                ));
+            }
+            if let Err(e) =
+                crate::audio_mix::resolve_sandboxed_audio_path(&self.registry, &clip.src)
+            {
+                warnings.push(format!("audio_missing: audio[{}]: {e}", idx + 1));
+            }
+        }
+
         let suggested_depth_range =
             (depth_min.is_finite() && depth_max.is_finite() && depth_max >= depth_min).then(|| {
                 let near = ((depth_min * 0.85).max(0.1) * 10.0).floor() / 10.0;
@@ -941,4 +1235,285 @@ fn format_luau_error(name: &str, source: &str, err: mlua::Error) -> anyhow::Erro
         }
     }
     anyhow!("{name}: {raw}{hint}")
+}
+
+fn parse_shot_transition(
+    shot_tbl: &Table,
+    scene_name: &str,
+    shot_num: usize,
+    shot_frames: usize,
+) -> Result<Option<TransitionSpec>> {
+    let Some(tr_tbl) = shot_tbl.get::<Option<Table>>("transition")? else {
+        return Ok(None);
+    };
+    let kind_raw: String = tr_tbl
+        .get::<Option<String>>("type")?
+        .unwrap_or_else(|| "crossfade".to_string());
+    let kind = TransitionKind::parse(&kind_raw)
+        .with_context(|| format!("{scene_name}: shot #{shot_num} transition"))?;
+    let frames_raw: i64 = tr_tbl.get::<Option<i64>>("frames")?.unwrap_or(12);
+    if frames_raw < 1 || frames_raw as usize > shot_frames {
+        bail!(
+            "{scene_name}: shot #{shot_num} transition `frames` must be in 1..={shot_frames} (got {frames_raw})"
+        );
+    }
+    let shader: Option<String> = tr_tbl.get("shader")?;
+    Ok(Some(TransitionSpec {
+        kind,
+        frames: frames_raw as usize,
+        shader,
+    }))
+}
+
+fn parse_beat_grid(root: &Table, fps: u32, scene_name: &str) -> Result<Option<BeatGrid>> {
+    let Some(bpm) = root.get::<Option<f64>>("bpm")? else {
+        return Ok(None);
+    };
+    if !bpm.is_finite() || !(1.0..=600.0).contains(&bpm) {
+        bail!("{scene_name}: `bpm` must be finite and in 1..=600 (got {bpm})");
+    }
+    let beat_offset_sec = if let Some(f) = root.get::<Option<f64>>("beat_offset_frame")? {
+        f / fps.max(1) as f64
+    } else {
+        root.get::<Option<f64>>("beat_offset")?.unwrap_or(0.0)
+    };
+    if !beat_offset_sec.is_finite() {
+        bail!("{scene_name}: `beat_offset` must be finite");
+    }
+    let bpb_raw = root.get::<Option<i64>>("beats_per_bar")?.unwrap_or(4);
+    if !(1..=32).contains(&bpb_raw) {
+        bail!("{scene_name}: `beats_per_bar` must be in 1..=32 (got {bpb_raw})");
+    }
+    Ok(Some(BeatGrid {
+        bpm,
+        beat_offset_sec,
+        beats_per_bar: bpb_raw as u32,
+    }))
+}
+
+#[cfg(feature = "audio-mix")]
+fn parse_audio_master(root: &Table, scene_name: &str) -> Result<Option<MasterConfig>> {
+    let Some(mt) = root.get::<Option<Table>>("master")? else {
+        return Ok(None);
+    };
+    let target_lufs = mt.get::<Option<f32>>("lufs")?;
+    if let Some(v) = target_lufs
+        && (!v.is_finite() || !(-60.0..=0.0).contains(&v))
+    {
+        bail!("{scene_name}: `master.lufs` must be in -60..=0 (got {v})");
+    }
+    let max_true_peak_db = mt.get::<Option<f32>>("true_peak_db")?.or(Some(-1.0));
+    if let Some(v) = max_true_peak_db
+        && (!v.is_finite() || !(-24.0..=0.0).contains(&v))
+    {
+        bail!("{scene_name}: `master.true_peak_db` must be in -24..=0 (got {v})");
+    }
+    Ok(Some(MasterConfig {
+        target_lufs,
+        max_true_peak_db,
+    }))
+}
+
+#[cfg(feature = "audio-mix")]
+fn parse_audio_clips(
+    root: &Table,
+    fps: u32,
+    beat_grid: Option<BeatGrid>,
+    scene_name: &str,
+) -> Result<Vec<AudioClipSpec>> {
+    let Some(tbl) = root.get::<Option<Table>>("audio")? else {
+        return Ok(Vec::new());
+    };
+    let mut clips = Vec::new();
+    for (idx, item) in tbl.sequence_values::<Table>().enumerate() {
+        let t = item?;
+        let src: String = t.get("src").with_context(|| {
+            format!("{scene_name}: audio[{}] must contain string `src`", idx + 1)
+        })?;
+        let at_beat = t.get::<Option<f64>>("at_beat")?;
+        let at_frame = t.get::<Option<f64>>("at_frame")?;
+        let at_raw = t.get::<Option<f64>>("at")?;
+        let at_sec = if let Some(b) = at_beat {
+            if at_frame.is_some() || at_raw.is_some() {
+                bail!(
+                    "{scene_name}: audio[{}] cannot combine `at_beat` with `at` or `at_frame`",
+                    idx + 1
+                );
+            }
+            let Some(bg) = beat_grid else {
+                bail!(
+                    "{scene_name}: audio[{}] uses `at_beat`, but scene does not define `bpm`",
+                    idx + 1
+                );
+            };
+            (bg.beat_offset_sec + b * 60.0 / bg.bpm).max(0.0)
+        } else if let Some(f) = at_frame {
+            f.max(0.0) / fps.max(1) as f64
+        } else {
+            at_raw.unwrap_or(0.0).max(0.0)
+        };
+        let trim_start_sec = t.get::<Option<f64>>("trim_start")?.unwrap_or(0.0).max(0.0);
+        let duration_sec = t.get::<Option<f64>>("duration")?.filter(|d| *d > 0.0);
+        let loop_clip = t.get::<Option<bool>>("loop")?.unwrap_or(false);
+        let gain_db = t.get::<Option<f32>>("gain_db")?.unwrap_or(0.0);
+        let pan = t.get::<Option<f32>>("pan")?.unwrap_or(0.0).clamp(-1.0, 1.0);
+        let fade_in_sec = t.get::<Option<f32>>("fade_in")?.unwrap_or(0.0).max(0.0);
+        let fade_out_sec = t.get::<Option<f32>>("fade_out")?.unwrap_or(0.0).max(0.0);
+        let role = match t.get::<Option<String>>("role")? {
+            Some(r) => AudioRole::parse(&r)
+                .with_context(|| format!("{scene_name}: audio[{}] role", idx + 1))?,
+            None => AudioRole::Sfx,
+        };
+        let duck = match t.get::<Option<Table>>("duck")? {
+            Some(dt) => {
+                let mut d = DuckConfig::default();
+                if let Some(v) = dt.get::<Option<f32>>("depth_db")? {
+                    d.depth_db = v;
+                }
+                if let Some(v) = dt.get::<Option<f32>>("attack_ms")? {
+                    d.attack_ms = v.max(0.0);
+                }
+                if let Some(v) = dt.get::<Option<f32>>("hold_ms")? {
+                    d.hold_ms = v.max(0.0);
+                }
+                if let Some(v) = dt.get::<Option<f32>>("release_ms")? {
+                    d.release_ms = v.max(0.0);
+                }
+                if let Some(v) = dt.get::<Option<f32>>("merge_gap_ms")? {
+                    d.merge_gap_ms = v.max(0.0);
+                }
+                if let Some(c) = dt.get::<Option<String>>("curve")? {
+                    d.curve = DuckCurve::parse(&c)
+                        .with_context(|| format!("{scene_name}: audio[{}] duck.curve", idx + 1))?;
+                }
+                Some(d)
+            }
+            None => None,
+        };
+        clips.push(AudioClipSpec {
+            src,
+            at_sec,
+            trim_start_sec,
+            duration_sec,
+            loop_clip,
+            gain_db,
+            pan,
+            fade_in_sec,
+            fade_out_sec,
+            role,
+            duck,
+        });
+    }
+    Ok(clips)
+}
+
+/// Standalone sandboxed Luau overlay runner for `postprod --overlay script.luau`.
+#[cfg(feature = "overlay-2d")]
+pub struct OverlayScriptRuntime {
+    lua: Lua,
+    guard: Arc<GuardState>,
+    registry: Arc<AssetRegistry>,
+    assets: RefCell<OverlayAssets>,
+    overlay_key: RegistryKey,
+    beat_key: RegistryKey,
+    source: String,
+    path: String,
+}
+
+#[cfg(feature = "overlay-2d")]
+impl OverlayScriptRuntime {
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read overlay script {}", path.display()))?;
+        let root = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let registry = Arc::new(AssetRegistry::new(root, None));
+        let lua = Lua::new();
+        register_globals(&lua)?;
+        register_overlay_helpers(&lua)?;
+        register_include(&lua, Arc::clone(&registry))?;
+        lua.sandbox(true).context("failed to enable Luau sandbox")?;
+        lua.set_memory_limit(LUAU_MEMORY_LIMIT_BYTES)?;
+        let guard = Arc::new(GuardState::new());
+        {
+            let g = Arc::clone(&guard);
+            lua.set_interrupt(move |_| g.check());
+        }
+        guard.arm();
+
+        let name = path.display().to_string();
+        let val: Value = lua
+            .load(&source)
+            .set_name(&name)
+            .eval()
+            .map_err(|e| format_luau_error(&name, &source, e))?;
+        let overlay_fn: Function = match val {
+            Value::Function(f) => f,
+            Value::Table(t) => t.get("overlay").with_context(|| {
+                format!("{name}: overlay script table must contain function `overlay`")
+            })?,
+            _ => bail!(
+                "{name}: overlay script must return `function(ui, beat)` or `{{ overlay = function(ui, beat) }}`"
+            ),
+        };
+        let overlay_key = lua.create_registry_value(overlay_fn)?;
+        let beat_key = lua.create_registry_value(lua.create_table()?)?;
+        Ok(Self {
+            lua,
+            guard,
+            registry,
+            assets: RefCell::new(OverlayAssets::default()),
+            overlay_key,
+            beat_key,
+            source,
+            path: name,
+        })
+    }
+
+    pub fn render_frame(
+        &self,
+        frame: usize,
+        frame_count: usize,
+        fps: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<tiny_skia::Pixmap>> {
+        let u = if frame_count <= 1 {
+            0.0
+        } else {
+            frame as f64 / (frame_count - 1) as f64
+        };
+        let beat: Table = self.lua.registry_value(&self.beat_key)?;
+        beat.set("frame", frame)?;
+        beat.set("shot", 1usize)?;
+        beat.set("local_frame", frame)?;
+        beat.set("length", frame_count)?;
+        beat.set("fps", fps)?;
+        beat.set("time", frame as f64 / fps.max(1e-6))?;
+        beat.set("shot_time", frame as f64 / fps.max(1e-6))?;
+        beat.set("u", u)?;
+        beat.set("clean", false)?;
+
+        let ui = LuaUi::new(width, height, None);
+        let ui_ud = self.lua.create_userdata(ui.clone())?;
+        self.guard.arm();
+        let f: Function = self.lua.registry_value(&self.overlay_key)?;
+        f.call::<()>((Value::UserData(ui_ud), beat))
+            .map_err(|e| format_luau_error(&self.path, &self.source, e))?;
+        let doc = ui.take_doc();
+        if doc.is_empty() {
+            return Ok(None);
+        }
+        let mut assets = self.assets.borrow_mut();
+        Ok(Some(render_overlay_doc(
+            &doc,
+            width,
+            height,
+            frame as f64 / fps.max(1e-6),
+            &mut assets,
+            &self.registry,
+        )?))
+    }
 }

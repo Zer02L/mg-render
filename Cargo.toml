@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/mg-studio"]
+default-members = ["."]
+
 [package]
 name = "mg-render"
 version = "1.0.0"
@@ -9,6 +13,11 @@ repository = "https://github.com/Zer02L/mg-render"
 readme = "README.md"
 keywords = ["3d", "renderer", "wgpu", "luau", "video"]
 categories = ["command-line-utilities", "rendering", "multimedia::video"]
+
+[features]
+default = ["overlay-2d", "audio-mix"]
+overlay-2d = ["dep:tiny-skia", "dep:ab_glyph", "dep:taffy", "dep:roxmltree"]
+audio-mix = []
 
 [dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
@@ -26,6 +35,10 @@ anyhow = "1.0.105"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extensions"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"], optional = true }
+ab_glyph = { version = "0.2.32", optional = true }
+taffy = { version = "0.14.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"], optional = true }
+roxmltree = { version = "0.20.0", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["vulkan"] }
