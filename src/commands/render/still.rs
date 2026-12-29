@@ -118,6 +118,8 @@ pub(super) fn run_still_mode(
                 max_bounces: args.bounces,
                 seed: 42,
                 software: args.software,
+                denoise: !args.no_denoise,
+                agx: args.tonemap == crate::cli::PathtraceTonemap::Agx,
             },
         )?;
         let mut final_buf = buf;

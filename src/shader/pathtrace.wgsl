@@ -15,6 +15,7 @@ struct PtUniforms {
     ground_color: vec4<f32>, // ground_rgb (0..255), is_ink
     pt_params: vec4<u32>,    // sample_start, batch_spp, total_spp, max_bounces
     pt_meta: vec4<u32>,      // tri_count, node_count, seed, finalize
+    pt_post: vec4<u32>,      // denoise_step, use_agx, final_atrous, denoise_enabled
 };
 
 struct PtTri {
@@ -39,6 +40,9 @@ struct PtBvhNode {
 @group(0) @binding(2) var<storage, read> nodes: array<PtBvhNode>;
 @group(0) @binding(3) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> out_rgba: array<u32>;
+@group(0) @binding(5) var<storage, read_write> gbuf: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> hdr_in: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> hdr_out: array<vec4<f32>>;
 
 const PI: f32 = 3.14159265359;
 const INF: f32 = 1e30;
@@ -75,6 +79,50 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+         - 40.14 * x4 * x
+         + 31.96 * x4
+         - 6.868 * x2 * x
+         + 0.4298 * x2
+         + 0.1191 * x
+         - 0.00232;
+}
+
+fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var val = agx_mat * max(color, vec3<f32>(1e-10));
+    val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = clamp(agx_default_contrast_approx(val), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Gentle punchy contrast curve matching studio look without crushing shadows.
+    val = pow(max(val, vec3<f32>(0.0)), vec3<f32>(1.12));
+    let out_lin = agx_mat_inv * pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2));
+    return clamp(out_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn pack_output_rgba(lin: vec3<f32>, use_agx: bool) -> u32 {
+    let mapped = select(aces_tonemap(lin), agx_tonemap(lin), use_agx);
+    let srgb = clamp(linear_to_srgb(mapped), vec3<f32>(0.0), vec3<f32>(1.0));
+    let r = u32(round(srgb.r * 255.0));
+    let g = u32(round(srgb.g * 255.0));
+    let b = u32(round(srgb.b * 255.0));
+    return r | (g << 8u) | (b << 16u) | (255u << 24u);
 }
 
 fn orthonormal_basis(n: vec3<f32>) -> mat3x3<f32> {
@@ -314,6 +362,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         for (var b: u32 = 0u; b < max_bounces; b++) {
             let hit = trace_scene(ro, rd, INF, false);
+            if (b == 0u && sample_idx == 0u) {
+                let d_val = select(hit.t, -1.0, hit.t >= INF * 0.5);
+                gbuf[px_idx] = vec4<f32>(hit.normal, d_val);
+            }
             if (hit.t >= INF * 0.5) {
                 L += throughput * sky_radiance(rd, b == 0u || b > 1u);
                 break;
@@ -395,11 +447,70 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (u.pt_meta.w != 0u) {
         let inv = 1.0 / max(updated.w, 1.0);
         let lin = updated.rgb * inv;
-        let mapped = aces_tonemap(lin);
-        let srgb = clamp(linear_to_srgb(mapped), vec3<f32>(0.0), vec3<f32>(1.0));
-        let r = u32(round(srgb.r * 255.0));
-        let g = u32(round(srgb.g * 255.0));
-        let b = u32(round(srgb.b * 255.0));
-        out_rgba[px_idx] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+        if (u.pt_post.w != 0u) {
+            hdr_out[px_idx] = vec4<f32>(lin, 1.0);
+        } else {
+            out_rgba[px_idx] = pack_output_rgba(lin, u.pt_post.y != 0u);
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(u.horizon.w);
+    let h = i32(u.zenith.w);
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    if (x >= w || y >= h) {
+        return;
+    }
+    let idx = u32(y * w + x);
+    let c_col = hdr_in[idx].rgb;
+    let c_gb = gbuf[idx];
+    let c_n = c_gb.xyz;
+    let c_d = c_gb.w;
+    let step = i32(max(u.pt_post.x, 1u));
+
+    var filtered = c_col;
+    // Leave sky misses untouched to keep horizon gradients crisp.
+    if (c_d > 0.0) {
+        let kw = array<f32, 5>(1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0);
+        let sigma_d = max(0.065 * c_d, 0.025);
+        // Relax color sigma slightly on early passes and tighten on wider passes.
+        let sigma_c = select(0.18, 0.42, step <= 2) * select(1.0, 0.65, step >= 4);
+        let c_lum = dot(c_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        var sum_col = vec3<f32>(0.0);
+        var sum_w = 0.0;
+        for (var ky: i32 = -2; ky <= 2; ky++) {
+            let qy = clamp(y + ky * step, 0, h - 1);
+            let wy = kw[ky + 2];
+            for (var kx: i32 = -2; kx <= 2; kx++) {
+                let qx = clamp(x + kx * step, 0, w - 1);
+                let wx = kw[kx + 2];
+                let qi = u32(qy * w + qx);
+                let q_gb = gbuf[qi];
+                if (q_gb.w <= 0.0) {
+                    continue;
+                }
+                let q_col = hdr_in[qi].rgb;
+                let w_norm = pow(max(dot(c_n, q_gb.xyz), 0.0), 32.0);
+                let w_depth = exp(-abs(c_d - q_gb.w) / sigma_d);
+                let q_lum = dot(q_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let dl = q_lum - c_lum;
+                let diff = q_col - c_col;
+                let color_dist = 0.55 * dot(diff, diff) + 0.45 * (dl * dl);
+                let w_col = exp(-color_dist / max(sigma_c, 1e-4));
+                let wt = wx * wy * w_norm * w_depth * w_col;
+                sum_col += q_col * wt;
+                sum_w += wt;
+            }
+        }
+        filtered = select(c_col, sum_col / sum_w, sum_w > 1e-6);
+    }
+
+    if (u.pt_post.z != 0u) {
+        out_rgba[idx] = pack_output_rgba(filtered, u.pt_post.y != 0u);
+    } else {
+        hdr_out[idx] = vec4<f32>(filtered, 1.0);
     }
 }

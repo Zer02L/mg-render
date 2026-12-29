@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
 use super::discover::{
-    ResolvedEncoder, configure_encoder_args_ext, configure_hw_device_args,
+    ResolvedEncoder, VideoCodec, configure_encoder_args_full, configure_hw_device_args,
     libx264_threads_for_concurrent,
 };
 use super::probe::{VideoProbeMeta, verify_mp4_ext};
@@ -46,6 +46,8 @@ pub struct VideoConfig {
     pub concurrent_writers: usize,
     pub pixel_format: VideoPixelFormat,
     pub lossless_data: bool,
+    pub codec: VideoCodec,
+    pub crf: Option<u8>,
     pub audio_source: Option<AudioPassthrough>,
 }
 
@@ -66,6 +68,7 @@ pub struct VideoWriter {
     frame_count: usize,
     frame_bytes: usize,
     encoder: &'static str,
+    expected_codec: &'static str,
     finished: bool,
 }
 
@@ -202,9 +205,11 @@ impl VideoWriter {
                 cmd.args(["-threads", &t.to_string()]);
             }
         } else {
-            configure_encoder_args_ext(
+            configure_encoder_args_full(
                 &mut cmd,
                 selected,
+                cfg.codec,
+                cfg.crf,
                 cfg.draft,
                 libx264_threads_for_concurrent(cfg.concurrent_writers),
                 !allow_audio,
@@ -290,8 +295,25 @@ impl VideoWriter {
             frame_bytes,
             encoder: if cfg.lossless_data {
                 "libx264-lossless-444"
+            } else if cfg.codec == VideoCodec::Hevc {
+                match selected {
+                    super::discover::SelectedEncoder::Nvenc => "hevc_nvenc",
+                    super::discover::SelectedEncoder::Libx264 => "libx265",
+                    other => other.as_str(),
+                }
             } else {
                 selected.as_str()
+            },
+            expected_codec: if !cfg.lossless_data
+                && cfg.codec == VideoCodec::Hevc
+                && matches!(
+                    selected,
+                    super::discover::SelectedEncoder::Nvenc
+                        | super::discover::SelectedEncoder::Libx264
+                ) {
+                "hevc"
+            } else {
+                "h264"
             },
             finished: false,
         })
@@ -396,6 +418,7 @@ impl VideoWriter {
             self.fps_f64,
             self.frame_count,
             self.allow_audio,
+            self.expected_codec,
         )
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&self.tmp_path);

@@ -8,6 +8,23 @@ use std::sync::OnceLock;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HwAccel {
     #[default]
     Off,
@@ -236,6 +253,106 @@ pub(crate) fn configure_encoder_args_ext(
     include_an: bool,
     input_nv12: bool,
 ) {
+    configure_encoder_args_full(
+        cmd,
+        enc,
+        VideoCodec::H264,
+        None,
+        draft,
+        libx264_threads,
+        include_an,
+        input_nv12,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn configure_encoder_args_full(
+    cmd: &mut Command,
+    enc: SelectedEncoder,
+    codec: VideoCodec,
+    crf: Option<u8>,
+    draft: bool,
+    libx264_threads: Option<usize>,
+    include_an: bool,
+    input_nv12: bool,
+) {
+    let q_val = crf.unwrap_or(match (codec, draft) {
+        (VideoCodec::H264, true) => 22,
+        (VideoCodec::H264, false) => 18,
+        (VideoCodec::Hevc, true) => 26,
+        (VideoCodec::Hevc, false) => 24,
+    });
+    let q_str = q_val.to_string();
+
+    if codec == VideoCodec::Hevc && matches!(enc, SelectedEncoder::Libx264 | SelectedEncoder::Nvenc)
+    {
+        if enc == SelectedEncoder::Nvenc {
+            if !input_nv12 {
+                cmd.args([
+                    "-vf",
+                    "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
+                ]);
+            }
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
+                "-c:v",
+                "hevc_nvenc",
+                "-tag:v",
+                "hvc1",
+                "-preset",
+                if draft { "p1" } else { "p4" },
+            ]);
+            if draft {
+                cmd.args(["-rc", "constqp", "-qp", &q_str]);
+            } else {
+                cmd.args([
+                    "-tune",
+                    "hq",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    &q_str,
+                    "-b:v",
+                    "0",
+                    "-spatial-aq",
+                    "1",
+                    "-temporal-aq",
+                    "1",
+                ]);
+            }
+            return;
+        }
+        if input_nv12 {
+            cmd.args(["-vf", "format=yuv420p"]);
+        } else {
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:flags=lanczos,format=yuv420p",
+            ]);
+        }
+        if include_an {
+            cmd.arg("-an");
+        }
+        cmd.args([
+            "-c:v",
+            "libx265",
+            "-tag:v",
+            "hvc1",
+            "-preset",
+            if draft { "ultrafast" } else { "medium" },
+            "-crf",
+            &q_str,
+            "-x265-params",
+            "log-level=error",
+        ]);
+        if let Some(t) = libx264_threads {
+            cmd.args(["-threads", &t.to_string()]);
+        }
+        return;
+    }
+
     match enc {
         SelectedEncoder::Libx264 => {
             if input_nv12 {
@@ -255,7 +372,7 @@ pub(crate) fn configure_encoder_args_ext(
                 "-preset",
                 if draft { "ultrafast" } else { "fast" },
                 "-crf",
-                if draft { "22" } else { "14" },
+                &q_str,
             ]);
             if let Some(t) = libx264_threads {
                 cmd.args(["-threads", &t.to_string()]);
@@ -280,7 +397,7 @@ pub(crate) fn configure_encoder_args_ext(
             if !draft {
                 cmd.args(["-tune", "hq"]);
             }
-            cmd.args(["-rc", "constqp", "-qp", if draft { "22" } else { "14" }]);
+            cmd.args(["-rc", "constqp", "-qp", &q_str]);
         }
         SelectedEncoder::Vaapi => {
             if input_nv12 {

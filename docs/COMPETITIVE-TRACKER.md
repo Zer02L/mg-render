@@ -11,8 +11,8 @@
 | Поле | Значение |
 | --- | --- |
 | **Дата последней проверки** | `2026-12-29` |
-| **Базовый коммит `mg-render`** | `26a907b+wip` (`main`, поверх `v1.0.0` + v2 + v3 + P0..P2) |
-| **Размер release-бинарей** | `mg-render`: `12.09 МБ` (`12,090,256 B`) · `mg-studio`: `12.17 МБ` (`12,167,824 B`) — актуальные сборки |
+| **Базовый коммит `mg-render`** | `d16f406+wip` (`main`, поверх `v1.0.0` + v2 + v3 + P0..P3 + 3-way бенчмарк) |
+| **Размер release-бинарей** | `mg-render`: `12.14 МБ` (`12,136,784 B`) · `mg-studio`: `12.17 МБ` (`12,173,520 B`) — актуальные сборки |
 | **Тесты в репозитории** | `154` тестов в default (`92` unit + `62` pixel/integration) + `rich-2d` unit-тест (все зелёные) |
 | **Встроенные WGSL-пресеты** | `23` в коде и в `target/release/mg-render` (`15` standalone + `6` `[render-only]` G-buffer + `2` `[temporal]`) |
 | **Референс `fframes`** | `dmtrKovalenko/fframes` (Rust 2024, `svgr!`, Skia/`tiny-skia`, `fframes-editor` WASM/React, MIT core + GPL для `h264`) |
@@ -217,6 +217,7 @@
 | `2026-12-29` | `26a907b+wip` | `12.04 МБ` | `152` | `22` / `22` | **`42/50`** | `33/50` | `34/50` | Закрыта вся фаза `P2`: `P2-3` (`prev_tex` `Rgba16Float`, авто-сброс на склейках, `--warmup`, пресеты `motion-trails`/`deflicker`) и `P2-4` (`--still --pathtrace` compute BVH path tracer на `wgpu`) — по-прежнему `0` новых Cargo-крейтов |
 | `2026-12-29` | `26a907b+wip2` | `12.09 МБ` | `154` | `23` / `23` | **`43/50`** | `33/50` | `34/50` | Закрыты zero-dep задачи `P3`: `P3-2` (Surface Nets SDF→Mesh bake + `scene:sdf`), `P3-4` (half-res bilateral `ssgi`), `P3-5` (Rust SDK `src/sdk.rs`) — по-прежнему `0` новых Cargo-крейтов |
 | `2026-12-29` | `26a907b+wip3` | `12.09 МБ` | `154+1` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | Закрыт `P1-1` (опц. `--features rich-2d` на `cosmic-text` 0.12.1: shaping, ligatures, RTL/BiDi, fallback, shaped karaoke; default бинарь не вырос) |
+| `2026-12-29` | `d16f406+wip` | `12.14 МБ` | `154+1` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | По итогам [3-way бенчмарка](BENCHMARK-3WAY.md) добавлены: À-Trous WGSL-денойзер + `AgX` для `--still --pathtrace` (`SSIM 0.465 → 0.646`, `spp=24` за `1.62s`), `--codec h264\|hevc` + `--crf` (`h264_nvenc constqp 18` `3.1 MB`, `libx265 crf 24` `1.6 MB`), `ui:scale()` — по-прежнему `0` новых Cargo-крейтов |
 
 ---
 

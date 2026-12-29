@@ -311,6 +311,8 @@ fn spawn_video_writers(
             concurrent_writers,
             pixel_format,
             lossless_data,
+            codec: args.codec,
+            crf: args.crf,
             audio_source: attach_audio,
         };
         writers.push(Some(VideoWriter::spawn(p_path, &video_cfg, &resolved_enc)?));
@@ -329,6 +331,11 @@ fn write_manifest(manifest_path: &Path, report: &RenderReport) -> Result<()> {
 pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let started = Instant::now();
     validate_msaa(args.msaa)?;
+    if let Some(c) = args.crf
+        && c > 51
+    {
+        bail!("--crf must be in 0..=51 (got {c})");
+    }
     let depth_range = parse_depth_range(args.depth_range.as_deref())?;
     let depth_range_json = depth_range.map(|(n, f)| [n, f]);
     if args.quad_view && args.still.is_none() {
@@ -1032,6 +1039,8 @@ fn run_cached_render(
                 concurrent_writers: 1,
                 pixel_format,
                 lossless_data: args.data_lossless && !pass.is_visual(),
+                codec: args.codec,
+                crf: args.crf,
                 audio_source: None,
             },
             &resolved_enc,

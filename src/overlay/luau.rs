@@ -138,6 +138,7 @@ impl UserData for LuaUi {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("width", |_, this, ()| Ok(this.width));
         methods.add_method("height", |_, this, ()| Ok(this.height));
+        methods.add_method("scale", |_, this, ()| Ok(this.height as f32 / 1080.0));
 
         // ui:project(vec(x, y, z)) -> { x, y } or nil if behind camera
         methods.add_method("project", |lua, this, pos: Value| {

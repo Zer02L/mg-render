@@ -6,7 +6,7 @@ mod reader;
 mod writer;
 
 pub use discover::{
-    FfmpegStatus, HwAccel, find_ffmpeg_ffprobe, probe_ffmpeg, resolve_video_encoder,
+    FfmpegStatus, HwAccel, VideoCodec, find_ffmpeg_ffprobe, probe_ffmpeg, resolve_video_encoder,
 };
 pub(crate) use probe::verify_mp4_ext;
 pub use probe::{InputVideoMeta, VideoProbeMeta, probe_audio_media, probe_input_video};

@@ -22,6 +22,7 @@ struct PtUniforms {
     camera: CameraUniforms, // 160 B
     pt_params: [u32; 4],    // sample_start, batch_spp, total_spp, max_bounces
     pt_meta: [u32; 4],      // tri_count, node_count, seed, finalize
+    pt_post: [u32; 4],      // denoise_step, use_agx, final_atrous, denoise_enabled
 }
 
 #[repr(C)]
@@ -45,7 +46,7 @@ struct PtBvhNode {
     count: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<PtUniforms>() == 192);
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 208);
 const _: () = assert!(std::mem::size_of::<PtTri>() == 112);
 const _: () = assert!(std::mem::size_of::<PtBvhNode>() == 32);
 
@@ -55,6 +56,8 @@ pub struct PathtraceConfig {
     pub max_bounces: u32,
     pub seed: u32,
     pub software: bool,
+    pub denoise: bool,
+    pub agx: bool,
 }
 
 impl Default for PathtraceConfig {
@@ -64,6 +67,8 @@ impl Default for PathtraceConfig {
             max_bounces: 4,
             seed: 42,
             software: false,
+            denoise: true,
+            agx: true,
         }
     }
 }
@@ -380,6 +385,36 @@ pub fn render_pathtrace_still(
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
     let pl = ctx
@@ -396,6 +431,16 @@ pub fn render_pathtrace_still(
             layout: Some(&pl),
             module: &shader,
             entry_point: Some("cs_pathtrace"),
+            compilation_options: Default::default(),
+            cache: ctx.pipeline_cache.as_ref(),
+        });
+    let atrous_pipeline = ctx
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pathtrace-atrous-pipeline"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("cs_atrous"),
             compilation_options: Default::default(),
             cache: ctx.pipeline_cache.as_ref(),
         });
@@ -430,6 +475,24 @@ pub fn render_pathtrace_still(
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    let gbuf_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pathtrace-gbuf"),
+        size: accum_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let hdr_a = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pathtrace-hdr-a"),
+        size: accum_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let hdr_b = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pathtrace-hdr-b"),
+        size: accum_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     let out_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pathtrace-out"),
         size: out_bytes,
@@ -443,35 +506,54 @@ pub fn render_pathtrace_still(
         mapped_at_creation: false,
     });
 
-    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("pathtrace-bg"),
-        layout: &bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: tri_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: node_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: accum_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: out_buf.as_entire_binding(),
-            },
-        ],
-    });
+    let make_bg = |hdr_in: &wgpu::Buffer, hdr_out: &wgpu::Buffer| {
+        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pathtrace-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tri_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: node_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: gbuf_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: hdr_in.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: hdr_out.as_entire_binding(),
+                },
+            ],
+        })
+    };
+    let bg_pt = make_bg(&hdr_b, &hdr_a); // cs_pathtrace writes linear HDR into hdr_a
+    let bg_a_to_b = make_bg(&hdr_a, &hdr_b);
+    let bg_b_to_a = make_bg(&hdr_b, &hdr_a);
 
     let wg_x = width.div_ceil(8);
     let wg_y = height.div_ceil(8);
+    let use_agx = u32::from(cfg.agx);
+    let denoise_flag = u32::from(cfg.denoise);
     let mut done_spp = 0u32;
     while done_spp < cfg.spp {
         let batch = (cfg.spp - done_spp).min(SPP_BATCH);
@@ -480,6 +562,7 @@ pub fn render_pathtrace_still(
             camera: *base_u,
             pt_params: [done_spp, batch, cfg.spp, cfg.max_bounces],
             pt_meta: [tri_count as u32, bvh_nodes.len() as u32, cfg.seed, finalize],
+            pt_post: [0, use_agx, 0, denoise_flag],
         };
         ctx.queue
             .write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&u));
@@ -495,10 +578,10 @@ pub fn render_pathtrace_still(
                 timestamp_writes: None,
             });
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &bg_pt, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        if finalize != 0 {
+        if finalize != 0 && !cfg.denoise {
             enc.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, out_bytes);
         }
         ctx.queue.submit([enc.finish()]);
@@ -507,6 +590,45 @@ pub fn render_pathtrace_still(
             timeout: None,
         });
         done_spp += batch;
+    }
+
+    if cfg.denoise {
+        // 4-iteration edge-preserving À-Trous wavelet filter (steps 1, 2, 4, 8).
+        let steps: [u32; 4] = [1, 2, 4, 8];
+        for (i, &step) in steps.iter().enumerate() {
+            let is_final = u32::from(i + 1 == steps.len());
+            let u = PtUniforms {
+                camera: *base_u,
+                pt_params: [0, 0, cfg.spp, cfg.max_bounces],
+                pt_meta: [tri_count as u32, bvh_nodes.len() as u32, cfg.seed, 1],
+                pt_post: [step, use_agx, is_final, 1],
+            };
+            ctx.queue
+                .write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&u));
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pathtrace-atrous-enc"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pathtrace-atrous-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&atrous_pipeline);
+                let bg = if i % 2 == 0 { &bg_a_to_b } else { &bg_b_to_a };
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            if is_final != 0 {
+                enc.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, out_bytes);
+            }
+            ctx.queue.submit([enc.finish()]);
+            let _ = ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
     }
 
     let slice = readback_buf.slice(..);

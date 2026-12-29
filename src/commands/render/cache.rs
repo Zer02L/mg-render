@@ -119,5 +119,6 @@ pub(crate) fn concat_mp4_segments(
         fps as f64,
         expected_frames,
         audio_wav.is_some(),
+        "h264",
     )
 }

@@ -87,7 +87,7 @@ return {
 ### Declarative 2D Overlay (`overlay-2d` feature)
 Define `overlay = function(ui, beat) ... end` at top-level or inside any shot (and/or standalone via `mg-render postprod in.mp4 --overlay fx.luau`). Composited strictly onto visual `guide`/`clean` passes (never `depth`/`matte`/`normal`/`edge`).
 
-- `ui:width()`, `ui:height()`, `ui:project(vec(x, y, z))` → `{ x, y }` or `nil`
+- `ui:width()`, `ui:height()`, `ui:scale()` (`height / 1080` — multiply pixel sizes/offsets by it so `--draft` 540p, 1080p, and 4K match 1:1), `ui:project(vec(x, y, z))` → `{ x, y }` or `nil`
 - `ui:panel({ x?, y?, w?, h?, pad?, gap?, dir?, row?, bg?, border?, border_width?, radius?, align?, justify? }, function() ... end)` (`taffy` flexbox)
 - `ui:text(str, { font?, size?, color?, align?, line_height?, max_width?, outline?, outline_px?, shadow?, bold?, highlight_word?, highlight_color?, x?, y?, w? })`
 - `ui:svg(markup_or_path, { x?, y?, w?, h?, tint? })`

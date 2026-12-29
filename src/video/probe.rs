@@ -238,6 +238,7 @@ pub(crate) fn verify_mp4_ext(
     fps_f64: f64,
     frame_count: usize,
     allow_audio: bool,
+    expected_codec: &str,
 ) -> Result<VideoProbeMeta> {
     // Fast header-based verification first; fall back to full `-count_frames` only if `nb_frames` is absent.
     let mut parsed = run_ffprobe_streams(ffprobe, path, false)?;
@@ -294,7 +295,7 @@ pub(crate) fn verify_mp4_ext(
     let expected_dur = frame_count as f64 / fps_f64.max(1e-6);
     let dur_tol = if allow_audio { 0.05 } else { 0.002 };
 
-    if s.codec_name != "h264"
+    if s.codec_name != expected_codec
         || s.width != width
         || s.height != height
         || s.r_frame_rate != expected_rate
@@ -304,7 +305,7 @@ pub(crate) fn verify_mp4_ext(
     {
         bail!(
             "ffprobe verification mismatch: got codec={} {}x{} rate={} frames={} dur={:.4} cs={}, \
-             expected h264 {}x{} rate={} frames={} dur={:.4} cs=bt709",
+             expected {} {}x{} rate={} frames={} dur={:.4} cs=bt709",
             s.codec_name,
             s.width,
             s.height,
@@ -312,6 +313,7 @@ pub(crate) fn verify_mp4_ext(
             nb_read_frames,
             duration,
             s.color_space,
+            expected_codec,
             width,
             height,
             expected_rate,

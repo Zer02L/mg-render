@@ -5,7 +5,7 @@ use crate::gpu::MaskMode;
 use crate::inspect::SheetMode;
 use crate::postprod::{AudioBand, LutSpace};
 use crate::scene::{RenderPass, ShadowMode};
-use crate::video::HwAccel;
+use crate::video::{HwAccel, VideoCodec};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -258,6 +258,14 @@ pub struct RenderArgs {
     #[arg(long, default_value_t = 4)]
     pub bounces: u32,
 
+    /// Disable the built-in edge-preserving À-Trous WGSL denoiser on `--still --pathtrace`.
+    #[arg(long)]
+    pub no_denoise: bool,
+
+    /// Tone-mapping operator for `--still --pathtrace` (`agx` or `aces`).
+    #[arg(long, value_enum, default_value_t = PathtraceTonemap::Agx)]
+    pub tonemap: PathtraceTonemap,
+
     /// Write a PNG contact sheet with HUD timecodes (enabled automatically with --draft).
     #[arg(long)]
     pub contact_sheet: bool,
@@ -318,9 +326,17 @@ pub struct RenderArgs {
     #[arg(long)]
     pub cpu_raster: bool,
 
-    /// Hardware H.264 encoder selection (with safe fallback to libx264).
+    /// Hardware H.264/HEVC encoder selection (with safe fallback to software).
     #[arg(long, value_enum, default_value_t = HwAccel::Off)]
     pub hw: HwAccel,
+
+    /// Output video codec (`h264` or `hevc`). `hevc` cuts file sizes ~2–3x with `hvc1` tag.
+    #[arg(long, value_enum, default_value_t = VideoCodec::H264)]
+    pub codec: VideoCodec,
+
+    /// Quality CRF/CQ override (`0..=51`; lower = higher quality). Defaults: 18 (H.264), 24 (HEVC).
+    #[arg(long)]
+    pub crf: Option<u8>,
 
     /// Number of parallel Luau VM / CPU raster worker threads (auto: 1 for <30 frames, 2..=4 otherwise).
     #[arg(long)]
@@ -465,9 +481,17 @@ pub struct PostprodArgs {
     #[arg(long)]
     pub no_audio: bool,
 
-    /// Hardware H.264 encoder selection (with safe fallback to libx264).
+    /// Hardware H.264/HEVC encoder selection (with safe fallback to software).
     #[arg(long, value_enum, default_value_t = HwAccel::Off)]
     pub hw: HwAccel,
+
+    /// Output video codec (`h264` or `hevc`). `hevc` cuts file sizes ~2–3x with `hvc1` tag.
+    #[arg(long, value_enum, default_value_t = VideoCodec::H264)]
+    pub codec: VideoCodec,
+
+    /// Quality CRF/CQ override (`0..=51`; lower = higher quality). Defaults: 18 (H.264), 24 (HEVC).
+    #[arg(long)]
+    pub crf: Option<u8>,
 
     /// Force software/fallback Vulkan adapter (e.g. lavapipe).
     #[arg(long)]
@@ -719,6 +743,13 @@ pub struct ConcatArgs {
     /// Print machine-readable JSON summary to stdout.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum PathtraceTonemap {
+    #[default]
+    Agx,
+    Aces,
 }
 
 #[derive(Args, Debug)]

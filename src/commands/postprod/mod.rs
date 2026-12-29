@@ -686,6 +686,8 @@ pub(crate) fn cmd_postprod(args: PostprodArgs) -> Result<()> {
             concurrent_writers: 1,
             pixel_format,
             lossless_data: false,
+            codec: args.codec,
+            crf: args.crf,
             audio_source,
         };
         Some(VideoWriter::spawn(&out_mp4, &video_cfg, &resolved_enc)?)
@@ -982,6 +984,8 @@ fn run_generate_mode(
             concurrent_writers: 1,
             pixel_format,
             lossless_data: false,
+            codec: args.codec,
+            crf: args.crf,
             audio_source: None,
         };
         Some(VideoWriter::spawn(&out_mp4, &video_cfg, &resolved_enc)?)
