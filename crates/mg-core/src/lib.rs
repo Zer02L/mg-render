@@ -4,5 +4,6 @@
 //! workspace crates can depend on stable contracts without pulling in heavy backends.
 
 pub mod common;
+pub mod fs_roots;
 pub mod geom;
 pub mod sha256;

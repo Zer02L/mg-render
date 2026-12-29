@@ -17,7 +17,10 @@ pub enum LutSpace {
 /// matching `wgpu` 3D texture memory layout `(x=R, y=G, z=B)`.
 #[derive(Clone, Debug)]
 pub struct CubeLut {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "CPU LUT reference helper used in unit tests")
+    )]
     pub title: Option<String>,
     pub size: u32,
     pub domain_min: [f32; 3],

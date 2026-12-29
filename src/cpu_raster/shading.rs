@@ -85,7 +85,10 @@ pub(crate) fn shade_vertex_rgb_lit(
 
 /// Procedural GGX + Fresnel + analytical sky IBL matching `apply_pbr_lighting` in `preview.wgsl`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hot fragment shading helper mirrors preview.wgsl inputs"
+)]
 pub(crate) fn shade_pbr_rgb(
     base_rgb: [f32; 3],
     n: Vec3,

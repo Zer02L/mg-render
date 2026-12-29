@@ -26,7 +26,10 @@ impl TransitionKind {
         }
     }
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "variant/field retained across GPU and CPU transition paths"
+    )]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Crossfade => "crossfade",

@@ -606,7 +606,10 @@ fn paint_path(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "SVG renderer passes explicit transform/style/clip parameters"
+)]
 fn render_children(
     pm: &mut PixmapMut<'_>,
     parent: Node<'_, '_>,

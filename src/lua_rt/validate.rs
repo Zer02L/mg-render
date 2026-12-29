@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 
+use crate::inspect::{GeometryLintFinding, dedup_findings, lint_frame_geometry};
 use crate::scene::RenderPass;
 use crate::telemetry::{ShotFraming, analyze_frame_framing_with_depth};
 
@@ -38,6 +39,7 @@ impl SceneRuntime {
         let mut shot_reports = Vec::with_capacity(self.info.shots.len());
         let mut framing = Vec::with_capacity(self.info.shots.len());
         let mut warnings = Vec::new();
+        let mut geometry_lint: Vec<GeometryLintFinding> = Vec::new();
         let mut depth_min = f32::INFINITY;
         let mut depth_max = f32::NEG_INFINITY;
         let shots = self.info.shots.clone();
@@ -101,6 +103,13 @@ impl SceneRuntime {
                     warned_empty = true;
                 }
                 if f == mid_frame || f == s.first || f == last_frame {
+                    geometry_lint.extend(lint_frame_geometry(
+                        s.shot,
+                        f,
+                        sd.ground_y,
+                        &sd.instances,
+                        &self.registry,
+                    ));
                     let (fr, db) = analyze_frame_framing_with_depth(
                         s.shot,
                         &s.name,
@@ -192,6 +201,7 @@ impl SceneRuntime {
                 [near, far]
             });
 
+        dedup_findings(&mut geometry_lint);
         let (retained_meshes, models_loaded) = self.registry.retained_summary();
         Ok(ValidationReport {
             schema_version: crate::common::SCHEMA_VERSION,
@@ -209,6 +219,7 @@ impl SceneRuntime {
             models_loaded,
             retained_meshes,
             warnings,
+            geometry_lint,
             elapsed_ms: cfg.elapsed_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -225,6 +236,7 @@ impl SceneRuntime {
         struct WorkerResult {
             frame_stats: Vec<(usize, usize, usize, f32, bool)>,
             framing_hits: Vec<FramingHit>,
+            geom_lint: Vec<GeometryLintFinding>,
         }
         let shots = &self.info.shots;
         let total = self.info.total_frames;
@@ -262,6 +274,13 @@ impl SceneRuntime {
                             res.frame_stats
                                 .push((f, shot_num, tris_len, lens_mm, cam_set));
                             if f == mid_frame || f == s.first || f == last_frame {
+                                res.geom_lint.extend(lint_frame_geometry(
+                                    s.shot,
+                                    f,
+                                    sd.ground_y,
+                                    &sd.instances,
+                                    &wrt.registry,
+                                ));
                                 let (fr, db) = analyze_frame_framing_with_depth(
                                     s.shot,
                                     &s.name,
@@ -291,12 +310,16 @@ impl SceneRuntime {
 
         let mut all_stats = Vec::with_capacity(total);
         let mut all_framing = Vec::with_capacity(shots.len() * 3);
+        let mut geometry_lint = Vec::new();
         for wr in worker_results {
             all_stats.extend(wr.frame_stats);
             all_framing.extend(wr.framing_hits);
+            geometry_lint.extend(wr.geom_lint);
         }
         all_stats.sort_by_key(|x| x.0);
         all_framing.sort_by_key(|x| (x.0, x.1));
+        geometry_lint.sort_by_key(|f| (f.shot, f.frame, f.code));
+        dedup_findings(&mut geometry_lint);
 
         let mut warnings = Vec::new();
         let mut shot_reports = Vec::with_capacity(shots.len());
@@ -438,6 +461,7 @@ impl SceneRuntime {
             models_loaded,
             retained_meshes,
             warnings,
+            geometry_lint,
             elapsed_ms: cfg.elapsed_start.elapsed().as_secs_f64() * 1000.0,
         })
     }

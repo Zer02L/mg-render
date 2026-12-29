@@ -228,7 +228,10 @@ pub fn probe_audio_media(ffprobe: &Path, path: &Path) -> Result<AudioMediaMeta> 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "ffprobe parser passes explicit stream expectations"
+)]
 pub(crate) fn verify_mp4_ext(
     ffprobe: &Path,
     path: &Path,

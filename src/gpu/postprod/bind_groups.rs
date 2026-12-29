@@ -142,7 +142,10 @@ pub(super) fn make_fullscreen_pipeline(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "binds explicit wgpu textures/samplers/buffers matching shader layout"
+)]
 pub(super) fn make_flex_bgl(
     device: &wgpu::Device,
     include_orig: bool,
@@ -202,7 +205,10 @@ pub(super) fn make_flex_bgl(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "binds explicit wgpu textures/samplers/buffers matching shader layout"
+)]
 pub(super) fn make_flex_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,

@@ -27,7 +27,10 @@ fn push_flat_tri(out: &mut Vec<MeshTriangle>, a: Vec3, b: Vec3, c: Vec3, color: 
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit geometry builder parameters keep call sites flat and clear"
+)]
 fn push_smooth_tri(
     out: &mut Vec<MeshTriangle>,
     a: Vec3,

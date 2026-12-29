@@ -44,6 +44,10 @@ pub enum Command {
     Concat(ConcatArgs),
     /// Install embedded AI agent skills (`mg-render` + companion skills) without Node/npx.
     Skills(SkillsArgs),
+    /// Run a compact stdio JSON-RPC 2.0 MCP server (`validate`, `inspect`, `render`, `postprod`).
+    Mcp(McpArgs),
+    /// Account token spend across 5 canonical buckets from an `mg-render mcp --log` JSONL journal.
+    Ledger(LedgerArgs),
     /// Run a custom WGSL shader pass graph over a video or PNG image (with audio passthrough).
     Postprod(PostprodArgs),
     /// Browse, inspect, or extract built-in WGSL post-production presets.
@@ -70,6 +74,8 @@ impl Command {
             Self::Render(a) => a.json,
             Self::Concat(a) => a.json,
             Self::Skills(a) => a.json,
+            Self::Mcp(_) => false,
+            Self::Ledger(a) => a.json,
             Self::Postprod(a) => a.json,
             Self::Presets(a) => a.json,
             Self::Sample(a) => a.json,
@@ -761,6 +767,35 @@ pub struct SkillsArgs {
     /// Allow overwriting existing SKILL.md files.
     #[arg(long)]
     pub force: bool,
+
+    /// Print machine-readable JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    /// Restrict MCP file reads/writes to these root directories (repeatable; or `MG_RENDER_ROOT`).
+    #[arg(long)]
+    pub root: Vec<PathBuf>,
+
+    /// Append JSONL session records for later analysis with `mg-render ledger`.
+    #[arg(long)]
+    pub log: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LedgerArgs {
+    /// Path to a JSONL journal written by `mg-render mcp --log <path>`.
+    pub log: PathBuf,
+
+    /// External skill/doc files charged to the `skill_docs` bucket (repeatable).
+    #[arg(long = "skill-file")]
+    pub skill_file: Vec<PathBuf>,
+
+    /// Estimated vision tokens per inline PNG preview.
+    #[arg(long, default_value_t = 350)]
+    pub vision_tokens: usize,
 
     /// Print machine-readable JSON summary to stdout.
     #[arg(long)]

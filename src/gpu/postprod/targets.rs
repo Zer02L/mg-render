@@ -228,7 +228,10 @@ pub(super) fn make_ring_bgs(
         .map_err(|_| anyhow::anyhow!("bind group ring size mismatch"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "passes explicit wgpu pass targets and encoder state"
+)]
 pub(super) fn build_lut_pass<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -337,7 +340,10 @@ pub(super) fn build_lut_pass<'a>(
     Ok(PostPass { pipeline, dst, bgs })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "passes explicit wgpu pass targets and encoder state"
+)]
 pub(super) fn write_post_uniforms(
     queue: &wgpu::Queue,
     width: u32,

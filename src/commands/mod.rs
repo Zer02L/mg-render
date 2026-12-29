@@ -4,6 +4,8 @@ mod audio_keys;
 mod basic;
 mod concat;
 mod inspect_glb;
+mod ledger;
+mod mcp;
 mod postprod;
 mod postprod_graph;
 mod presets;
@@ -32,6 +34,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Render(args) => render::cmd_render(args),
         Command::Concat(args) => concat::cmd_concat(args),
         Command::Skills(args) => skills::cmd_skills(args),
+        Command::Mcp(args) => mcp::cmd_mcp(args),
+        Command::Ledger(args) => ledger::cmd_ledger(args),
         Command::Postprod(args) => postprod::cmd_postprod(args),
         Command::Presets(args) => presets::cmd_presets(args),
         Command::Sample(args) => sample::cmd_sample(args),

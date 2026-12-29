@@ -142,7 +142,10 @@ impl FrameRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches FrameRenderer::render_pass explicit pass configuration"
+    )]
     pub(crate) fn render_passes_one(
         &mut self,
         base_uniforms: &CameraUniforms,

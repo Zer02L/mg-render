@@ -11,7 +11,10 @@ const MAX_PIPELINE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 /// Shared headless `wgpu` instance, adapter, device, queue, and storage limits
 /// reusable across both `HeadlessRenderer` and the `postprod` pipeline.
 pub struct GpuContext {
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "retained for diagnostics and future GPU backend introspection"
+    )]
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,

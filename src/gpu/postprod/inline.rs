@@ -38,7 +38,10 @@ pub(crate) struct InlinePostprod {
 }
 
 impl InlinePostprod {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "passes explicit wgpu render targets and G-buffer views"
+    )]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,

@@ -25,7 +25,10 @@ pub(super) struct EdgeTargets {
 }
 
 impl EdgeTargets {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "allocates/encodes explicit wgpu texture targets"
+    )]
     pub(super) fn new(
         device: &wgpu::Device,
         width: u32,
@@ -109,7 +112,10 @@ pub(super) struct ShadowMapTargets {
 }
 
 impl ShadowMapTargets {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "allocates/encodes explicit wgpu texture targets"
+    )]
     pub(super) fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -177,7 +183,10 @@ pub(super) struct GbufF16Targets {
 }
 
 impl GbufF16Targets {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "allocates/encodes explicit wgpu texture targets"
+    )]
     pub(super) fn new(
         device: &wgpu::Device,
         width: u32,

@@ -286,7 +286,10 @@ pub(super) fn parse_svg_path(d: &str) -> Option<Path> {
 }
 
 /// Convert an SVG elliptical arc `(x1,y1) -> (x2,y2)` into cubic Bézier segments per SVG spec F.6.5.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "SVG arc parametrization follows W3C spec F.6.5 signature"
+)]
 fn append_svg_arc(
     pb: &mut PathBuilder,
     x1: f32,

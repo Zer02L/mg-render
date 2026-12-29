@@ -5,7 +5,7 @@ pub mod assets;
 pub mod audio_mix;
 pub mod cli;
 pub mod commands;
-pub use mg_core::{common, geom, sha256};
+pub use mg_core::{common, fs_roots, geom, sha256};
 pub mod cpu_raster;
 pub mod gpu;
 pub mod inspect;

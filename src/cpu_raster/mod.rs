@@ -380,7 +380,10 @@ impl CpuRasterizer {
 
 /// Lightweight depth+group-ID software rasterizer for low-resolution occlusion telemetry.
 /// Writes semantic group IDs (`0..=254`, background `255`) without shading, sky, or overlays.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors GPU renderer pass parameters for parity"
+)]
 pub(crate) fn rasterize_group_ids(
     width: u32,
     height: u32,

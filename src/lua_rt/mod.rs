@@ -149,6 +149,8 @@ pub struct ValidationReport {
     pub models_loaded: Vec<String>,
     pub retained_meshes: usize,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub geometry_lint: Vec<crate::inspect::GeometryLintFinding>,
     pub elapsed_ms: f64,
 }
 

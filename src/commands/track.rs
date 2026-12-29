@@ -108,7 +108,10 @@ impl PointTracker {
         self.anchor_tpl.is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "tracks explicit frame/point/threshold parameters without extra wrapper struct"
+    )]
     fn step(
         &mut self,
         prev: &GrayPyramid,

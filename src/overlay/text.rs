@@ -159,7 +159,10 @@ fn blend_px_premul(pixmap: &mut Pixmap, x: i32, y: i32, color: [u8; 4], cov: f32
 }
 
 #[cfg(not(feature = "rich-2d"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "text layout/rasterizer helper passes explicit style metrics"
+)]
 fn draw_glyph_pass(
     pixmap: &mut Pixmap,
     font: &FontArc,

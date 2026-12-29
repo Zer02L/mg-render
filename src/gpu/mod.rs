@@ -14,7 +14,10 @@ mod shader_abi;
 mod targets;
 mod transition;
 
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "re-export surface shared across feature combinations"
+)]
 pub use context::GpuContext;
 pub use nv12::nv12_to_rgba;
 pub use pathtrace::{PathtraceConfig, render_pathtrace_still};

@@ -6,6 +6,9 @@ rust-version = "1.88"
 description = "Shared core contract, geometry ABI, atomic I/O, and SHA-256 primitives for mg-render"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }

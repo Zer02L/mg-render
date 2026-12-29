@@ -151,7 +151,10 @@ impl OverlayAssets {
     }
 
     /// Statelessly decode one frame of a sandboxed `ui:video` asset (`O(1)` seek, zero FD leaks).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "overlay composition passes explicit frame/layout/media inputs"
+    )]
     pub fn video_frame(
         &mut self,
         rel_path: &str,

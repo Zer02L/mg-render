@@ -229,7 +229,10 @@ impl GrayPyramid {
 
 /// Run single-level Lucas–Kanade starting from initial guess `(gx, gy)` in `next`.
 /// Returns `Some((nx, ny, min_eig))` on convergence/valid texture, or `None` if flat/out-of-bounds.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pyramidal Lucas-Kanade tracker keeps explicit window/scratch args"
+)]
 fn lk_level(
     prev: &GrayLevel,
     next: &GrayLevel,

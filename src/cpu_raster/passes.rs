@@ -400,7 +400,10 @@ pub(super) fn raster_wire(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hot inner rasterizer pass signature avoids wrapper indirection"
+)]
 #[inline]
 pub(super) fn raster_guide(
     zbuf: &mut [f32],

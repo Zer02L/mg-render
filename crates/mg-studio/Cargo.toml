@@ -6,6 +6,9 @@ rust-version = "1.88"
 description = "Interactive live-preview player with hot-reload for mg-render Luau scenes"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
 mg-render = { path = "../.." }
 anyhow = "1.0.105"

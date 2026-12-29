@@ -36,6 +36,37 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Topic names served on demand by `mg-render mcp` `inspect(topic=...)`.
+pub(crate) const SKILL_TOPICS: &[&str] = &[
+    "overview",
+    "luau-api",
+    "workflow",
+    "camera-continuity",
+    "geometry-safety",
+    "lookdev-postprod",
+    "scene-qa",
+];
+
+/// Look up an embedded skill or reference markdown document by topic name.
+pub(crate) fn lookup_skill_doc(topic: &str) -> Option<&'static str> {
+    let key = match topic.trim().to_ascii_lowercase().as_str() {
+        "overview" | "skill" | "mg-render" => "mg-render/SKILL.md",
+        "luau-api" | "luau" | "api" => "mg-render/references/luau-api.md",
+        "workflow" => "mg-render/references/workflow.md",
+        "camera-continuity" | "camera" | "mg-camera-continuity" => "mg-camera-continuity/SKILL.md",
+        "geometry-safety" | "geometry" | "mg-geometry-safety" => "mg-geometry-safety/SKILL.md",
+        "lookdev-postprod" | "lookdev" | "postprod" | "mg-lookdev-postprod" => {
+            "mg-lookdev-postprod/SKILL.md"
+        }
+        "scene-qa" | "qa" | "mg-scene-qa" => "mg-scene-qa/SKILL.md",
+        _ => return None,
+    };
+    EMBEDDED_SKILLS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, body)| *body)
+}
+
 #[derive(Serialize)]
 struct SkillsInstallReport {
     schema_version: u32,

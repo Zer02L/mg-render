@@ -40,6 +40,7 @@ Explicitly list what stays out of the 3D blockout so reviewers judge blocking, t
 - **Metres, Y up, right-handed:** adult human ≈ `1.75–1.85 m`, doorway ≈ `2.1 × 0.9 m`, car ≈ `4.5 × 1.8 × 1.4 m`, curb/step ≈ `0.18 m`, street lane ≈ `3.2 m`.
 - **Crew-realistic placement:** put cameras where a tripod, dolly, crane, jib, shoulder rig, or drone could physically sit. Avoid clipping inside walls or looking straight up/down (`|dot(forward, Y)|` near 1.0 fails validation).
 - **Scale anchor:** include at least one universally recognizable reference object (door, railing, bollard, crate, stair tread, wheel) in every shot.
+- **Hard-surface hero props (`sculta → .glb`):** for beveled/boolean CAD-style props (flanges, brackets, enclosures), generate a watertight `.glb` with `sculta eval --unit m --pivot base --smooth 35 --out assets/prop.glb`, verify via `mg-render inspect-glb assets/prop.glb --quad-view`, and stage with `scene:model("assets/prop.glb", vec(x, ground_y, z))`. See `mg-geometry-safety` §4.
 
 ---
 

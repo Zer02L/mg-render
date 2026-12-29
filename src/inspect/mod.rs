@@ -2,12 +2,14 @@
 
 mod audit;
 mod diff;
+mod geom_lint;
 mod hud;
 mod png_io;
 mod sheets;
 
 pub use audit::{TemporalAuditReport, TemporalAuditor};
 pub use diff::diff_pngs;
+pub use geom_lint::{GeometryLintFinding, dedup_findings, lint_frame_geometry};
 pub use hud::draw_hud_label;
 pub use png_io::{read_png_rgba, resize_rgba, write_png_rgba};
 pub use sheets::{ContactSheetCollector, CutStripCollector, SheetMode, write_quad_view_png};

@@ -265,7 +265,10 @@ pub(crate) fn configure_encoder_args_ext(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "ffmpeg discovery helper accepts explicit probe options"
+)]
 pub(crate) fn configure_encoder_args_full(
     cmd: &mut Command,
     enc: SelectedEncoder,

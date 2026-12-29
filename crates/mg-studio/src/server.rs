@@ -28,13 +28,13 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 #[derive(Clone)]
 enum WsOut {
     Text(String),
-    FramePng(Arc<Vec<u8>>),
+    FramePng(Arc<[u8]>),
 }
 
 struct SharedState {
     snapshot_json: String,
-    audio_wav: Option<Arc<Vec<u8>>>,
-    last_png: Arc<Vec<u8>>,
+    audio_wav: Option<Arc<[u8]>>,
+    last_png: Arc<[u8]>,
 }
 
 enum SessionReq {
@@ -92,7 +92,7 @@ fn sync_shared(
     let snap_only = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
     if let Ok(mut st) = shared.write() {
         st.snapshot_json = snap_only;
-        st.audio_wav = session.audio_wav.clone().map(Arc::new);
+        st.audio_wav = session.audio_wav.clone().map(Arc::from);
     }
     broadcast(clients, WsOut::Text(json));
 }
@@ -121,7 +121,7 @@ fn spawn_session_thread(
         if let Ok(rgba) = session.render_current_rgba(&mut backend)
             && let Ok(png) = encode_png_fast(args.width, args.height, &rgba)
         {
-            let pkt = Arc::new(pack_ws_frame(session.frame, &png));
+            let pkt: Arc<[u8]> = Arc::from(pack_ws_frame(session.frame, &png));
             if let Ok(mut st) = shared.write() {
                 st.last_png = Arc::clone(&pkt);
             }
@@ -205,7 +205,7 @@ fn spawn_session_thread(
                 if let Ok(rgba) = session.render_current_rgba(&mut backend)
                     && let Ok(png) = encode_png_fast(args.width, args.height, &rgba)
                 {
-                    let pkt = Arc::new(pack_ws_frame(session.frame, &png));
+                    let pkt: Arc<[u8]> = Arc::from(pack_ws_frame(session.frame, &png));
                     if let Ok(mut st) = shared.write() {
                         st.last_png = Arc::clone(&pkt);
                     }
@@ -399,7 +399,7 @@ fn handle_ws(stream: TcpStream, ctx: ServerCtx) {
 
     loop {
         // Drain outbound messages (coalescing frame bursts to newest frame for low latency).
-        let mut latest_frame: Option<Arc<Vec<u8>>> = None;
+        let mut latest_frame: Option<Arc<[u8]>> = None;
         let mut disconnected = false;
         while let Ok(msg) = out_rx.try_recv() {
             match msg {
@@ -416,7 +416,7 @@ fn handle_ws(stream: TcpStream, ctx: ServerCtx) {
             break;
         }
         if let Some(pkt) = latest_frame
-            && ws.send(Message::Binary((*pkt).clone().into())).is_err()
+            && ws.send(Message::Binary(pkt.to_vec().into())).is_err()
         {
             break;
         }
@@ -699,7 +699,7 @@ pub fn run_server(args: Args) -> Result<()> {
     let shared = Arc::new(RwLock::new(SharedState {
         snapshot_json: "{}".to_string(),
         audio_wav: None,
-        last_png: Arc::new(Vec::new()),
+        last_png: Arc::from([]),
     }));
     let clients: Arc<Mutex<Vec<mpsc::Sender<WsOut>>>> = Arc::new(Mutex::new(Vec::new()));
     let tx = spawn_session_thread(args.clone(), Arc::clone(&shared), Arc::clone(&clients))?;

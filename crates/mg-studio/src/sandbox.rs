@@ -68,7 +68,7 @@ pub(crate) fn list_editable_files(
     let mut seen = BTreeSet::new();
     let main_rel = main_file_rel(scene_canon, scene_root);
     let mut out = vec![EditableFileEntry {
-        path: main_rel.clone(),
+        path: main_rel,
         is_main: true,
         kind: "luau".to_string(),
     }];

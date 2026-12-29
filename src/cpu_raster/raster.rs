@@ -189,7 +189,10 @@ pub(crate) fn clip_near(input: &[ClipVert; 3], near: f32, output: &mut [ClipVert
 }
 
 /// Clip a triangle against the near plane and rasterize 0, 1, or 2 resulting triangles.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hot triangle setup/rasterizer function keeps scalar args in registers"
+)]
 #[inline]
 pub(crate) fn rasterize_clipped_tri(
     zbuf: &mut [f32],

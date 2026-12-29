@@ -5,6 +5,7 @@ mod guides;
 mod parity;
 mod passes;
 mod postprod;
+mod sculta_adoption;
 mod shadows;
 mod track;
 mod v2_features;

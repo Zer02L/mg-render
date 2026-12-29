@@ -264,7 +264,10 @@ impl VideoReader {
 
 /// Extract a single exact frame from a video file as tightly packed RGBA8.
 /// Uses hybrid `-ss <target - 2s> -copyts` seek for frames `>= 60` with automatic fallback to linear `select`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "video reader constructor specifies explicit pipe/seek/format options"
+)]
 pub fn decode_single_frame(
     ffmpeg: &Path,
     input: &Path,

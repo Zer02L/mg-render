@@ -456,6 +456,16 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
         for w in &report.warnings {
             println!("  warning: {w}");
         }
+        for g in &report.geometry_lint {
+            println!(
+                "  lint[{}|{}] shot {:02} F{:04}: {}",
+                g.severity.to_ascii_uppercase(),
+                g.code,
+                g.shot,
+                g.frame,
+                g.message
+            );
+        }
     }
     Ok(())
 }

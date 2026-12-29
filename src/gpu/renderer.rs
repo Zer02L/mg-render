@@ -91,7 +91,10 @@ pub struct HeadlessRenderer {
     readback: ReadbackRing,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit wgpu render pass and readback parameters"
+)]
 pub(super) fn encode_output_copy(
     encoder: &mut wgpu::CommandEncoder,
     nv12: Option<(&Nv12Converter, &wgpu::BindGroup)>,
@@ -133,7 +136,10 @@ pub(super) fn encode_output_copy(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit wgpu render pass and readback parameters"
+)]
 fn draw_geometry<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     surf_pl: &'a wgpu::RenderPipeline,
@@ -165,7 +171,10 @@ fn draw_geometry<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors explicit wgpu render pass and readback parameters"
+)]
 fn encode_gbuf_pass(
     encoder: &mut wgpu::CommandEncoder,
     queue: &wgpu::Queue,
@@ -241,7 +250,7 @@ enum PassOutputView {
 }
 
 impl HeadlessRenderer {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept for GPU resource parity and diagnostics")]
     pub fn new(width: u32, height: u32, force_software: bool, requested_msaa: u32) -> Result<Self> {
         Self::new_ext(width, height, force_software, requested_msaa, false)
     }
