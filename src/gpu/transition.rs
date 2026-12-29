@@ -7,28 +7,20 @@
 
 use anyhow::Result;
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::assets::AssetRegistry;
+use crate::scene::{TransitionKind, TransitionSpec, blend_transition_rgba};
+
 use super::context::GpuContext;
 use super::pipeline::create_target_texture;
-use super::readback::{FrameConsumer, FrameTag, ReadbackRing};
-use super::shader_abi::{POST_UNIFORMS_SIZE, POSTPROD_VS_WGSL, PostUniforms};
+use super::readback::{FrameTag, ReadbackRing, SingleFrameConsumer};
+use super::shader_abi::{
+    POST_UNIFORMS_SIZE, POSTPROD_VS_WGSL, PostUniforms, load_and_validate_postprod_shader,
+};
 
-struct SingleBufSink {
-    buf: Option<Vec<u8>>,
-    cap: usize,
-}
-
-impl FrameConsumer for SingleBufSink {
-    fn take_buffer(&mut self, _tag: FrameTag) -> Vec<u8> {
-        Vec::with_capacity(self.cap)
-    }
-
-    fn on_frame(&mut self, _tag: FrameTag, buf: Vec<u8>) -> Result<()> {
-        self.buf = Some(buf);
-        Ok(())
-    }
-}
-
-pub(crate) struct GpuTransitionRunner {
+pub struct GpuTransitionRunner {
     ctx: GpuContext,
     width: u32,
     height: u32,
@@ -263,10 +255,7 @@ impl GpuTransitionRunner {
             .queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
 
-        let mut sink = SingleBufSink {
-            buf: None,
-            cap: (self.width as usize) * (self.height as usize) * 4,
-        };
+        let mut sink = SingleFrameConsumer::new((self.width as usize) * (self.height as usize) * 4);
         let slot = self.readback.acquire_slot();
         self.readback
             .collect_slot(&self.ctx.device, slot, &mut sink)?;
@@ -319,6 +308,91 @@ impl GpuTransitionRunner {
             sub_idx,
         );
         self.readback.flush(&self.ctx.device, &mut sink)?;
-        Ok(sink.buf.unwrap_or_else(|| curr_rgba.to_vec()))
+        Ok(sink.take().unwrap_or_else(|| curr_rgba.to_vec()))
     }
+}
+
+/// Shared transition-blending context reused by both `mg-render render` and `mg-studio`.
+pub struct TransitionBlendCtx<'a> {
+    pub registry: &'a AssetRegistry,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub total_frames: usize,
+    pub frame_idx: usize,
+    pub is_gpu: bool,
+    pub force_software: bool,
+    pub runners: &'a mut HashMap<PathBuf, GpuTransitionRunner>,
+    pub warned_cpu_wgsl: &'a mut bool,
+}
+
+/// Blend outgoing (`prev_rgba`) and incoming (`curr_rgba`) frames using a declarative
+/// `TransitionSpec`, executing `TransitionKind::Wgsl` on GPU when available (with CPU
+/// crossfade fallback) so CLI renders and live preview stay consistent.
+pub fn blend_transition_frame(
+    tr: &TransitionSpec,
+    prev_rgba: &[u8],
+    curr_rgba: &[u8],
+    t: f32,
+    ctx: &mut TransitionBlendCtx<'_>,
+) -> Result<Vec<u8>> {
+    if tr.kind == TransitionKind::Wgsl
+        && let Some(ref rel_shader) = tr.shader
+    {
+        let canon = ctx.registry.resolve_sandboxed_wgsl_path(rel_shader)?;
+        ctx.registry.record_dependency_file(&canon);
+        if ctx.is_gpu {
+            let runner = match ctx.runners.entry(canon.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let (prepared, rep) = load_and_validate_postprod_shader(&canon)?;
+                    let r = GpuTransitionRunner::new(
+                        ctx.width,
+                        ctx.height,
+                        &prepared,
+                        rep.uses_orig_tex,
+                        ctx.force_software,
+                    )?;
+                    e.insert(r)
+                }
+            };
+            let fps_f = ctx.fps.max(1) as f64;
+            let mut params = [[0.0f32; 4]; 8];
+            params[0][0] = t;
+            let tr_u = PostUniforms {
+                resolution: [
+                    ctx.width as f32,
+                    ctx.height as f32,
+                    1.0 / ctx.width.max(1) as f32,
+                    1.0 / ctx.height.max(1) as f32,
+                ],
+                time: [
+                    (ctx.frame_idx as f64 / fps_f) as f32,
+                    ctx.frame_idx as f32,
+                    fps_f as f32,
+                    (ctx.total_frames as f64 / fps_f) as f32,
+                ],
+                params,
+            };
+            return runner.blend(prev_rgba, curr_rgba, &tr_u);
+        }
+        if !*ctx.warned_cpu_wgsl {
+            eprintln!(
+                "warning: WGSL transition {} is GPU-only; falling back to crossfade on --cpu-raster",
+                rel_shader
+            );
+            *ctx.warned_cpu_wgsl = true;
+        }
+        return Ok(blend_transition_rgba(
+            TransitionKind::Crossfade,
+            prev_rgba,
+            curr_rgba,
+            ctx.width,
+            ctx.height,
+            t,
+        ));
+    }
+    Ok(blend_transition_rgba(
+        tr.kind, prev_rgba, curr_rgba, ctx.width, ctx.height, t,
+    ))
 }

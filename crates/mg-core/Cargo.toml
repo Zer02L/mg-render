@@ -1,0 +1,13 @@
+[package]
+name = "mg-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Shared core contract, geometry ABI, atomic I/O, and SHA-256 primitives for mg-render"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = { version = "0.34.3", features = ["bytemuck"] }
+serde = { version = "1.0.230", features = ["derive"] }

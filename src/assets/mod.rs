@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-use crate::scene::{MeshId, MeshTriangle};
+use crate::geom::{MeshId, MeshTriangle};
 
 use glb::parse_glb_file;
 use primitives::{
@@ -87,7 +87,7 @@ pub struct ModelOpts {
     pub tint: Option<u32>,
     pub color: Option<u32>,
     pub shadows: Option<bool>,
-    pub material: Option<crate::scene::PbrMaterial>,
+    pub material: Option<crate::geom::PbrMaterial>,
     pub anim: Option<String>,
     pub time: Option<f64>,
 }

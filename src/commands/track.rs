@@ -237,41 +237,9 @@ fn compute_track_size(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32, bool
     (tw, th, true)
 }
 
-fn put_px(rgba: &mut [u8], w: usize, h: usize, x: isize, y: isize, color: [u8; 4]) {
-    if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-        return;
-    }
-    let i = (y as usize * w + x as usize) * 4;
-    rgba[i..i + 4].copy_from_slice(&color);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_line(rgba: &mut [u8], w: usize, h: usize, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 4]) {
-    let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil() as usize;
-    if steps == 0 {
-        put_px(rgba, w, h, x0.round() as isize, y0.round() as isize, c);
-        return;
-    }
-    for s in 0..=steps {
-        let u = s as f32 / steps as f32;
-        let x = (x0 + (x1 - x0) * u).round() as isize;
-        let y = (y0 + (y1 - y0) * u).round() as isize;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                put_px(rgba, w, h, x + dx, y + dy, c);
-            }
-        }
-    }
-}
-
-fn draw_crosshair(rgba: &mut [u8], w: usize, h: usize, cx: f32, cy: f32, r: isize, c: [u8; 4]) {
-    let ix = cx.round() as isize;
-    let iy = cy.round() as isize;
-    for d in -r..=r {
-        put_px(rgba, w, h, ix + d, iy, c);
-        put_px(rgba, w, h, ix, iy + d, c);
-    }
-}
+#[path = "track_vis.rs"]
+mod track_vis;
+use track_vis::DebugCanvas;
 
 pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
     let slot_name = parse_slot_name(&args.slot)?;
@@ -466,6 +434,11 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
     if let (Some(dbg_path), Some(mut img)) = (&args.debug_out, debug_rgba) {
         let w = tw as usize;
         let h = th as usize;
+        let mut canvas = DebugCanvas {
+            rgba: &mut img,
+            width: w,
+            height: h,
+        };
         for win in debug_points.windows(2) {
             let (x0, y0, _) = win[0];
             let (x1, y1, lost) = win[1];
@@ -474,7 +447,7 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             } else {
                 [60, 240, 170, 255]
             };
-            draw_line(&mut img, w, h, x0, y0, x1, y1, color);
+            canvas.draw_line((x0, y0), (x1, y1), color);
         }
         for win in debug_points2.windows(2) {
             let (x0, y0, _) = win[0];
@@ -484,15 +457,15 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             } else {
                 [100, 190, 255, 255]
             };
-            draw_line(&mut img, w, h, x0, y0, x1, y1, color);
+            canvas.draw_line((x0, y0), (x1, y1), color);
         }
         if let (Some(&(ax, ay, _)), Some(&(bx, by, _))) =
             (debug_points.first(), debug_points2.first())
         {
-            draw_line(&mut img, w, h, ax, ay, bx, by, [255, 220, 80, 255]);
+            canvas.draw_line((ax, ay), (bx, by), [255, 220, 80, 255]);
         }
         if let Some(&(sx0, sy0, _)) = debug_points.first() {
-            draw_crosshair(&mut img, w, h, sx0, sy0, 9, [255, 220, 80, 255]);
+            canvas.draw_crosshair((sx0, sy0), 9, [255, 220, 80, 255]);
         }
         if let Some(&(ex, ey, lost)) = debug_points.last() {
             let col = if lost {
@@ -500,7 +473,7 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             } else {
                 [80, 220, 255, 255]
             };
-            draw_crosshair(&mut img, w, h, ex, ey, 9, col);
+            canvas.draw_crosshair((ex, ey), 9, col);
         }
         if let Some(&(ex, ey, lost)) = debug_points2.last() {
             let col = if lost {
@@ -508,7 +481,7 @@ pub(crate) fn cmd_track(args: TrackArgs) -> Result<()> {
             } else {
                 [160, 120, 255, 255]
             };
-            draw_crosshair(&mut img, w, h, ex, ey, 9, col);
+            canvas.draw_crosshair((ex, ey), 9, col);
         }
         write_png_rgba(dbg_path, tw, th, &img)?;
     }

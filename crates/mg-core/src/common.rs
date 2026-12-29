@@ -38,12 +38,12 @@ impl VideoPixelFormat {
 }
 
 #[inline]
-pub(crate) fn round3_f32(v: f32) -> f32 {
+pub fn round3_f32(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
 }
 
 #[inline]
-pub(crate) fn round3_f64(v: f64) -> f64 {
+pub fn round3_f64(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 

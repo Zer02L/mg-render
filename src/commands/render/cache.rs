@@ -8,32 +8,49 @@ use crate::scene::{RenderPass, ShadowMode};
 use crate::sha256::sha256_bytes;
 use crate::video::verify_mp4_ext;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn shot_cache_key(
-    scene_sha256: &str,
-    deps_sha256: &str,
-    vars_sha256: &str,
-    post_sha256: &str,
-    transition_sha256: &str,
-    pass: RenderPass,
-    width: u32,
-    height: u32,
-    fps: u32,
-    msaa: u32,
-    guides: bool,
-    shadows: ShadowMode,
-    data_lossless: bool,
-    depth_range: Option<(f32, f32)>,
-    shot_num: usize,
-    first: usize,
-    frames: usize,
-    encoder: &str,
-) -> String {
+pub(super) struct ShotCacheKey<'a> {
+    pub(super) scene_sha256: &'a str,
+    pub(super) deps_sha256: &'a str,
+    pub(super) vars_sha256: &'a str,
+    pub(super) post_sha256: &'a str,
+    pub(super) transition_sha256: &'a str,
+    pub(super) pass: RenderPass,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: u32,
+    pub(super) msaa: u32,
+    pub(super) guides: bool,
+    pub(super) shadows: ShadowMode,
+    pub(super) data_lossless: bool,
+    pub(super) depth_range: Option<(f32, f32)>,
+    pub(super) shot_num: usize,
+    pub(super) first: usize,
+    pub(super) frames: usize,
+    pub(super) encoder: &'a str,
+}
+
+pub(super) fn shot_cache_key(k: &ShotCacheKey<'_>) -> String {
     let payload = format!(
-        "v={}|scene={scene_sha256}|deps={deps_sha256}|vars={vars_sha256}|post={post_sha256}|tr={transition_sha256}|pass={}|res={width}x{height}|fps={fps}|msaa={msaa}|guides={guides}|shadows={}|lossless={data_lossless}|depth={depth_range:?}|shot={shot_num}:{first}+{frames}|enc={encoder}",
+        "v={}|scene={}|deps={}|vars={}|post={}|tr={}|pass={}|res={}x{}|fps={}|msaa={}|guides={}|shadows={}|lossless={}|depth={:?}|shot={}:{}+{}|enc={}",
         env!("CARGO_PKG_VERSION"),
-        pass.as_str(),
-        shadows.as_str(),
+        k.scene_sha256,
+        k.deps_sha256,
+        k.vars_sha256,
+        k.post_sha256,
+        k.transition_sha256,
+        k.pass.as_str(),
+        k.width,
+        k.height,
+        k.fps,
+        k.msaa,
+        k.guides,
+        k.shadows.as_str(),
+        k.data_lossless,
+        k.depth_range,
+        k.shot_num,
+        k.first,
+        k.frames,
+        k.encoder,
     );
     sha256_bytes(payload.as_bytes())
 }
@@ -42,18 +59,30 @@ pub(super) fn shot_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join(format!("shot-{}.mp4", &key[..24.min(key.len())]))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn concat_mp4_segments(
-    ffmpeg: &Path,
-    ffprobe: &Path,
-    segments: &[PathBuf],
-    out_path: &Path,
-    fps: u32,
-    expected_frames: usize,
-    width: u32,
-    height: u32,
-    audio_wav: Option<&Path>,
-) -> Result<crate::video::VideoProbeMeta> {
+pub(crate) struct ConcatSpec<'a> {
+    pub(crate) ffmpeg: &'a Path,
+    pub(crate) ffprobe: &'a Path,
+    pub(crate) segments: &'a [PathBuf],
+    pub(crate) out_path: &'a Path,
+    pub(crate) fps: u32,
+    pub(crate) expected_frames: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) audio_wav: Option<&'a Path>,
+}
+
+pub(crate) fn concat_mp4_segments(spec: &ConcatSpec<'_>) -> Result<crate::video::VideoProbeMeta> {
+    let ConcatSpec {
+        ffmpeg,
+        ffprobe,
+        segments,
+        out_path,
+        fps,
+        expected_frames,
+        width,
+        height,
+        audio_wav,
+    } = *spec;
     if segments.is_empty() {
         bail!("cannot concatenate zero cached shot segments");
     }

@@ -12,13 +12,11 @@ use super::context::GpuContext;
 use super::nv12::{Nv12Converter, supports_nv12};
 use super::overlay_comp::GpuOverlayCompositor;
 use super::pipeline::{
-    PipelineSet, PipelineSpec, create_bind_group_layouts, create_edge_pipeline,
-    create_gbuf_f16_pipelines, create_gbuf_pipelines, create_pipelines, create_shadow_bgls,
-    create_shadow_pipelines, create_target_texture, make_bind_group, make_edge_bind_group,
-    make_instanced_bind_group, make_shadow_sample_bg, make_shadow_write_bg,
+    PipelineSet, create_bind_group_layouts, create_shadow_bgls, create_target_texture,
+    make_bind_group, make_instanced_bind_group, make_shadow_sample_bg,
 };
 use super::postprod::{InlinePostConfig, InlinePostprod};
-use super::probe::{AdapterReport, EDGE_WGSL, PREVIEW_WGSL};
+use super::probe::{AdapterReport, PREVIEW_WGSL};
 use super::readback::{FrameConsumer, FrameTag, RING_SIZE, ReadbackRing};
 use super::shader_abi::PostUniforms;
 
@@ -26,248 +24,10 @@ const INITIAL_TRI_BYTES: u64 = 4 * 1024 * 1024;
 const INITIAL_MESH_TRI_BYTES: u64 = 4 * 1024 * 1024;
 const INITIAL_INSTANCE_BYTES: u64 = 256 * 1024;
 
-struct EdgeTargets {
-    texs: [wgpu::Texture; 3],
-    views: [wgpu::TextureView; 3],
-    gbuf_pipelines: PipelineSet,
-    uniforms: [wgpu::Buffer; RING_SIZE],
-    scene_bgs: [wgpu::BindGroup; RING_SIZE],
-    edge_pipeline: wgpu::RenderPipeline,
-    edge_bg: wgpu::BindGroup,
-    nv12_bgs: Option<[wgpu::BindGroup; 3]>,
-    rendered_frame_id: Option<usize>,
-    rendered_depth_range: [f32; 2],
-}
-
-impl EdgeTargets {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        pipeline_layout: &wgpu::PipelineLayout,
-        instanced_pl: &wgpu::PipelineLayout,
-        preview_shader: &wgpu::ShaderModule,
-        scene_bgl: &wgpu::BindGroupLayout,
-        tri_buffers: &[wgpu::Buffer; RING_SIZE],
-        nv12: Option<&Nv12Converter>,
-        cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let depth_format = wgpu::TextureFormat::Depth32Float;
-        let usages = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC;
-        let texs = [
-            create_target_texture(device, "edge-depth", width, height, 1, format, usages),
-            create_target_texture(device, "edge-normal", width, height, 1, format, usages),
-            create_target_texture(device, "edge-matte", width, height, 1, format, usages),
-        ];
-        let views: [wgpu::TextureView; 3] =
-            std::array::from_fn(|i| texs[i].create_view(&Default::default()));
-        let gbuf_pipelines = create_gbuf_pipelines(
-            device,
-            &PipelineSpec {
-                pipeline_layout,
-                instanced_pl,
-                shader: preview_shader,
-                color_format: format,
-                depth_format,
-                sample_count: 1,
-                tag: "mrt",
-                cache,
-            },
-        );
-        let uniforms = create_uniform_ring(device, "gbuf-uniform");
-        let scene_bgs = std::array::from_fn(|gs| {
-            make_bind_group(
-                device,
-                scene_bgl,
-                &uniforms[gs],
-                &tri_buffers[gs],
-                &format!("gbuf-scene-bg-g{gs}"),
-            )
-        });
-        let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("edge.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(EDGE_WGSL.into()),
-        });
-        let (edge_bgl, edge_pipeline) = create_edge_pipeline(device, &edge_shader, format, cache);
-        let edge_bg = make_edge_bind_group(device, &edge_bgl, &views);
-        let nv12_bgs = nv12.map(|conv| {
-            std::array::from_fn(|i| {
-                conv.make_bind_group(device, &views[i], &format!("nv12-bg-gbuf-{i}"))
-            })
-        });
-        Self {
-            texs,
-            views,
-            gbuf_pipelines,
-            uniforms,
-            scene_bgs,
-            edge_pipeline,
-            edge_bg,
-            nv12_bgs,
-            rendered_frame_id: None,
-            rendered_depth_range: [0.0, 0.0],
-        }
-    }
-}
-
-struct ShadowMapTargets {
-    _tex: wgpu::Texture,
-    depth_view: wgpu::TextureView,
-    surf_pipeline: wgpu::RenderPipeline,
-    inst_pipeline: wgpu::RenderPipeline,
-    sample_bgs: [wgpu::BindGroup; RING_SIZE],
-    write_bgs: [wgpu::BindGroup; RING_SIZE],
-}
-
-impl ShadowMapTargets {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        scene_bgl: &wgpu::BindGroupLayout,
-        instanced_bgl: &wgpu::BindGroupLayout,
-        shadow_sample_bgl: &wgpu::BindGroupLayout,
-        shadow_write_bgl: &wgpu::BindGroupLayout,
-        shadow_uniforms: &[wgpu::Buffer; RING_SIZE],
-        sampler: &wgpu::Sampler,
-        cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
-        let tex = create_target_texture(
-            device,
-            "shadow-map-depth",
-            GPU_SHADOW_MAP_RES,
-            GPU_SHADOW_MAP_RES,
-            1,
-            wgpu::TextureFormat::Depth32Float,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let depth_view = tex.create_view(&Default::default());
-        let (surf_pipeline, inst_pipeline) = create_shadow_pipelines(
-            device,
-            shader,
-            scene_bgl,
-            instanced_bgl,
-            shadow_write_bgl,
-            cache,
-        );
-        let sample_bgs = std::array::from_fn(|i| {
-            make_shadow_sample_bg(
-                device,
-                shadow_sample_bgl,
-                &shadow_uniforms[i],
-                &depth_view,
-                sampler,
-                &format!("shadow-sample-bg-{i}"),
-            )
-        });
-        let write_bgs = std::array::from_fn(|i| {
-            make_shadow_write_bg(
-                device,
-                shadow_write_bgl,
-                &shadow_uniforms[i],
-                &format!("shadow-write-bg-{i}"),
-            )
-        });
-        Self {
-            _tex: tex,
-            depth_view,
-            surf_pipeline,
-            inst_pipeline,
-            sample_bgs,
-            write_bgs,
-        }
-    }
-}
-
-struct GbufF16Targets {
-    _texs: [wgpu::Texture; 3],
-    views: [wgpu::TextureView; 3],
-    pipelines: PipelineSet,
-    uniforms: [wgpu::Buffer; RING_SIZE],
-    scene_bgs: [wgpu::BindGroup; RING_SIZE],
-}
-
-impl GbufF16Targets {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        pipeline_layout: &wgpu::PipelineLayout,
-        instanced_pl: &wgpu::PipelineLayout,
-        preview_shader: &wgpu::ShaderModule,
-        scene_bgl: &wgpu::BindGroupLayout,
-        tri_buffers: &[wgpu::Buffer; RING_SIZE],
-        cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let texs = [
-            create_target_texture(
-                device,
-                "post-gbuf-depth-f16",
-                width,
-                height,
-                1,
-                wgpu::TextureFormat::Rgba16Float,
-                usage,
-            ),
-            create_target_texture(
-                device,
-                "post-gbuf-normal",
-                width,
-                height,
-                1,
-                wgpu::TextureFormat::Rgba8Unorm,
-                usage,
-            ),
-            create_target_texture(
-                device,
-                "post-gbuf-matte",
-                width,
-                height,
-                1,
-                wgpu::TextureFormat::Rgba8Unorm,
-                usage,
-            ),
-        ];
-        let views: [wgpu::TextureView; 3] =
-            std::array::from_fn(|i| texs[i].create_view(&Default::default()));
-        let pipelines = create_gbuf_f16_pipelines(
-            device,
-            &PipelineSpec {
-                pipeline_layout,
-                instanced_pl,
-                shader: preview_shader,
-                color_format: wgpu::TextureFormat::Rgba8Unorm,
-                depth_format: wgpu::TextureFormat::Depth32Float,
-                sample_count: 1,
-                tag: "post",
-                cache,
-            },
-        );
-        let uniforms = create_uniform_ring(device, "post-gbuf-u");
-        let scene_bgs = std::array::from_fn(|gs| {
-            make_bind_group(
-                device,
-                scene_bgl,
-                &uniforms[gs],
-                &tri_buffers[gs],
-                &format!("post-gbuf-scene-bg-g{gs}"),
-            )
-        });
-        Self {
-            _texs: texs,
-            views,
-            pipelines,
-            uniforms,
-            scene_bgs,
-        }
-    }
-}
+use super::targets::{
+    EdgeTargets, GbufF16Targets, RenderTargetConfig, ShadowMapTargets, create_render_targets,
+    create_storage_buffer, create_uniform_ring,
+};
 
 pub struct HeadlessRenderer {
     ctx: GpuContext,
@@ -329,164 +89,6 @@ pub struct HeadlessRenderer {
     bg_instanced: [wgpu::BindGroup; RING_SIZE],
 
     readback: ReadbackRing,
-}
-
-struct RenderTargets {
-    color_tex: wgpu::Texture,
-    color_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
-    msaa_color_view: Option<wgpu::TextureView>,
-    msaa_depth_view: Option<wgpu::TextureView>,
-    pipelines_1x: PipelineSet,
-    pipelines_msaa: Option<PipelineSet>,
-}
-
-struct RenderTargetConfig<'a> {
-    pipeline_layout: &'a wgpu::PipelineLayout,
-    instanced_pl: &'a wgpu::PipelineLayout,
-    shader: &'a wgpu::ShaderModule,
-    width: u32,
-    height: u32,
-    requested_msaa: u32,
-    cache: Option<&'a wgpu::PipelineCache>,
-}
-
-fn create_render_targets(
-    device: &wgpu::Device,
-    adapter: &wgpu::Adapter,
-    cfg: &RenderTargetConfig<'_>,
-) -> (u32, RenderTargets) {
-    let color_format = wgpu::TextureFormat::Rgba8Unorm;
-    let depth_format = wgpu::TextureFormat::Depth32Float;
-    let color_feats = adapter.get_texture_format_features(color_format).flags;
-    let depth_feats = adapter.get_texture_format_features(depth_format).flags;
-    let supports_msaa4 = color_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
-        && color_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
-        && depth_feats.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
-    let msaa_count = if cfg.requested_msaa >= 4 && supports_msaa4 {
-        4
-    } else {
-        1
-    };
-
-    let pipelines_1x = create_pipelines(
-        device,
-        &PipelineSpec {
-            pipeline_layout: cfg.pipeline_layout,
-            instanced_pl: cfg.instanced_pl,
-            shader: cfg.shader,
-            color_format,
-            depth_format,
-            sample_count: 1,
-            tag: "1x",
-            cache: cfg.cache,
-        },
-    );
-
-    let (pipelines_msaa, msaa_color_view, msaa_depth_view) = if msaa_count == 4 {
-        let set = create_pipelines(
-            device,
-            &PipelineSpec {
-                pipeline_layout: cfg.pipeline_layout,
-                instanced_pl: cfg.instanced_pl,
-                shader: cfg.shader,
-                color_format,
-                depth_format,
-                sample_count: 4,
-                tag: "4x",
-                cache: cfg.cache,
-            },
-        );
-        let mc = create_target_texture(
-            device,
-            "msaa-color-target",
-            cfg.width,
-            cfg.height,
-            4,
-            color_format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        let md = create_target_texture(
-            device,
-            "msaa-depth-target",
-            cfg.width,
-            cfg.height,
-            4,
-            depth_format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        (
-            Some(set),
-            Some(mc.create_view(&wgpu::TextureViewDescriptor::default())),
-            Some(md.create_view(&wgpu::TextureViewDescriptor::default())),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    let color_tex = create_target_texture(
-        device,
-        "color-target",
-        cfg.width,
-        cfg.height,
-        1,
-        color_format,
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-    );
-    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let depth_tex = create_target_texture(
-        device,
-        "depth-target",
-        cfg.width,
-        cfg.height,
-        1,
-        depth_format,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
-    );
-    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-    (
-        msaa_count,
-        RenderTargets {
-            color_tex,
-            color_view,
-            depth_view,
-            msaa_color_view,
-            msaa_depth_view,
-            pipelines_1x,
-            pipelines_msaa,
-        },
-    )
-}
-
-fn create_uniform_ring(device: &wgpu::Device, prefix: &str) -> [wgpu::Buffer; RING_SIZE] {
-    let uniform_size = std::mem::size_of::<CameraUniforms>() as u64;
-    std::array::from_fn(|i| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("{prefix}-{i}")),
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    })
-}
-
-fn create_storage_buffer(
-    device: &wgpu::Device,
-    label: &str,
-    initial_bytes: u64,
-    max_binding_size: u64,
-) -> (wgpu::Buffer, u64) {
-    let cap = initial_bytes.min(max_binding_size);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: cap,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    (buf, cap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,6 +234,12 @@ fn encode_gbuf_pass(
     );
 }
 
+enum PassOutputView {
+    Color,
+    Inline,
+    Gbuf(usize),
+}
+
 impl HeadlessRenderer {
     #[allow(dead_code)]
     pub fn new(width: u32, height: u32, force_software: bool, requested_msaa: u32) -> Result<Self> {
@@ -646,6 +254,17 @@ impl HeadlessRenderer {
         prefer_nv12: bool,
     ) -> Result<Self> {
         let ctx = GpuContext::new(force_software)?;
+        Self::new_with_ctx(ctx, width, height, requested_msaa, prefer_nv12)
+    }
+
+    /// Construct a renderer over an existing `GpuContext` (e.g. shared with a window surface).
+    pub fn new_with_ctx(
+        ctx: GpuContext,
+        width: u32,
+        height: u32,
+        requested_msaa: u32,
+        prefer_nv12: bool,
+    ) -> Result<Self> {
         let shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -899,6 +518,10 @@ impl HeadlessRenderer {
         })
     }
 
+    pub fn context(&self) -> &GpuContext {
+        &self.ctx
+    }
+
     pub fn adapter_info(&self) -> &AdapterReport {
         &self.ctx.adapter_info
     }
@@ -1145,85 +768,119 @@ impl HeadlessRenderer {
         let slot_idx = self.readback.acquire_slot();
         self.readback
             .collect_slot(&self.ctx.device, slot_idx, consumer)?;
-        let gs = self.geo_slot;
+        let (encoder, _) = self.encode_pass(slot_idx, uniforms, post_uniforms, true)?;
+        let sub_idx = self.ctx.queue.submit([encoder.finish()]);
+        self.readback.schedule_map(slot_idx, tag, sub_idx);
+        Ok(())
+    }
 
-        let pass_id = uniforms.settings[0];
-        let use_mrt_path = (pass_id == 5 || (self.use_mrt_gbuf && (2..=4).contains(&pass_id)))
-            && (uniforms.settings[3] & 3) == 0;
-        if use_mrt_path {
-            let mut created_edge = false;
-            let edge = self.edge_targets.get_or_insert_with(|| {
-                created_edge = true;
-                EdgeTargets::new(
-                    &self.ctx.device,
-                    self.width,
-                    self.height,
-                    &self.pipeline_layout,
-                    &self.instanced_pl,
-                    &self.shader,
-                    &self.bind_group_layout,
-                    &self.tri_buffers,
-                    self.nv12.as_ref(),
-                    self.ctx.pipeline_cache.as_ref(),
-                )
+    /// Render a single pass directly in VRAM with **zero CPU readback** and return the output
+    /// texture view (for zero-copy presentation onto a shared `wgpu::Surface`).
+    pub fn render_to_texture(
+        &mut self,
+        uniforms: &CameraUniforms,
+        post_uniforms: Option<&PostUniforms>,
+    ) -> Result<&wgpu::TextureView> {
+        let slot_idx = self.readback.acquire_slot();
+        let (encoder, out_kind) = self.encode_pass(slot_idx, uniforms, post_uniforms, false)?;
+        self.ctx.queue.submit([encoder.finish()]);
+        Ok(match out_kind {
+            PassOutputView::Color => &self.color_view,
+            PassOutputView::Inline => self
+                .inline_post
+                .as_ref()
+                .map(|p| p.output_view())
+                .unwrap_or(&self.color_view),
+            PassOutputView::Gbuf(idx) => self
+                .edge_targets
+                .as_ref()
+                .map(|e| &e.views[idx])
+                .unwrap_or(&self.color_view),
+        })
+    }
+
+    fn encode_mrt_edge_pass(
+        &mut self,
+        slot_idx: usize,
+        gs: usize,
+        pass_id: u32,
+        uniforms: &CameraUniforms,
+        copy_to_readback: bool,
+    ) -> (wgpu::CommandEncoder, PassOutputView) {
+        let mut created_edge = false;
+        let edge = self.edge_targets.get_or_insert_with(|| {
+            created_edge = true;
+            EdgeTargets::new(
+                &self.ctx.device,
+                self.width,
+                self.height,
+                &self.pipeline_layout,
+                &self.instanced_pl,
+                &self.shader,
+                &self.bind_group_layout,
+                &self.tri_buffers,
+                self.nv12.as_ref(),
+                self.ctx.pipeline_cache.as_ref(),
+            )
+        });
+        if created_edge {
+            self.ctx.save_pipeline_cache();
+        }
+
+        let depth_range = [uniforms.extra[2], uniforms.extra[3]];
+        let need_gbuf = edge.rendered_frame_id != Some(self.geo_upload_count)
+            || edge.rendered_depth_range != depth_range;
+
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mrt-gbuf-encoder"),
             });
-            if created_edge {
-                self.ctx.save_pipeline_cache();
+
+        if need_gbuf {
+            encode_gbuf_pass(
+                &mut encoder,
+                &self.ctx.queue,
+                "mrt-gbuf-pass",
+                uniforms,
+                &edge.uniforms[gs],
+                &edge.views,
+                &self.depth_view,
+                &edge.gbuf_pipelines,
+                &edge.scene_bgs[gs],
+                &self.bg_instanced[gs],
+                &self.dummy_shadow_bgs[slot_idx],
+                self.current_tri_count,
+                self.batcher.batches(),
+            );
+            edge.rendered_frame_id = Some(self.geo_upload_count);
+            edge.rendered_depth_range = depth_range;
+        }
+
+        if pass_id == 5 {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("edge-compose-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.color_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&edge.edge_pipeline);
+                pass.set_bind_group(0, &edge.edge_bg, &[]);
+                pass.draw(0..3, 0..1);
             }
-
-            let depth_range = [uniforms.extra[2], uniforms.extra[3]];
-            let need_gbuf = edge.rendered_frame_id != Some(self.geo_upload_count)
-                || edge.rendered_depth_range != depth_range;
-
-            let mut encoder =
-                self.ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mrt-gbuf-encoder"),
-                    });
-
-            if need_gbuf {
-                encode_gbuf_pass(
-                    &mut encoder,
-                    &self.ctx.queue,
-                    "mrt-gbuf-pass",
-                    uniforms,
-                    &edge.uniforms[gs],
-                    &edge.views,
-                    &self.depth_view,
-                    &edge.gbuf_pipelines,
-                    &edge.scene_bgs[gs],
-                    &self.bg_instanced[gs],
-                    &self.dummy_shadow_bgs[slot_idx],
-                    self.current_tri_count,
-                    self.batcher.batches(),
-                );
-                edge.rendered_frame_id = Some(self.geo_upload_count);
-                edge.rendered_depth_range = depth_range;
-            }
-
-            if pass_id == 5 {
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("edge-compose-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.color_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&edge.edge_pipeline);
-                    pass.set_bind_group(0, &edge.edge_bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
+            if copy_to_readback {
                 let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
                 encode_output_copy(
                     &mut encoder,
@@ -1234,12 +891,15 @@ impl HeadlessRenderer {
                     self.width,
                     self.height,
                 );
-            } else {
-                let gbuf_idx = match pass_id {
-                    2 => 0,
-                    4 => 1,
-                    _ => 2,
-                };
+            }
+            (encoder, PassOutputView::Color)
+        } else {
+            let gbuf_idx = match pass_id {
+                2 => 0,
+                4 => 1,
+                _ => 2,
+            };
+            if copy_to_readback {
                 let nv12_pair = self
                     .nv12
                     .as_ref()
@@ -1254,9 +914,30 @@ impl HeadlessRenderer {
                     self.height,
                 );
             }
-            let sub_idx = self.ctx.queue.submit([encoder.finish()]);
-            self.readback.schedule_map(slot_idx, tag, sub_idx);
-            return Ok(());
+            (encoder, PassOutputView::Gbuf(gbuf_idx))
+        }
+    }
+
+    fn encode_pass(
+        &mut self,
+        slot_idx: usize,
+        uniforms: &CameraUniforms,
+        post_uniforms: Option<&PostUniforms>,
+        copy_to_readback: bool,
+    ) -> Result<(wgpu::CommandEncoder, PassOutputView)> {
+        let gs = self.geo_slot;
+
+        let pass_id = uniforms.settings[0];
+        let use_mrt_path = (pass_id == 5 || (self.use_mrt_gbuf && (2..=4).contains(&pass_id)))
+            && (uniforms.settings[3] & 3) == 0;
+        if use_mrt_path {
+            return Ok(self.encode_mrt_edge_pass(
+                slot_idx,
+                gs,
+                pass_id,
+                uniforms,
+                copy_to_readback,
+            ));
         }
 
         self.ctx.queue.write_buffer(
@@ -1465,42 +1146,46 @@ impl HeadlessRenderer {
         }
 
         let apply_gpu_overlay = self.has_pending_overlay && uniforms.settings[0] == 0;
-        if let (true, Some(inline), Some(pu)) =
+        let out_kind = if let (true, Some(inline), Some(pu)) =
             (run_inline_post, self.inline_post.as_ref(), post_uniforms)
         {
             inline.encode(&mut encoder, &self.ctx.queue, slot_idx, pu)?;
             if apply_gpu_overlay && let Some(ref comp) = self.overlay_comp {
                 comp.encode(&mut encoder, inline.output_view());
             }
-            let nv12_pair = self.nv12.as_ref().zip(self.inline_nv12_bg.as_ref());
-            encode_output_copy(
-                &mut encoder,
-                nv12_pair,
-                inline.output_tex(),
-                &self.readback,
-                slot_idx,
-                self.width,
-                self.height,
-            );
+            if copy_to_readback {
+                let nv12_pair = self.nv12.as_ref().zip(self.inline_nv12_bg.as_ref());
+                encode_output_copy(
+                    &mut encoder,
+                    nv12_pair,
+                    inline.output_tex(),
+                    &self.readback,
+                    slot_idx,
+                    self.width,
+                    self.height,
+                );
+            }
+            PassOutputView::Inline
         } else {
             if apply_gpu_overlay && let Some(ref comp) = self.overlay_comp {
                 comp.encode(&mut encoder, &self.color_view);
             }
-            let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
-            encode_output_copy(
-                &mut encoder,
-                nv12_pair,
-                &self.color_tex,
-                &self.readback,
-                slot_idx,
-                self.width,
-                self.height,
-            );
-        }
+            if copy_to_readback {
+                let nv12_pair = self.nv12.as_ref().zip(self.nv12_bg_color.as_ref());
+                encode_output_copy(
+                    &mut encoder,
+                    nv12_pair,
+                    &self.color_tex,
+                    &self.readback,
+                    slot_idx,
+                    self.width,
+                    self.height,
+                );
+            }
+            PassOutputView::Color
+        };
 
-        let sub_idx = self.ctx.queue.submit([encoder.finish()]);
-        self.readback.schedule_map(slot_idx, tag, sub_idx);
-        Ok(())
+        Ok((encoder, out_kind))
     }
 
     /// Drain all pending readback slots in strict FIFO submission order.

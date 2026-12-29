@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/mg-studio"]
+members = [".", "crates/mg-core", "crates/mg-studio"]
 default-members = ["."]
 
 [package]
@@ -21,6 +21,7 @@ rich-2d = ["overlay-2d", "dep:cosmic-text"]
 audio-mix = []
 
 [dependencies]
+mg-core = { path = "crates/mg-core" }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
 naga = { version = "31.0.1", default-features = false, features = ["wgsl-in"] }
 mlua = { version = "0.12.3", features = ["luau", "error-send"] }

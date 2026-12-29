@@ -149,11 +149,13 @@
   - `trim_start`, `duration`, `loop`, `playback_rate`, `fit = "cover"|"contain"|"stretch"`, `opacity`, `radius` (скруглённая маска), sandbox-проверки и `record_dependency_file`.
   - *Файлы:* `src/overlay/mod.rs`, `src/overlay/layout.rs`, `src/overlay/luau.rs`, `src/video/mod.rs`.
   - *Приёмка:* тест `p1_ui_video_overlay_pip_renders_and_isolates_control_passes` зелёный (`guide` показывает PiP, `matte` чистый).
-- [~] **`P1-3` (vs `fframes`, частично сделано):** **Апгрейд `mg-studio`:**
-  - [ ] опциональное живое аудио-превью (`cpal` за feature) синхронно с `PLAY` и скраббингом;
+- [~] **`P1-3` (vs `fframes`, обновлено):** **Апгрейд `mg-studio` (гибрид поверх `StudioSession`):**
+  - [ ] опциональное живое аудио-превью (`cpal` за feature) в нативном окне (в `--serve` аудио уже синхронно работает через `/api/audio.wav` + HTTP `Range`);
+  - [x] общий `wgpu::Device` + zero-copy blit без GPU→CPU→GPU копирования в нативном `winit + wgpu` + фикс хитбокса скраба;
   - [x] визуальные маркеры границ шотов на таймлайне;
-  - [x] хоткей `R` для фонового экспорта MP4 (`mg-render render ...`).
-  - *Приёмка:* `cargo build --release -p mg-render` по-прежнему не тянет `winit`/`cpal`.
+  - [x] хоткей `R` для фонового экспорта MP4 (`mg-render render ...`);
+  - [x] встроенный режим **`mg-studio --serve`** (HTTP + WebSocket, single-file **Vue 3 + TypeScript + CodeMirror 6** через `include_str!`, без Node в рантайме и без WASM): таймлайн с `BeatGrid`/waveform, живые контролы `vars`, список шотов и QA `warnings`, редактирование/сохранение `.luau`/`.wgsl` в sandbox с подсветкой строки ошибки.
+  - *Приёмка:* `cargo build --release -p mg-render` по-прежнему не тянет `winit`/`tungstenite`/`cpal` (`12.14 MB`).
 - [x] **`P1-4` (vs `bloodshot`):** **Детерминированный shard-рендер (`--shard I/N` + `mg-render concat`):**
   - разбиение по шотам или диапазонам кадров (`--shard 1/2`, `--shard 2/2`, ...);
   - `mg-render concat` (проверка совпадения параметров, бесшовный `-c:v copy`, опциональный `--audio-scene`, `ffprobe` и `video_sha256`).

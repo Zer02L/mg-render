@@ -10,7 +10,7 @@ use crate::sha256::sha256_file;
 use crate::video::{VideoProbeMeta, find_ffmpeg_ffprobe, probe_input_video};
 
 use super::check_no_overwrite;
-use super::render::concat_mp4_segments;
+use super::render::{ConcatSpec, concat_mp4_segments};
 
 #[derive(Serialize)]
 struct ConcatReport {
@@ -113,17 +113,17 @@ pub(crate) fn cmd_concat(args: ConcatArgs) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let video = concat_mp4_segments(
-        &ffmpeg,
-        &ffprobe,
-        &args.inputs,
-        &args.out,
+    let video = concat_mp4_segments(&ConcatSpec {
+        ffmpeg: &ffmpeg,
+        ffprobe: &ffprobe,
+        segments: &args.inputs,
+        out_path: &args.out,
         fps,
-        total_frames,
+        expected_frames: total_frames,
         width,
         height,
-        temp_wav.as_deref(),
-    )?;
+        audio_wav: temp_wav.as_deref(),
+    })?;
     let audio_muxed = temp_wav.is_some();
     if let Some(wav) = temp_wav {
         let _ = std::fs::remove_file(wav);

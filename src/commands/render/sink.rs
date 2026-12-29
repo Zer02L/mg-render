@@ -32,19 +32,22 @@ pub(crate) struct FrameSink {
     fps: u32,
 }
 
+pub(crate) struct FrameSinkConfig {
+    pub(crate) pixel_format: VideoPixelFormat,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
+}
+
 impl FrameSink {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         writers: Vec<Option<VideoWriter>>,
         sheet: Option<ContactSheetCollector>,
         cut_strip: Option<CutStripCollector>,
         audit: Option<(usize, TemporalAuditor)>,
-        pixel_format: VideoPixelFormat,
-        width: u32,
-        height: u32,
-        fps: u32,
+        cfg: FrameSinkConfig,
     ) -> Self {
-        let frame_bytes = pixel_format.frame_bytes(width, height);
+        let frame_bytes = cfg.pixel_format.frame_bytes(cfg.width, cfg.height);
         Self {
             writers,
             sheet,
@@ -52,11 +55,11 @@ impl FrameSink {
             audit,
             local_buf: Some(Vec::with_capacity(frame_bytes)),
             scratch_rgba: Vec::new(),
-            pixel_format,
-            width,
-            height,
+            pixel_format: cfg.pixel_format,
+            width: cfg.width,
+            height: cfg.height,
             frame_bytes,
-            fps,
+            fps: cfg.fps,
         }
     }
 

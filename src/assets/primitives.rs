@@ -1,7 +1,7 @@
 use glam::Vec3;
 use std::collections::HashSet;
 
-use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, aabb_corners, encode_oct_normal};
+use crate::geom::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, aabb_corners, encode_oct_normal};
 
 use super::PrimitiveKey;
 

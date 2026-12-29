@@ -9,7 +9,7 @@
 use anyhow::{Result, bail};
 use glam::Vec3;
 
-use crate::scene::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, encode_oct_normal};
+use crate::geom::{MESH_TRI_SMOOTH_NORMAL, MeshTriangle, encode_oct_normal};
 use crate::sha256::sha256_bytes;
 
 pub const DEFAULT_SDF_RES: usize = 36;

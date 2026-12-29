@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use glam::{Mat3, Vec3};
 
-use super::types::INK_FLAG;
+pub use crate::geom::{aabb_corners, ink};
 
 /// Right-handed basis aligning local `+Z` toward `to - from` and local `+Y` toward `world_up`.
 pub fn look_at_basis(from: Vec3, to: Vec3, world_up: Vec3) -> Result<Mat3> {
@@ -95,10 +95,6 @@ pub fn pack_rgb(r: u32, g: u32, b: u32) -> u32 {
     ((r.min(255)) << 16) | ((g.min(255)) << 8) | b.min(255)
 }
 
-pub fn ink(color: u32) -> u32 {
-    INK_FLAG | (color & 0x00ff_ffff)
-}
-
 pub fn noise_u32(mut i: u32) -> f32 {
     i ^= i >> 16;
     i = i.wrapping_mul(0x7feb_352d);
@@ -151,21 +147,6 @@ pub fn ease_spring(t: f32, stiffness: f32, damping: f32) -> f32 {
     } else {
         1.0 - (-w0 * t).exp() * (1.0 + w0 * t)
     }
-}
-
-/// Enumerate the 8 corners of an axis-aligned bounding box.
-#[inline]
-pub fn aabb_corners(min_v: Vec3, max_v: Vec3) -> [Vec3; 8] {
-    [
-        Vec3::new(min_v.x, min_v.y, min_v.z),
-        Vec3::new(max_v.x, min_v.y, min_v.z),
-        Vec3::new(min_v.x, max_v.y, min_v.z),
-        Vec3::new(max_v.x, max_v.y, min_v.z),
-        Vec3::new(min_v.x, min_v.y, max_v.z),
-        Vec3::new(max_v.x, min_v.y, max_v.z),
-        Vec3::new(min_v.x, max_v.y, max_v.z),
-        Vec3::new(max_v.x, max_v.y, max_v.z),
-    ]
 }
 
 #[cfg(test)]

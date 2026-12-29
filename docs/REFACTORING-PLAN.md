@@ -52,20 +52,38 @@
 - [x] Исправить предупреждение `unused_mut` в [`src/commands/render/still.rs`](../src/commands/render/still.rs) для `--no-default-features`.
 - [x] Актуализировать [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) (workspace, `src/lib.rs`, `src/common.rs`, `src/sdk.rs`, `postprod_graph.rs`, 16 подкоманд, `overlay`, `audio_mix`, `pathtrace`, `sdf_bake`, `mg-studio`).
 
-### Этап B — Следующие шаги (отложено, чтобы не делать big-bang)
-- [ ] **Разорвать последний 2-цикл `assets <-> scene`**: вынести общие типы/математику (`MeshId`, `MeshTriangle`, `PbrMaterial`, `MESH_TRI_SMOOTH_NORMAL`, `encode_oct_normal`, `ink`, `normal_matrix`) в нейтральный слой геометрии/типов, отделив их от `SceneData` и `AssetRegistry`.
-- [ ] **Декомпозиция топ-файлов**:
-  - `src/gpu/renderer.rs` → `gpu/targets.rs` (`EdgeTargets`, `ShadowMapTargets`, `GbufF16Targets`, `RenderTargets`) и разбиение `encode_pass` на `encode_mrt_edge_pass` / `encode_shadow_pass` / `encode_main_pass` / `encode_inline_post`.
-  - `src/gpu/postprod/types.rs` → `config.rs`, `bind_groups.rs`, `targets.rs`, `renderer.rs`.
-  - `src/lua_rt/mod.rs` → `include.rs`, `manifest.rs`, `validate.rs`, `overlay_rt.rs`, `errors.rs`, а также разбиение `bindings.rs::add_methods` и `overlay/luau.rs::add_methods` по группам.
-  - `src/commands/render/mod.rs` и `src/commands/postprod/mod.rs` → разделение на фазы (`validate_args` → `plan` → `execute`), разведение режимов `generate`/`png`/`video-still`/`video-stream`, перенос `run_cached_render` в `render/cache.rs`.
-  - `src/assets/glb.rs` (текстуры/цвет) и `src/overlay/svg.rs` (парсер path/arc).
-  - `crates/mg-studio/src/session.rs` → `backend.rs`, `watcher.rs`, `sandbox.rs`, `audio.rs`, `session.rs`.
-- [ ] **Общий single-frame compositor** для `commands/render/pipeline.rs` и `crates/mg-studio/src/session.rs` (устранит расхождение по `TransitionKind::Wgsl`) и переиспользование `audio_mix::write_wav_i16_atomic` / песочницы `AssetRegistry` в `mg-studio`.
-- [ ] **Убрать `#[allow(clippy::too_many_arguments)]`** (37 мест) через `Spec`/`Config`-структуры по образцу `PipelineSpec` / `BoxSpec` / `BallSpec`.
-- [ ] **Типизированные ошибки Luau** (`SceneError { message, line, shot, frame }`) вместо парсинга номера строки регулярками/поиском в `mg-studio::session::parse_error_line`.
-- [ ] **CI-матрица feature-флагов**: прогон `--no-default-features`, default и `--features rich-2d` с `-D warnings`, плюс явное документирование требования `overlay-2d` для `mg-studio`.
-- [ ] **Опционально — разделение на workspace-крейты** (`mg-core`, `mg-gpu`, `mg-cpu`, `mg-postprod`, `mg-luau`, `mg-overlay`, `mg-video`, `mg-cli`) после того, как цикл `assets <-> scene` будет убран.
+### Этап B — Выполнено (архитектура, декомпозиция, переиспользование, CI)
+- [x] **Разорвать последний 2-цикл `assets <-> scene`**: выделен leaf-модуль [`src/geom.rs`](../src/geom.rs) (`INK_FLAG`, `MESH_TRI_SMOOTH_NORMAL`, `INST_FLAG_PBR`, `PbrMaterial`, `MeshId`, `MeshTriangle`, `ink`, `encode_oct_normal`, `decode_oct_normal`, `cofactor_mat3`, `normal_matrix`, `aabb_corners`) с re-export'ами в `scene::{types, math}`. В прод-коде `src/assets/` **0** ссылок на `crate::scene` (`assets/glb_tests.rs` оставлен как тест-код).
+- [x] **Декомпозиция топ-файлов**:
+  - `src/gpu/renderer.rs` (`1576 → 1195` LoC): вынесен [`src/gpu/targets.rs`](../src/gpu/targets.rs) (`EdgeTargets`, `ShadowMapTargets`, `GbufF16Targets`, `RenderTargets`, `RenderTargetConfig`, `create_render_targets`, `create_uniform_ring`, `create_storage_buffer`) и выделен метод `HeadlessRenderer::encode_mrt_edge_pass`.
+  - `src/gpu/postprod/types.rs` (`862 → 19` LoC re-export shim): разделён на [`config.rs`](../src/gpu/postprod/config.rs), [`bind_groups.rs`](../src/gpu/postprod/bind_groups.rs) и [`targets.rs`](../src/gpu/postprod/targets.rs).
+  - `src/lua_rt/mod.rs` (`1524 → 1095` LoC): выделены [`errors.rs`](../src/lua_rt/errors.rs), [`include.rs`](../src/lua_rt/include.rs), [`manifest.rs`](../src/lua_rt/manifest.rs), [`overlay_rt.rs`](../src/lua_rt/overlay_rt.rs).
+  - `src/lua_rt/bindings.rs`: `add_methods` (821 LoC) разбит на `add_env_methods`, `add_procedural_methods`, `add_primitive_methods`, `add_model_and_ground_methods`.
+  - `src/commands/render/mod.rs` (`1182 → 826` LoC): `run_cached_render` вынесен в [`src/commands/render/cached.rs`](../src/commands/render/cached.rs).
+  - `src/commands/postprod/mod.rs` (`1100 → 761` LoC): `parse_post_crop` и `run_generate_mode` вынесены в [`src/commands/postprod/generate.rs`](../src/commands/postprod/generate.rs).
+  - `src/assets/glb.rs` (`1119 → 772` LoC): декодирование PNG/linear RGB/base64/data-URI вынесено в [`src/assets/glb_tex.rs`](../src/assets/glb_tex.rs).
+  - `src/overlay/svg.rs` (`1185 → 807` LoC): парсер чисел/path/arc вынесен в [`src/overlay/svg_path.rs`](../src/overlay/svg_path.rs).
+  - `crates/mg-studio/src/session.rs` (`1224 → 1010` LoC): выделены [`backend.rs`](../crates/mg-studio/src/backend.rs) и [`watcher.rs`](../crates/mg-studio/src/watcher.rs).
+- [x] **Общие transition- и WAV-утилиты + 4-й `SingleFrameConsumer`**:
+  - [`src/gpu/transition.rs`](../src/gpu/transition.rs): добавлены `TransitionBlendCtx` и `blend_transition_frame`, удалён 4-й дубль `SingleBufSink` (переведён на `SingleFrameConsumer`). `commands/render/pipeline.rs` и `crates/mg-studio/src/session.rs` теперь используют один код (включая `TransitionKind::Wgsl` в `mg-studio`).
+  - [`src/audio_mix/mod.rs`](../src/audio_mix/mod.rs): вынесен `encode_wav_pcm16`, переиспользуется в `write_wav_i16_atomic`, `audio_mix::tests` и `mg-studio::session`.
+- [x] **Типизированные ошибки Luau**: добавлен [`SceneError`](../src/lua_rt/errors.rs) (`scene`, `message`, `line`, `shot`, `frame`, `hint`) и `extract_luau_line`; `evaluate_frame` использует `format_luau_error_at`, а `mg-studio` извлекает строку через `err.downcast_ref::<SceneError>()` с fallback на `extract_luau_line`.
+- [x] **CI-матрица feature-флагов**: в [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) добавлены проверки `RUSTFLAGS="-D warnings" cargo check --no-default-features` и `RUSTFLAGS="-D warnings" cargo check --features rich-2d` (Linux).
+
+### Этап C — Выполнено (кэш переходов, дробление, spec-структуры, базовый workspace-крейт)
+- [x] **Кэширование `tr_runners` в `mg-studio::backend::PreviewBackend`**: `PreviewBackend` переведён в структуру (`BackendKind` + `tr_runners: HashMap<PathBuf, GpuTransitionRunner>` + `warned_cpu_wgsl`) с методами `from_cpu`, `into_cpu`, `render_one_rgba(&PreviewFrameRequest)` и `blend_transition(&PreviewTransitionRequest)`. WGSL-переходы больше не перечитывают и не перекомпилируют пайплайн на каждом кадре превью.
+- [x] **Дополнительное дробление**:
+  - `src/lua_rt/mod.rs` (`1095 → 663` LoC): `validate` и `validate_all_frames_parallel` вынесены в [`src/lua_rt/validate.rs`](../src/lua_rt/validate.rs).
+  - `crates/mg-studio/src/session.rs` (`1010 → 857` LoC): выделены [`crates/mg-studio/src/audio.rs`](../crates/mg-studio/src/audio.rs) и [`crates/mg-studio/src/sandbox.rs`](../crates/mg-studio/src/sandbox.rs) (включая переиспользование `mg_render::common::write_file_atomic`).
+  - `src/overlay/layout.rs` (`790 → 408` LoC): отрисовка перенесена в [`src/overlay/layout_paint.rs`](../src/overlay/layout_paint.rs) с `PaintCtx`.
+  - `src/commands/track.rs` (`634 → 602` LoC): отладочная отрисовка перенесена в [`src/commands/track_vis.rs`](../src/commands/track_vis.rs) с `DebugCanvas`.
+- [x] **Замена `#[allow(clippy::too_many_arguments)]` на spec-структуры (`37 → 26`)**:
+  - `ShotCacheKey`, `ConcatSpec`, `CachedRenderRequest`, `WriterBatchSpec`, `FrameSinkConfig`, `PostFrameReport`, `SingleFramePngRequest`, `PaintCtx`, `stroke_rect(rect: [f32; 4], ...)`, `DebugCanvas::{draw_line, draw_crosshair}`, `PreviewFrameRequest`, `PreviewTransitionRequest`.
+  - Оставшиеся 26 мест — преимущественно горячие внутренние циклы растеризатора/трекера (`cpu_raster/`, `postprod/track.rs`) и внутренние GPU-фабрики; их можно переводить точечно при будущих правках.
+- [x] **Первый шаг разделения на workspace-крейты — выделен [`crates/mg-core`](../crates/mg-core/Cargo.toml)**:
+  - Перенесены чистые leaf-модули `common.rs`, `geom.rs`, `sha256.rs` (зависимости только `anyhow`, `bytemuck`, `glam`, `serde` — без `wgpu`, `mlua`, `ffmpeg` и `clap`).
+  - Корневой `mg-render` реэкспортирует `pub use mg_core::{common, geom, sha256};` — 100% обратная совместимость импортов, `dist-workspace.toml` (`cargo:.`) и `flake.nix` работают без изменений.
+  - Дальнейшая нарезка (`mg-gpu`, `mg-cpu`, `mg-postprod`, `mg-luau`, `mg-overlay`, `mg-video`) остаётся опциональной при росте времени сборки или команды.
 
 ---
 
@@ -96,44 +114,44 @@
 
 ## 4. Метрики до и после
 
-| Метрика | До | После |
-| --- | --- | --- |
-| 2-циклы между модулями `src/` | 6 | **1** (`assets <-> scene`) |
-| Рёбра `cpu_raster -> gpu`, `gpu -> video`, `lua_rt -> cli` | 3 | **0** |
-| Реализации one-shot `FrameConsumer` | 3 | **1** (`SingleFrameConsumer`) |
-| Реализации сборки postprod-графа (preset + WGSL + params) | 2 | **1** (`commands::postprod_graph`) |
-| Копии `populate_beat_table` / `round3` | 2 / 2 | **1 / 1** |
-| Предупреждения при `--no-default-features` (`-D warnings`) | 1 (`unused_mut`) | **0** |
+| Метрика | Исходно | После этапа A | После этапа B | После этапа C |
+| --- | --- | --- | --- | --- |
+| Workspace-крейты | 2 | 2 | 2 | **3** (`mg-core`, `mg-render`, `mg-studio`) |
+| 2-циклы в прод-коде `src/` | 6 | 1 | **0** | **0** |
+| Реализации one-shot `FrameConsumer` | 4 | 2 | **1** | **1** |
+| Копии WAV PCM16-энкодера | 3 | 3 | **1** | **1** |
+| Копии логики WGSL-переходов | 2 | 2 | **1** | **1** (+ кэш в `PreviewBackend`) |
+| `#[allow(clippy::too_many_arguments)]` | 37 | 37 | 37 | **26** |
+| Файлы > 1000 LoC (`src/` + `crates/*/src/`) | 7 | 7 | 3 | **1** (`src/gpu/renderer.rs`, 1195) |
+| Предупреждения `--no-default-features` (`-D warnings`) | 1 | 0 | **0** | **0** |
 
-### Текущий граф модулей `src/`
+### Топ-10 файлов после этапа C
 ```text
-assets     -> ['scene', 'sha256']
-audio_mix  -> ['assets', 'common']
-cli        -> ['common', 'gpu', 'inspect', 'postprod', 'scene', 'video']
-commands   -> ['assets', 'audio_mix', 'cli', 'common', 'cpu_raster', 'gpu', 'inspect', 'lua_rt', 'overlay', 'postprod', 'scene', 'sha256', 'telemetry', 'video']
-cpu_raster -> ['assets', 'common', 'scene']
-gpu        -> ['assets', 'common', 'postprod', 'scene', 'sha256']
-inspect    -> ['common']
-lua_rt     -> ['assets', 'scene', 'sha256']
-overlay    -> ['assets', 'inspect', 'scene', 'sha256', 'video']
-postprod   -> ['common', 'scene']
-scene      -> ['assets']
-sdk        -> ['assets', 'cpu_raster', 'gpu', 'inspect', 'scene']
-telemetry  -> ['assets', 'common', 'cpu_raster', 'scene']
-video      -> ['common']
+1195  src/gpu/renderer.rs
+ 879  src/lua_rt/bindings.rs
+ 857  crates/mg-studio/src/session.rs
+ 847  src/commands/render/mod.rs
+ 842  src/postprod/presets.rs
+ 816  crates/mg-studio/src/native.rs
+ 807  src/overlay/svg.rs
+ 786  src/commands/postprod/mod.rs
+ 772  src/assets/glb.rs
+ 768  src/cli.rs
 ```
 
 ---
 
-## 5. Результаты проверки
+## 5. Результаты проверки (после этапа C)
 
-Все проверки выполнены после финальных правок и завершились с кодом `0`:
+Все проверки завершились с кодом `0`:
 
 - `cargo fmt --check` — OK
-- `cargo clippy --workspace --all-targets -- -D warnings` — OK (0 warnings, 2.83s)
-- `RUSTFLAGS="-D warnings" cargo check --no-default-features` — OK (0 warnings, 1m 00s)
-- `cargo check --features rich-2d` — OK (0 warnings, 2.58s)
-- `cargo test --workspace` — OK (exit code 0, 29s):
-  - интеграционные тесты `pixel_regression`: `62 passed; 0 failed; 0 ignored` (20.92s)
+- `cargo clippy --workspace --all-targets -- -D warnings` — OK (0 warnings, 3.18s)
+- `RUSTFLAGS="-D warnings" cargo check --no-default-features` — OK (0 warnings, 2.14s)
+- `RUSTFLAGS="-D warnings" cargo check --features rich-2d` — OK (0 warnings, 2.38s)
+- `cargo test --workspace` — OK:
+  - unit-тесты `mg-core`: `3 passed; 0 failed; 0 ignored` (0.01s)
+  - unit-тесты `mg-render` (`src/lib.rs`): `89 passed; 0 failed; 0 ignored`
+  - интеграционные тесты `pixel_regression`: `62 passed; 0 failed; 0 ignored` (21.22s)
   - unit-тесты `mg-studio`: `8 passed; 0 failed; 0 ignored` (0.02s)
-  - doc-tests `mg_render`: `0 passed; 0 failed; 0 ignored`
+  - doc-tests `mg_core` / `mg_render`: `0 passed; 0 failed; 0 ignored`

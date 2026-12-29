@@ -99,6 +99,37 @@ impl GpuContext {
     pub fn new(force_software: bool) -> Result<Self> {
         let instance = create_instance();
         let (adapter, is_fallback) = select_adapter(&instance, force_software)?;
+        Self::init_from_adapter(instance, adapter, is_fallback)
+    }
+
+    /// Create a `GpuContext` whose adapter is guaranteed compatible with `surface`
+    /// so interactive frontends (`mg-studio`) can render and present on a single device.
+    pub fn new_with_surface(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        force_software: bool,
+    ) -> Result<Self> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: if force_software {
+                wgpu::PowerPreference::LowPower
+            } else {
+                wgpu::PowerPreference::HighPerformance
+            },
+            compatible_surface: Some(surface),
+            force_fallback_adapter: force_software,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| anyhow!("no surface-compatible GPU adapter available: {e}"))?;
+        let is_fallback =
+            force_software || matches!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+        Self::init_from_adapter(instance, adapter, is_fallback)
+    }
+
+    fn init_from_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        is_fallback: bool,
+    ) -> Result<Self> {
         let adapter_info = adapter_report(&adapter, is_fallback);
 
         let adapter_limits = adapter.limits();

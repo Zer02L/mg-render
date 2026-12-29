@@ -3,3 +3,4 @@
 *.mp4
 *.png
 .DS_Store
+/crates/mg-studio/web/node_modules

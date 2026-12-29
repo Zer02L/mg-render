@@ -48,6 +48,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Feature matrix check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          RUSTFLAGS="-D warnings" cargo check --no-default-features
+          RUSTFLAGS="-D warnings" cargo check --features rich-2d
+
       - name: Test
         run: cargo test
 

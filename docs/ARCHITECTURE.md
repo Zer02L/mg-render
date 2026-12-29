@@ -27,14 +27,14 @@ The repository is a Cargo **workspace** containing the core `mg-render` library 
 | Path | Responsibility |
 | --- | --- |
 | `src/lib.rs`, `src/main.rs` | Library entry point (`run_cli`, public modules, ABI/WGSL/example tests) and thin CLI binary (`DISABLE_MANGOHUD=1` on Linux). |
-| `src/common.rs` | Leaf contract module with no upward crate deps: `SCHEMA_VERSION`, `AdapterReport`, `VideoPixelFormat`, `round3_f32`/`round3_f64`, and atomic `write_file_atomic`. |
+| `crates/mg-core/` | Foundational leaf workspace crate (`common`, `geom`, `sha256`) with no `wgpu`/`mlua`/`ffmpeg`/`clap` deps, re-exported by `mg-render` via `pub use mg_core::{common, geom, sha256};`. |
 | `src/sdk.rs` | Optional statically-typed Rust SDK (`SdkScene`) over `SceneData`, `AssetRegistry`, `HeadlessRenderer`, `CpuRasterizer`, and BVH path tracing. |
 | `src/cli.rs` | `clap` CLI definition for all 16 subcommands (`doctor`, `capabilities`, `list`, `new`, `validate`, `info`, `inspect-glb`, `diff`, `render`, `concat`, `skills`, `postprod`, `presets`, `sample`, `audio-keys`, `track`). |
 | `src/commands/postprod_graph.rs` | Shared preset lookup, WGSL shader graph validation, and `PostParams` loading/merging used by both `render` (inline VRAM postprod) and standalone `postprod`. |
 | `src/overlay/` | Optional `overlay-2d` / `rich-2d` 2D compositing layer (`tiny-skia`, `taffy` flexbox/grid, `roxmltree` SVG parser, `ab_glyph`/`cosmic-text` text, subtitles, Luau `ui:*` bindings). |
 | `src/audio_mix/` | Optional `audio-mix` stereo audio mixer, BS.1770-4 loudness analysis, ducking, and atomic WAV writer. |
 | `src/gpu/pathtrace.rs`, `src/assets/sdf_bake.rs` | Cross-platform compute BVH path tracer (with À-Trous denoiser and AgX tonemap) and procedural SDF Surface Nets baker. |
-| `crates/mg-studio/` | Interactive live-preview player (`native.rs` winit window + `server.rs` HTTP/WebSocket editor + `session.rs` + Vue 3/CodeMirror `web/`). |
+| `crates/mg-studio/` | Interactive live-preview player (`native.rs`, `server.rs`, `session.rs`, `backend.rs`, `watcher.rs`, `audio.rs`, `sandbox.rs`, Vue 3/CodeMirror `web/`). |
 | `src/sha256.rs` | Zero-dependency streaming FIPS 180-4 SHA-256 hasher with NIST and boundary tests. |
 | `src/telemetry.rs` | Per-shot screen-space bounding boxes, clipping, safe-frame, and minimum camera distance checks (`CameraProjector` + `FramingAccums`). |
 | `src/shader/preview.wgsl` | Unified 6-subpass WGSL shader (`guide`, `wire`, `depth`, `matte`, `clean`, `normal`) plus 3-target MRT G-buffer entry points (`fs_sky_gbuf`, `fs_surface_gbuf`), per-fragment Phong lighting (`shade_surface`), sign-preserving `normal_mat3`, ground-tinted shadows preserving grid/haze, and uniform-flow `fwidth`. |

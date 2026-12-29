@@ -506,35 +506,39 @@ pub fn mix_audio_clips_with_master(
     Ok((mix, Some(audit)))
 }
 
-pub fn write_wav_i16_atomic(path: &Path, samples: &[[f32; 2]], sample_rate: u32) -> Result<()> {
+/// Encode interleaved stereo `f32` samples (`[-1, 1]`) as a 16-bit PCM RIFF/WAVE buffer.
+pub fn encode_wav_pcm16(samples: &[[f32; 2]], sample_rate: u32) -> Vec<u8> {
     let data_bytes = (samples.len() * 4) as u32;
+    let file_len = 36u32.saturating_add(data_bytes);
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&file_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &[l, r] in samples {
+        let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&li.to_le_bytes());
+        out.extend_from_slice(&ri.to_le_bytes());
+    }
+    out
+}
+
+pub fn write_wav_i16_atomic(path: &Path, samples: &[[f32; 2]], sample_rate: u32) -> Result<()> {
+    let bytes = encode_wav_pcm16(samples, sample_rate);
     crate::common::write_file_atomic(path, |tmp| {
         let mut f = std::fs::File::create(tmp)
             .with_context(|| format!("failed to create WAV {}", tmp.display()))?;
-        f.write_all(b"RIFF")?;
-        f.write_all(&(36 + data_bytes).to_le_bytes())?;
-        f.write_all(b"WAVE")?;
-        f.write_all(b"fmt ")?;
-        f.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
-        f.write_all(&1u16.to_le_bytes())?; // PCM format
-        f.write_all(&2u16.to_le_bytes())?; // stereo
-        f.write_all(&sample_rate.to_le_bytes())?;
-        f.write_all(&(sample_rate * 4).to_le_bytes())?; // byte rate
-        f.write_all(&4u16.to_le_bytes())?; // block align
-        f.write_all(&16u16.to_le_bytes())?; // bits per sample
-        f.write_all(b"data")?;
-        f.write_all(&data_bytes.to_le_bytes())?;
-        let mut buf = Vec::with_capacity(samples.len().min(4096) * 4);
-        for chunk in samples.chunks(4096) {
-            buf.clear();
-            for &[l, r] in chunk {
-                let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                buf.extend_from_slice(&li.to_le_bytes());
-                buf.extend_from_slice(&ri.to_le_bytes());
-            }
-            f.write_all(&buf)?;
-        }
+        f.write_all(&bytes)?;
         Ok(())
     })
 }
@@ -544,25 +548,7 @@ mod tests {
     use super::*;
 
     fn encode_test_wav(samples: &[[f32; 2]], sr: u32) -> Vec<u8> {
-        let data_bytes = (samples.len() * 4) as u32;
-        let mut out = Vec::with_capacity(44 + data_bytes as usize);
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&sr.to_le_bytes());
-        out.extend_from_slice(&(sr * 4).to_le_bytes());
-        out.extend_from_slice(&4u16.to_le_bytes());
-        out.extend_from_slice(&16u16.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&data_bytes.to_le_bytes());
-        for &[l, r] in samples {
-            out.extend_from_slice(&((l * 32767.0) as i16).to_le_bytes());
-            out.extend_from_slice(&((r * 32767.0) as i16).to_le_bytes());
-        }
-        out
+        encode_wav_pcm16(samples, sr)
     }
 
     #[test]

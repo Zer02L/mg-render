@@ -5,7 +5,7 @@ pub mod assets;
 pub mod audio_mix;
 pub mod cli;
 pub mod commands;
-pub mod common;
+pub use mg_core::{common, geom, sha256};
 pub mod cpu_raster;
 pub mod gpu;
 pub mod inspect;
@@ -15,7 +15,6 @@ pub mod overlay;
 pub mod postprod;
 pub mod scene;
 pub mod sdk;
-pub mod sha256;
 pub mod telemetry;
 pub mod video;
 

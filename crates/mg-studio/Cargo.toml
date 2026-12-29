@@ -10,7 +10,11 @@ license = "MIT"
 mg-render = { path = "../.." }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+png = "0.18.1"
 pollster = "1.0.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tungstenite = { version = "0.26.2", default-features = false, features = ["handshake"] }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
 winit = "0.30.13"
 

@@ -11,6 +11,7 @@ mod probe;
 mod readback;
 mod renderer;
 mod shader_abi;
+mod targets;
 mod transition;
 
 #[allow(unused_imports)]
@@ -32,4 +33,4 @@ pub use shader_abi::{
     PostUniforms, ShaderValidationReport, load_and_validate_postprod_shader,
     prepare_postprod_shader_source, validate_postprod_shader,
 };
-pub(crate) use transition::GpuTransitionRunner;
+pub use transition::{GpuTransitionRunner, TransitionBlendCtx, blend_transition_frame};

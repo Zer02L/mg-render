@@ -8,13 +8,11 @@ use crate::assets::AssetRegistry;
 use crate::cpu_raster::CpuRasterizer;
 use crate::gpu::{
     FrameConsumer, FrameTag, GpuTransitionRunner, HeadlessRenderer, PostUniforms,
-    load_and_validate_postprod_shader,
+    TransitionBlendCtx, blend_transition_frame,
 };
 use crate::lua_rt::{EvalFrameConfig, PreparedFrame, SceneRuntime, SceneVars};
 use crate::postprod::PostParams;
-use crate::scene::{
-    RenderPass, SceneInstance, ShadowMode, TransitionKind, Triangle, blend_transition_rgba,
-};
+use crate::scene::{RenderPass, SceneInstance, ShadowMode, Triangle};
 use crate::telemetry::{ShotFraming, analyze_frame_framing};
 
 use super::backend::{FrameRenderer, uniforms_for_pass};
@@ -236,72 +234,20 @@ fn run_composited_rgba(
                 }
             };
             let t = (local_frame + 1) as f32 / (tr.frames + 1) as f32;
-            if tr.kind == TransitionKind::Wgsl
-                && let Some(ref rel_shader) = tr.shader
-            {
-                let canon = cfg.registry.resolve_sandboxed_wgsl_path(rel_shader)?;
-                cfg.registry.record_dependency_file(&canon);
-                if renderer.is_gpu() {
-                    let runner = match tr_runners.entry(canon.clone()) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let (prepared, rep) = load_and_validate_postprod_shader(&canon)?;
-                            let r = GpuTransitionRunner::new(
-                                cfg.width,
-                                cfg.height,
-                                &prepared,
-                                rep.uses_orig_tex,
-                                false,
-                            )?;
-                            e.insert(r)
-                        }
-                    };
-                    let fps_f = cfg.fps.max(1) as f64;
-                    let mut params = [[0.0f32; 4]; 8];
-                    params[0][0] = t;
-                    let tr_u = PostUniforms {
-                        resolution: [
-                            cfg.width as f32,
-                            cfg.height as f32,
-                            1.0 / cfg.width.max(1) as f32,
-                            1.0 / cfg.height.max(1) as f32,
-                        ],
-                        time: [
-                            (frame_idx as f64 / fps_f) as f32,
-                            frame_idx as f32,
-                            fps_f as f32,
-                            (cfg.total_frames as f64 / fps_f) as f32,
-                        ],
-                        params,
-                    };
-                    bufs[guide_idx] = runner.blend(&prev_buf, &bufs[guide_idx], &tr_u)?;
-                } else {
-                    if !warned_cpu_wgsl {
-                        eprintln!(
-                            "warning: WGSL transition {} is GPU-only; falling back to crossfade on --cpu-raster",
-                            rel_shader
-                        );
-                        warned_cpu_wgsl = true;
-                    }
-                    bufs[guide_idx] = blend_transition_rgba(
-                        TransitionKind::Crossfade,
-                        &prev_buf,
-                        &bufs[guide_idx],
-                        cfg.width,
-                        cfg.height,
-                        t,
-                    );
-                }
-            } else {
-                bufs[guide_idx] = blend_transition_rgba(
-                    tr.kind,
-                    &prev_buf,
-                    &bufs[guide_idx],
-                    cfg.width,
-                    cfg.height,
-                    t,
-                );
-            }
+            let mut tr_ctx = TransitionBlendCtx {
+                registry: cfg.registry,
+                width: cfg.width,
+                height: cfg.height,
+                fps: cfg.fps,
+                total_frames: cfg.total_frames,
+                frame_idx,
+                is_gpu: renderer.is_gpu(),
+                force_software: false,
+                runners: &mut tr_runners,
+                warned_cpu_wgsl: &mut warned_cpu_wgsl,
+            };
+            bufs[guide_idx] =
+                blend_transition_frame(tr, &prev_buf, &bufs[guide_idx], t, &mut tr_ctx)?;
         }
 
         // 2D overlay compositing (visual Guide/Clean passes only; never depth/matte/normal/edge/wire).
