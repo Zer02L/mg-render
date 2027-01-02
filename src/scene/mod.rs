@@ -50,6 +50,7 @@ pub struct SceneData {
     pub group: u32,
     pub shadows: bool,
     pub pbr: bool,
+    pub transparent_bg: bool,
     pub clean: bool,
     pub camera_set: bool,
 }
@@ -75,6 +76,7 @@ impl Default for SceneData {
             group: group::GROUND,
             shadows: true,
             pbr: false,
+            transparent_bg: false,
             clean: false,
             camera_set: false,
         }
@@ -337,7 +339,12 @@ impl SceneData {
         let focal_px = self.lens_mm * (width.max(height) as f32) / 36.0;
         let flags = (if guides && pass.is_visual() { 1 } else { 0 })
             | (if pass.is_clean() { 2 } else { 0 })
-            | (if self.pbr { 4 } else { 0 });
+            | (if self.pbr { 4 } else { 0 })
+            | (if self.transparent_bg && (pass == RenderPass::Guide || pass.is_clean()) {
+                8
+            } else {
+                0
+            });
         let (depth_near, depth_far) = depth_range.unwrap_or((0.0, 0.0));
 
         Ok(CameraUniforms {

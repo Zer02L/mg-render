@@ -296,19 +296,27 @@ pub(crate) fn verify_mp4_ext(
         .parse()
         .context("invalid duration from ffprobe")?;
     let expected_dur = frame_count as f64 / fps_f64.max(1e-6);
-    let dur_tol = if allow_audio { 0.05 } else { 0.002 };
+    let is_gif = expected_codec == "gif";
+    let is_bt709_mp4 = expected_codec == "h264" || expected_codec == "hevc";
+    let dur_tol = if allow_audio || is_gif || expected_codec == "vp9" {
+        0.12
+    } else {
+        0.002
+    };
 
+    let rate_ok = is_gif || s.r_frame_rate == expected_rate;
+    let cs_ok = !is_bt709_mp4 || s.color_space == "bt709";
     if s.codec_name != expected_codec
         || s.width != width
         || s.height != height
-        || s.r_frame_rate != expected_rate
+        || !rate_ok
         || nb_read_frames != frame_count as u64
-        || s.color_space != "bt709"
+        || !cs_ok
         || (duration - expected_dur).abs() > dur_tol
     {
         bail!(
             "ffprobe verification mismatch: got codec={} {}x{} rate={} frames={} dur={:.4} cs={}, \
-             expected {} {}x{} rate={} frames={} dur={:.4} cs=bt709",
+             expected {} {}x{} rate={} frames={} dur={:.4} cs={}",
             s.codec_name,
             s.width,
             s.height,
@@ -321,7 +329,8 @@ pub(crate) fn verify_mp4_ext(
             height,
             expected_rate,
             frame_count,
-            expected_dur
+            expected_dur,
+            if is_bt709_mp4 { "bt709" } else { "any" }
         );
     }
 

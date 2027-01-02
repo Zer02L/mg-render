@@ -76,6 +76,7 @@ const MOTION_TRAILS: &str = include_str!("../shader/presets/motion_trails.wgsl")
 const DEFLICKER: &str = include_str!("../shader/presets/deflicker.wgsl");
 const SSGI_RAW: &str = include_str!("../shader/presets/ssgi_raw.wgsl");
 const SSGI_COMPOSITE: &str = include_str!("../shader/presets/ssgi_composite.wgsl");
+const DOF: &str = include_str!("../shader/presets/dof.wgsl");
 
 static BUILTIN_PRESETS: &[PostPreset] = &[
     PostPreset {
@@ -680,6 +681,34 @@ static BUILTIN_PRESETS: &[PostPreset] = &[
             },
         ],
     },
+    PostPreset {
+        name: "dof",
+        category: "optics",
+        signature: "Stateless Circle-of-Confusion depth-of-field bokeh blur over scene G-buffer depth_tex.",
+        optics: "12-tap golden-angle disk gather weighted by per-sample CoC derived from linear metre depth (@binding(4) depth_tex).",
+        risk: "Large aperture radii can soften fine silhouettes or hero text if focus_dist_m drifts from the subject.",
+        check: "Verify the hero subject stays tack-sharp at focus_dist_m while background blurs smoothly.",
+        bypass: "Unprocessed input frame (or params0.y = 0.0).",
+        params_doc: &["params0 = [focus_dist_m, aperture_radius_px, focal_range_m, max_blur_px]"],
+        default_params_json: r#"{
+  "params0": [6.0, 5.0, 3.5, 10.0]
+}"#,
+        tags: &[
+            "dof",
+            "bokeh",
+            "depth",
+            "lens",
+            "optics",
+            "gbuffer",
+            "render-only",
+        ],
+        consumes_mask: false,
+        passes: &[PresetPass {
+            file_name: "dof.wgsl",
+            wgsl: DOF,
+            scale_div: 1,
+        }],
+    },
 ];
 
 pub fn all_presets() -> &'static [PostPreset] {
@@ -770,7 +799,7 @@ mod tests {
 
     #[test]
     fn all_builtin_presets_validate_and_have_complete_metadata() {
-        assert_eq!(all_presets().len(), 23);
+        assert_eq!(all_presets().len(), 24);
         let mut names = HashSet::new();
         for p in all_presets() {
             assert!(names.insert(p.name), "duplicate preset name: {}", p.name);
@@ -826,7 +855,8 @@ mod tests {
                 "sdf-raymarch",
                 "volumetric-fog",
                 "soft-smoke",
-                "ssgi"
+                "ssgi",
+                "dof"
             ]
         );
 

@@ -344,21 +344,15 @@ fn build_taffy_node(
 }
 
 use super::layout_paint::{PaintCtx, paint_taffy_node};
+use super::qa::{AuditItem, OverlayQaFinding, audit_layout_items};
 
-pub fn render_overlay_doc(
+fn compute_overlay_layout(
     doc: &OverlayDoc,
     width: u32,
     height: u32,
-    time_sec: f64,
     assets: &mut OverlayAssets,
     registry: &AssetRegistry,
-) -> Result<Pixmap> {
-    let mut pixmap = Pixmap::new(width.max(1), height.max(1))
-        .ok_or_else(|| anyhow::anyhow!("failed to allocate overlay pixmap {width}x{height}"))?;
-    if doc.is_empty() {
-        return Ok(pixmap);
-    }
-
+) -> Result<(TaffyTree<usize>, Vec<OverlayNode>, NodeId)> {
     let mut tree: TaffyTree<usize> = TaffyTree::new();
     let mut nodes_flat = Vec::new();
     let mut child_ids = Vec::with_capacity(doc.nodes.len());
@@ -391,6 +385,114 @@ pub fn render_overlay_doc(
             height: AvailableSpace::Definite(height as f32),
         },
     )?;
+    Ok((tree, nodes_flat, root))
+}
+
+fn collect_audit_items(
+    tree: &TaffyTree<usize>,
+    nodes_flat: &[OverlayNode],
+    node_id: NodeId,
+    offset_x: f32,
+    offset_y: f32,
+    inherited_bg: Option<[u8; 4]>,
+    out: &mut Vec<AuditItem>,
+) {
+    let Ok(layout) = tree.layout(node_id) else {
+        return;
+    };
+    let x = offset_x + layout.location.x;
+    let y = offset_y + layout.location.y;
+    let w = layout.size.width;
+    let h = layout.size.height;
+    let mut child_bg = inherited_bg;
+
+    if let Some(&idx) = tree.get_node_context(node_id)
+        && let Some(node) = nodes_flat.get(idx)
+    {
+        match node {
+            OverlayNode::Panel { style, .. } => {
+                if let Some(bg) = style.bg
+                    && bg[3] >= 120
+                {
+                    child_bg = Some(bg);
+                }
+                if style.bg.is_some() || style.border.is_some() {
+                    out.push(AuditItem {
+                        kind: "panel",
+                        text: None,
+                        x,
+                        y,
+                        w,
+                        h,
+                        fg: None,
+                        bg: style.bg,
+                        font_size: 0.0,
+                    });
+                }
+            }
+            OverlayNode::Text { content, style, .. } => {
+                out.push(AuditItem {
+                    kind: "text",
+                    text: Some(content.clone()),
+                    x,
+                    y,
+                    w,
+                    h,
+                    fg: Some(style.color),
+                    bg: inherited_bg,
+                    font_size: style.size,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(children) = tree.children(node_id) {
+        for ch in children {
+            collect_audit_items(tree, nodes_flat, ch, x, y, child_bg, out);
+        }
+    }
+}
+
+/// Static layout QA audit over a computed `taffy` overlay tree (no pixel readback).
+pub fn audit_overlay_doc(
+    doc: &OverlayDoc,
+    shot: usize,
+    frame: usize,
+    width: u32,
+    height: u32,
+    assets: &mut OverlayAssets,
+    registry: &AssetRegistry,
+) -> Result<Vec<OverlayQaFinding>> {
+    if doc.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (tree, nodes_flat, root) = compute_overlay_layout(doc, width, height, assets, registry)?;
+    let mut items = Vec::new();
+    collect_audit_items(&tree, &nodes_flat, root, 0.0, 0.0, None, &mut items);
+    Ok(audit_layout_items(
+        shot,
+        frame,
+        width as f32,
+        height as f32,
+        &items,
+    ))
+}
+
+pub fn render_overlay_doc(
+    doc: &OverlayDoc,
+    width: u32,
+    height: u32,
+    time_sec: f64,
+    assets: &mut OverlayAssets,
+    registry: &AssetRegistry,
+) -> Result<Pixmap> {
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1))
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate overlay pixmap {width}x{height}"))?;
+    if doc.is_empty() {
+        return Ok(pixmap);
+    }
+    let (tree, nodes_flat, root) = compute_overlay_layout(doc, width, height, assets, registry)?;
     let mut ctx = PaintCtx {
         tree: &tree,
         nodes_flat: &nodes_flat,

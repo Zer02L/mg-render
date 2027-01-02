@@ -133,7 +133,15 @@ pub(super) fn run_still_mode(
         {
             crate::overlay::composite_pixmap_over_rgba(&mut final_buf, width, height, &ov);
         }
-        write_png_rgba(&out_path, width, height, &final_buf)?;
+        if out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+        {
+            crate::inspect::write_exr_from_rgba8(&out_path, width, height, &final_buf)?;
+        } else {
+            write_png_rgba(&out_path, width, height, &final_buf)?;
+        }
         let (retained_meshes, models_loaded) = registry.retained_summary();
         let report = RenderReport {
             schema_version: crate::cli::SCHEMA_VERSION,
@@ -377,7 +385,15 @@ pub(super) fn run_still_mode(
     } else {
         let mut outputs = Vec::with_capacity(req.passes.len());
         for (i, &p) in req.passes.iter().enumerate() {
-            write_png_rgba(&still_paths[i], width, height, &bufs[i])?;
+            if still_paths[i]
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+            {
+                crate::inspect::write_exr_from_rgba8(&still_paths[i], width, height, &bufs[i])?;
+            } else {
+                write_png_rgba(&still_paths[i], width, height, &bufs[i])?;
+            }
             outputs.push(PassOutputReport {
                 pass: p.as_str().to_string(),
                 video_path: None,

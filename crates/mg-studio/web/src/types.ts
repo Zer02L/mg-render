@@ -36,6 +36,21 @@ export interface ExportStatus {
 
 export type SceneVarValue = boolean | number | string;
 
+export interface VarSchemaEntry {
+  type: 'number' | 'string' | 'bool' | 'color';
+  default?: SceneVarValue;
+  min?: number;
+  max?: number;
+  choices?: string[];
+  description?: string;
+}
+
+export interface QaMarker {
+  frame: number;
+  kind: string;
+  label: string;
+}
+
 export interface StudioSnapshot {
   revision: number;
   scene: string;
@@ -53,7 +68,9 @@ export interface StudioSnapshot {
   guides: boolean;
   playing: boolean;
   vars: Record<string, SceneVarValue>;
+  vars_schema?: Record<string, VarSchemaEntry>;
   waveform_peaks: number[];
+  qa_markers?: QaMarker[];
   audio_lufs: number | null;
   has_audio: boolean;
   audio_rev: number;

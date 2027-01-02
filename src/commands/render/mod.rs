@@ -1,4 +1,5 @@
 pub(crate) mod backend;
+mod batch;
 mod cache;
 pub(crate) use cache::{ConcatSpec, concat_mp4_segments};
 mod cached;
@@ -123,6 +124,7 @@ fn resolve_render_paths(
     is_multi_pass: bool,
     range_suffix: &str,
 ) -> RenderPaths {
+    let ext = args.codec.default_extension();
     let base_out = args.out.clone().unwrap_or_else(|| {
         let draft_tag = if args.draft { "-draft" } else { "" };
         let pass_tag = if is_multi_pass {
@@ -130,9 +132,15 @@ fn resolve_render_paths(
         } else {
             passes[0].as_str()
         };
-        PathBuf::from("renders").join(format!(
-            "{scene_stem}-{pass_tag}{range_suffix}{draft_tag}.mp4"
-        ))
+        if args.codec.is_png_seq() {
+            PathBuf::from("renders").join(format!(
+                "{scene_stem}-{pass_tag}{range_suffix}{draft_tag}-frames"
+            ))
+        } else {
+            PathBuf::from("renders").join(format!(
+                "{scene_stem}-{pass_tag}{range_suffix}{draft_tag}.{ext}"
+            ))
+        }
     });
     let pass_video_paths = passes
         .iter()
@@ -316,6 +324,14 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     };
     let depth_range = parse_depth_range(args.depth_range.as_deref())?;
     let depth_range_json = depth_range.map(|(n, f)| [n, f]);
+    if args.transparent && args.still.is_none() && !args.no_video && !args.codec.is_alpha() {
+        bail!(
+            "--transparent requires `--still` or an alpha-capable codec (`--codec vp9-alpha`, `prores4444`, `gif`, or `png-seq`)"
+        );
+    }
+    if args.batch.is_some() {
+        return batch::run_batch_render(args, effective_shutter);
+    }
     if args.quad_view && args.still.is_none() {
         bail!("--quad-view requires --still <frame>");
     }
@@ -370,6 +386,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         Arc::clone(&registry),
         &scene_vars,
     )?;
+    rt.set_transparent_bg(args.transparent);
     let fps = rt.info.fps;
     let inline_post = build_inline_post_config(&args, fps)?;
     if inline_post.is_some() && !passes.contains(&RenderPass::Guide) {
@@ -459,6 +476,8 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     let prefer_nv12 = !args.no_video
         && !has_data_lossless
         && !has_transitions
+        && !args.codec.requires_rgba()
+        && !args.transparent
         && width.is_multiple_of(2)
         && height.is_multiple_of(2);
     let mut renderer = FrameRenderer::open_with_options(
@@ -506,6 +525,8 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     // Optional content-addressed shot caching (--cache <dir>) for multi-shot single-pass renders.
     if let Some(ref cache_dir) = args.cache
         && !args.no_video
+        && !args.codec.requires_rgba()
+        && !args.transparent
         && !is_multi_pass
         && args.shot.is_none()
         && args.start.is_none()
@@ -562,6 +583,18 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
     };
     #[cfg(not(feature = "audio-mix"))]
     let (audio_source, audio_audit): (Option<AudioPassthrough>, Option<()>) = (None, None);
+
+    if args.codec == crate::video::VideoCodec::Gif && count > 300 {
+        eprintln!(
+            "warning: --codec gif with {count} frames may use high CPU/RAM (consider shorter clips or --codec vp9-alpha)"
+        );
+    } else if args.codec == crate::video::VideoCodec::Vp9Alpha {
+        eprintln!(
+            "note: --codec vp9-alpha disables zero-copy NV12 and uses software libvpx-vp9 (higher CPU)"
+        );
+    } else if args.codec == crate::video::VideoCodec::Prores4444 {
+        eprintln!("note: --codec prores4444 disables zero-copy NV12 and writes large master files");
+    }
 
     let writers = spawn_video_writers(
         &args,
@@ -626,6 +659,7 @@ pub(crate) fn cmd_render(args: RenderArgs) -> Result<()> {
         post_params: inline_post.as_ref().map(|ip| &ip.params),
         shutter: effective_shutter,
         shutter_angle: args.shutter_angle,
+        transparent: args.transparent,
     };
     run_sequence(
         &mut renderer,

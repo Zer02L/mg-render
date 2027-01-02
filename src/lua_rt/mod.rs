@@ -16,7 +16,11 @@ pub mod vars;
 pub use errors::{SceneError, extract_luau_line};
 #[cfg(feature = "overlay-2d")]
 pub use overlay_rt::OverlayScriptRuntime;
-pub use vars::{SceneVar, SceneVars, parse_scene_vars, register_scene_vars, vars_sha256};
+pub use vars::{
+    SceneVar, SceneVars, VarSchemaEntry, VarsSchema, merge_scene_vars_json, parse_scene_vars,
+    parse_vars_schema, register_scene_vars, resolve_and_validate_vars, scene_var_token,
+    vars_sha256,
+};
 
 use anyhow::{Context, Result, bail};
 use mlua::{Function, Lua, RegistryKey, Table, Value, VmState};
@@ -125,6 +129,14 @@ impl BeatGrid {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct CompatIssue {
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub message: String,
+    pub fix: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct FilmInfo {
     pub fps: u32,
     pub total_frames: usize,
@@ -135,6 +147,8 @@ pub struct FilmInfo {
     pub height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beat_grid: Option<BeatGrid>,
+    #[serde(skip_serializing_if = "VarsSchema::is_empty")]
+    pub vars_schema: VarsSchema,
     pub shots: Vec<ShotInfo>,
 }
 
@@ -167,7 +181,14 @@ pub struct ValidationReport {
     pub retained_meshes: usize,
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compat_issues: Vec<CompatIssue>,
+    #[serde(skip_serializing_if = "VarsSchema::is_empty")]
+    pub vars_schema: VarsSchema,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub geometry_lint: Vec<crate::inspect::GeometryLintFinding>,
+    #[cfg(feature = "overlay-2d")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlay_qa: Vec<crate::overlay::OverlayQaFinding>,
     pub elapsed_ms: f64,
 }
 
@@ -276,6 +297,7 @@ pub struct SceneRuntime {
     #[cfg(feature = "audio-mix")]
     pub audio_master: Option<MasterConfig>,
     pub vars: SceneVars,
+    pub unknown_vars: Vec<String>,
     source: String,
     pub info: FilmInfo,
     pub path: String,
@@ -406,6 +428,12 @@ impl SceneRuntime {
                 None => None,
             };
 
+        let vars_schema = parse_vars_schema(&root, name)?;
+        let (effective_vars, unknown_vars) = resolve_and_validate_vars(&vars_schema, vars)?;
+        if !vars_schema.is_empty() {
+            register_scene_vars(&lua, &effective_vars)?;
+        }
+
         let beat_grid = parse_beat_grid(&root, fps, name)?;
 
         #[cfg(feature = "audio-mix")]
@@ -475,6 +503,7 @@ impl SceneRuntime {
             width: scene_width,
             height: scene_height,
             beat_grid,
+            vars_schema,
             shots,
         };
 
@@ -503,7 +532,8 @@ impl SceneRuntime {
             audio_clips,
             #[cfg(feature = "audio-mix")]
             audio_master,
-            vars: vars.clone(),
+            vars: effective_vars,
+            unknown_vars,
             source: source.to_string(),
             info,
             path: name.to_string(),
@@ -517,6 +547,10 @@ impl SceneRuntime {
     #[cfg(feature = "overlay-2d")]
     pub fn has_overlay(&self) -> bool {
         self.global_overlay_key.is_some() || self.shot_overlay_keys.iter().any(Option::is_some)
+    }
+
+    pub fn set_transparent_bg(&self, transparent: bool) {
+        self.scene_data.borrow_mut().transparent_bg = transparent;
     }
 
     fn populate_beat_table_at(
@@ -564,14 +598,14 @@ impl SceneRuntime {
     }
 
     #[cfg(feature = "overlay-2d")]
-    pub fn render_overlay_for_frame_at(
+    fn eval_overlay_doc_at(
         &self,
         frame: usize,
         time_offset_frames: f64,
         width: u32,
         height: u32,
         camera: Option<CameraUniforms>,
-    ) -> Result<Option<tiny_skia::Pixmap>> {
+    ) -> Result<Option<(crate::overlay::layout::OverlayDoc, f64)>> {
         let (shot_num, shot_first, length, local_frame, shot_fn_key) = {
             let (shot, local_frame) = self.shot_for_frame(frame)?;
             let shot_idx = shot.shot - 1;
@@ -613,15 +647,49 @@ impl SceneRuntime {
         if doc.is_empty() {
             return Ok(None);
         }
+        Ok(Some((doc, frac_frame / fps as f64)))
+    }
+
+    #[cfg(feature = "overlay-2d")]
+    pub fn audit_overlay_for_frame(
+        &self,
+        shot: usize,
+        frame: usize,
+        width: u32,
+        height: u32,
+        camera: Option<CameraUniforms>,
+    ) -> Result<Vec<crate::overlay::OverlayQaFinding>> {
+        let Some((doc, _)) = self.eval_overlay_doc_at(frame, 0.0, width, height, camera)? else {
+            return Ok(Vec::new());
+        };
         let mut assets = self.overlay_assets.borrow_mut();
-        let pm = render_overlay_doc(
+        crate::overlay::layout::audit_overlay_doc(
             &doc,
+            shot,
+            frame,
             width,
             height,
-            frac_frame / fps as f64,
             &mut assets,
             &self.registry,
-        )?;
+        )
+    }
+
+    #[cfg(feature = "overlay-2d")]
+    pub fn render_overlay_for_frame_at(
+        &self,
+        frame: usize,
+        time_offset_frames: f64,
+        width: u32,
+        height: u32,
+        camera: Option<CameraUniforms>,
+    ) -> Result<Option<tiny_skia::Pixmap>> {
+        let Some((doc, time_sec)) =
+            self.eval_overlay_doc_at(frame, time_offset_frames, width, height, camera)?
+        else {
+            return Ok(None);
+        };
+        let mut assets = self.overlay_assets.borrow_mut();
+        let pm = render_overlay_doc(&doc, width, height, time_sec, &mut assets, &self.registry)?;
         Ok(Some(pm))
     }
 

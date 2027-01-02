@@ -123,6 +123,7 @@ pub(crate) fn shade_pbr_rgb(
     let metallic = mat.metallic;
     let ao = mat.ao;
     let emissive = mat.emissive;
+    let clearcoat = mat.clearcoat;
     let a = rough * rough;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -132,6 +133,16 @@ pub(crate) fn shade_pbr_rgb(
     let g_l = ndl / (ndl * (1.0 - k) + k);
     let f_pow = (1.0 - vdh).powi(5);
     let f_env_pow = (1.0 - ndv).powi(5);
+    let cc_spec = if clearcoat > 0.0 {
+        let cc_a2 = 0.08_f32.powi(4);
+        let cc_den = ndh * ndh * (cc_a2 - 1.0) + 1.0;
+        let cc_d = cc_a2 / (std::f32::consts::PI * cc_den * cc_den).max(1e-5);
+        let cc_f = 0.04 + 0.96 * f_pow;
+        cc_d * cc_f * clearcoat * 0.25 * ndl * sun_vis
+    } else {
+        0.0
+    };
+    let cc_env = clearcoat * (0.04 + 0.96 * f_env_pow) * 0.35 * ao;
     let sky_low = [to_lin(horizon[0]), to_lin(horizon[1]), to_lin(horizon[2])];
     let sky_high = [to_lin(zenith[0]), to_lin(zenith[1]), to_lin(zenith[2])];
     let r_vec = -v - n * (2.0 * (-v).dot(n));
@@ -152,7 +163,8 @@ pub(crate) fn shade_pbr_rgb(
         let fres_env = f0 + ((1.0_f32 - rough).max(f0) - f0) * f_env_pow;
         let lin = (direct
             + amb_sky * albedo[c] * ao
-            + env_col * fres_env * 0.42 * ao
+            + env_col * (fres_env * 0.42 * ao + cc_env)
+            + cc_spec
             + albedo[c] * emissive * 1.5)
             .clamp(0.0, 1.0);
         out[c] = (lin.powf(1.0 / 2.2) * 255.0).clamp(0.0, 255.0);

@@ -75,6 +75,7 @@ pub(crate) struct SequenceConfig<'a> {
     pub(crate) post_params: Option<&'a PostParams>,
     pub(crate) shutter: u32,
     pub(crate) shutter_angle: f32,
+    pub(crate) transparent: bool,
 }
 
 pub(crate) fn has_transitions_in_range(rt: &SceneRuntime, start: usize, count: usize) -> bool {
@@ -431,7 +432,10 @@ fn cpu_worker_loop(
         Arc::clone(&reg),
         cfg.vars,
     ) {
-        Ok(r) => r,
+        Ok(r) => {
+            r.set_transparent_bg(cfg.transparent);
+            r
+        }
         Err(e) => {
             let _ = tx.send(Err(e));
             return;
@@ -836,7 +840,10 @@ fn gpu_worker_loop(
         reg,
         cfg.vars,
     ) {
-        Ok(r) => r,
+        Ok(r) => {
+            r.set_transparent_bg(cfg.transparent);
+            r
+        }
         Err(e) => {
             let _ = tx.send(Err(e));
             return;

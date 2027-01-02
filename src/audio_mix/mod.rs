@@ -5,6 +5,7 @@
 //! for compressed formats (`.mp3`, `.ogg`, `.flac`, `.m4a`, etc.).
 
 pub mod loudness;
+pub mod sfx;
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
@@ -16,6 +17,7 @@ pub use loudness::{
     AudioAuditReport, AudioReviewFlag, MasterConfig, SilenceSegment, analyze_audio,
     apply_master_normalization,
 };
+pub use sfx::{SFX_NAMES, SFX_PREFIX, is_valid_sfx, parse_sfx_src, synthesize_sfx};
 
 pub const MIX_SAMPLE_RATE: u32 = 48_000;
 
@@ -414,9 +416,13 @@ pub fn mix_audio_clips_with_master(
     let mut any_voice = false;
 
     for (idx, clip) in clips.iter().enumerate() {
-        let canon = resolve_sandboxed_audio_path(registry, &clip.src)?;
-        registry.record_dependency_file(&canon);
-        let src = decode_audio_to_stereo_f32(&canon, ffmpeg_path)?;
+        let src = if let Some(sfx_name) = parse_sfx_src(&clip.src) {
+            synthesize_sfx(sfx_name, clip.duration_sec)?
+        } else {
+            let canon = resolve_sandboxed_audio_path(registry, &clip.src)?;
+            registry.record_dependency_file(&canon);
+            decode_audio_to_stereo_f32(&canon, ffmpeg_path)?
+        };
         if src.is_empty() {
             continue;
         }

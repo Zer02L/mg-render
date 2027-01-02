@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import type { BeatGrid, ShotInfo } from '../types';
+import type { BeatGrid, QaMarker, ShotInfo } from '../types';
 
 const props = defineProps<{
   totalFrames: number;
@@ -9,6 +9,7 @@ const props = defineProps<{
   shots: ShotInfo[];
   beatGrid: BeatGrid | null;
   waveformPeaks: number[];
+  qaMarkers?: QaMarker[];
 }>();
 
 const emit = defineEmits<{
@@ -174,6 +175,24 @@ onMounted(() => {
         />
 
         <canvas v-if="waveformPeaks.length" ref="waveCanvas" class="tl-wave" />
+
+        <div
+          v-for="(m, idx) in qaMarkers ?? []"
+          :key="'qa-' + idx"
+          :title="`${m.kind}: ${m.label} (F${m.frame})`"
+          :style="{
+            position: 'absolute',
+            top: '0px',
+            bottom: '0px',
+            left: (m.frame / Math.max(1, safeTotal - 1)) * 100 + '%',
+            width: '2px',
+            background: m.kind === 'audio_pop' ? '#ef4444' : '#f59e0b',
+            pointerEvents: 'auto',
+            cursor: 'pointer',
+            zIndex: 4,
+          }"
+          @click.stop="emit('scrub', m.frame)"
+        />
 
         <div class="tl-playhead" :style="{ left: playheadLeft }" />
       </div>

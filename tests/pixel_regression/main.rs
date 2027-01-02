@@ -2,6 +2,7 @@ mod cli;
 mod common;
 mod glb;
 mod guides;
+mod p1_competitive;
 mod parity;
 mod passes;
 mod postprod;

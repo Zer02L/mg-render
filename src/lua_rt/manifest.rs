@@ -108,9 +108,27 @@ pub(super) fn parse_audio_clips(
     let mut clips = Vec::new();
     for (idx, item) in tbl.sequence_values::<Table>().enumerate() {
         let t = item?;
-        let src: String = t.get("src").with_context(|| {
-            format!("{scene_name}: audio[{}] must contain string `src`", idx + 1)
-        })?;
+        let src: String = if let Some(sfx) = t.get::<Option<String>>("sfx")? {
+            if !crate::audio_mix::is_valid_sfx(&sfx) {
+                bail!(
+                    "{scene_name}: audio[{}] unknown sfx {sfx:?} (expected one of: {})",
+                    idx + 1,
+                    crate::audio_mix::SFX_NAMES.join(", ")
+                );
+            }
+            format!(
+                "{}{}",
+                crate::audio_mix::SFX_PREFIX,
+                sfx.trim().to_ascii_lowercase()
+            )
+        } else {
+            t.get("src").with_context(|| {
+                format!(
+                    "{scene_name}: audio[{}] must contain string `src` or procedural `sfx`",
+                    idx + 1
+                )
+            })?
+        };
         let at_beat = t.get::<Option<f64>>("at_beat")?;
         let at_frame = t.get::<Option<f64>>("at_frame")?;
         let at_raw = t.get::<Option<f64>>("at")?;

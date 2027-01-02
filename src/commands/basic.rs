@@ -116,6 +116,9 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
             "new",
             "validate",
             "info",
+            "timeline",
+            "history",
+            "catch-up",
             "inspect-glb",
             "diff",
             "render",
@@ -123,6 +126,9 @@ pub(crate) fn cmd_capabilities(json: bool) -> Result<()> {
             "skills",
             "postprod",
             "presets",
+            "catalog",
+            "add",
+            "beats",
             "sample",
             "audio-keys",
             "track",
@@ -464,14 +470,207 @@ pub(crate) fn cmd_validate(args: ValidateArgs) -> Result<()> {
         for w in &report.warnings {
             println!("  warning: {w}");
         }
-        for g in &report.geometry_lint {
+        for c in &report.compat_issues {
             println!(
-                "  lint[{}|{}] shot {:02} F{:04}: {}",
+                "  compat[{}|{}] {}  fix: {}",
+                c.severity.to_ascii_uppercase(),
+                c.code,
+                c.message,
+                c.fix
+            );
+        }
+        for g in &report.geometry_lint {
+            let fix = g.fix.map(|f| format!("  fix: {f}")).unwrap_or_default();
+            println!(
+                "  lint[{}|{}] shot {:02} F{:04}: {}{fix}",
                 g.severity.to_ascii_uppercase(),
                 g.code,
                 g.shot,
                 g.frame,
                 g.message
+            );
+        }
+        #[cfg(feature = "overlay-2d")]
+        for q in &report.overlay_qa {
+            let hint = q
+                .fix
+                .as_deref()
+                .map(|f| format!("  fix: {f}"))
+                .or_else(|| q.suggested_color.as_deref().map(|c| format!(" (try {c})")))
+                .unwrap_or_default();
+            println!(
+                "  overlay[{}|{}] shot {:02} F{:04}: {}{hint}",
+                q.severity.to_ascii_uppercase(),
+                q.code,
+                q.shot,
+                q.frame,
+                q.message
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct TimelineShotEntry<'a> {
+    shot: usize,
+    name: &'a str,
+    first: usize,
+    frames: usize,
+    end_exclusive: usize,
+    start_seconds: f64,
+    duration_seconds: f64,
+    cut_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beat_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition: Option<&'a crate::scene::TransitionSpec>,
+}
+
+#[derive(Serialize)]
+struct TimelineAudioEntry<'a> {
+    src: &'a str,
+    role: &'static str,
+    at_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_sec: Option<f64>,
+    gain_db: f32,
+    loop_clip: bool,
+    ducked: bool,
+}
+
+#[derive(Serialize)]
+struct TimelineReport<'a> {
+    schema_version: u32,
+    scene: &'a str,
+    fps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    total_frames: usize,
+    duration_seconds: f64,
+    has_overlay: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beat_grid: Option<crate::lua_rt::BeatGrid>,
+    #[serde(skip_serializing_if = "crate::lua_rt::VarsSchema::is_empty")]
+    vars_schema: &'a crate::lua_rt::VarsSchema,
+    shots: Vec<TimelineShotEntry<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    audio: Vec<TimelineAudioEntry<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<String>,
+}
+
+pub(crate) fn cmd_timeline(scene_path: &Path, raw_vars: &[String], json: bool) -> Result<()> {
+    let vars = crate::lua_rt::parse_scene_vars(raw_vars)?;
+    let rt = SceneRuntime::load_file_with_assets_and_vars(scene_path, None, &vars)?;
+    #[cfg(feature = "overlay-2d")]
+    let has_overlay = rt.has_overlay();
+    #[cfg(not(feature = "overlay-2d"))]
+    let has_overlay = false;
+    let shots: Vec<TimelineShotEntry<'_>> = rt
+        .info
+        .shots
+        .iter()
+        .map(|s| TimelineShotEntry {
+            shot: s.shot,
+            name: &s.name,
+            first: s.first,
+            frames: s.frames,
+            end_exclusive: s.end_exclusive,
+            start_seconds: s.start_seconds,
+            duration_seconds: s.duration_seconds,
+            cut_in: s.cut_in,
+            beat_start: rt
+                .info
+                .beat_grid
+                .map(|bg| bg.beat_at_frame(s.first, rt.info.fps)),
+            transition: s.transition.as_ref(),
+        })
+        .collect();
+    #[cfg(feature = "audio-mix")]
+    let audio: Vec<TimelineAudioEntry<'_>> = rt
+        .audio_clips
+        .iter()
+        .map(|c| TimelineAudioEntry {
+            src: &c.src,
+            role: match c.role {
+                crate::audio_mix::AudioRole::Voice => "voice",
+                crate::audio_mix::AudioRole::Music => "music",
+                crate::audio_mix::AudioRole::Sfx => "sfx",
+            },
+            at_sec: c.at_sec,
+            duration_sec: c.duration_sec,
+            gain_db: c.gain_db,
+            loop_clip: c.loop_clip,
+            ducked: c.duck.is_some(),
+        })
+        .collect();
+    #[cfg(not(feature = "audio-mix"))]
+    let audio: Vec<TimelineAudioEntry<'_>> = Vec::new();
+    let dependencies: Vec<String> = rt
+        .asset_registry()
+        .dependency_paths()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    if json {
+        let rep = TimelineReport {
+            schema_version: SCHEMA_VERSION,
+            scene: &rt.path,
+            fps: rt.info.fps,
+            width: rt.info.width,
+            height: rt.info.height,
+            total_frames: rt.info.total_frames,
+            duration_seconds: rt.info.duration_seconds,
+            has_overlay,
+            beat_grid: rt.info.beat_grid,
+            vars_schema: &rt.info.vars_schema,
+            shots,
+            audio,
+            dependencies,
+        };
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "{}  {} fps  {}f  {:.3}s  overlay={}  vars={}  audio={}  deps={}",
+            rt.path,
+            rt.info.fps,
+            rt.info.total_frames,
+            rt.info.duration_seconds,
+            has_overlay,
+            rt.info.vars_schema.len(),
+            audio.len(),
+            dependencies.len()
+        );
+        for s in &shots {
+            let cut = if s.cut_in { "CUT" } else { "   " };
+            let beat = s
+                .beat_start
+                .map(|b| format!("  beat={b:.2}"))
+                .unwrap_or_default();
+            let tr = s
+                .transition
+                .map(|t| format!("  tr={:?}({}f)", t.kind, t.frames))
+                .unwrap_or_default();
+            println!(
+                "  shot {:02} {cut} [{:5}..{:5}) {:4}f {:6.2}s  {}{beat}{tr}",
+                s.shot, s.first, s.end_exclusive, s.frames, s.start_seconds, s.name
+            );
+        }
+        for (k, v) in &rt.info.vars_schema {
+            let range = match (v.min, v.max) {
+                (Some(mn), Some(mx)) => format!(" [{mn}..{mx}]"),
+                _ => String::new(),
+            };
+            println!("  var {k}: {}{range}", v.kind);
+        }
+        for a in &audio {
+            println!(
+                "  audio [{}] @ {:5.2}s {:+5.1}dB  {}",
+                a.role, a.at_sec, a.gain_db, a.src
             );
         }
     }

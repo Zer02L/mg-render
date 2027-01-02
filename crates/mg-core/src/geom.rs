@@ -19,14 +19,16 @@ pub fn ink(color: u32) -> u32 {
     INK_FLAG | (color & 0x00ff_ffff)
 }
 
-/// Optional per-instance PBR material override packed into 16 bits of `InstanceData::flags`
-/// (zero struct size growth, stays 80 B).
+/// Optional per-instance PBR material override packed into 20 bits of `InstanceData::flags`
+/// (zero struct size growth, stays 80 B):
+/// bits 4..8 = clearcoat (0..1), bits 16..20 = roughness, 20..24 = metallic, 24..28 = ao, 28..32 = emissive.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PbrMaterial {
     pub roughness: f32,
     pub metallic: f32,
     pub ao: f32,
     pub emissive: f32,
+    pub clearcoat: f32,
 }
 
 impl Default for PbrMaterial {
@@ -36,6 +38,7 @@ impl Default for PbrMaterial {
             metallic: 0.08,
             ao: 1.0,
             emissive: 0.0,
+            clearcoat: 0.0,
         }
     }
 }
@@ -52,13 +55,17 @@ impl PbrMaterial {
         let em = (self.emissive.clamp(0.0, 1.0) * 15.0)
             .round()
             .clamp(0.0, 15.0) as u32;
-        INST_FLAG_PBR | (r << 16) | (m << 20) | (ao << 24) | (em << 28)
+        let cc = (self.clearcoat.clamp(0.0, 1.0) * 15.0)
+            .round()
+            .clamp(0.0, 15.0) as u32;
+        INST_FLAG_PBR | (cc << 4) | (r << 16) | (m << 20) | (ao << 24) | (em << 28)
     }
 
     pub fn unpack_instance_flags(flags: u32) -> Self {
         if (flags & INST_FLAG_PBR) == 0 {
             return Self::default();
         }
+        let cc = ((flags >> 4) & 0xF) as f32 / 15.0;
         let r = 0.04 + (((flags >> 16) & 0xF) as f32 / 15.0) * 0.96;
         let m = ((flags >> 20) & 0xF) as f32 / 15.0;
         let ao = ((flags >> 24) & 0xF) as f32 / 15.0;
@@ -68,6 +75,7 @@ impl PbrMaterial {
             metallic: m,
             ao,
             emissive: em,
+            clearcoat: cc,
         }
     }
 }

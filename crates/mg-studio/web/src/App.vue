@@ -415,7 +415,67 @@ onBeforeUnmount(() => {
         <div v-show="activeTab === 'vars'" class="tab-body">
           <div class="pane-scroll">
             <div class="section-title">Scene variables (`var(key, default)`)</div>
-            <div v-if="snap && Object.keys(snap.vars).length === 0" class="empty-hint">
+            <div v-if="snap?.vars_schema && Object.keys(snap.vars_schema).length" style="margin-bottom:10px">
+              <div class="section-title" style="opacity:0.75;font-size:10px">Schema controls</div>
+              <div v-for="(entry, skey) in snap.vars_schema" :key="'schema-' + skey" class="var-row">
+                <span class="var-key" :title="entry.description || String(skey)">{{ skey }}</span>
+                <label v-if="entry.type === 'bool'" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(snap.vars[skey] ?? entry.default ?? false)"
+                    @change="updateVar(String(skey), ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="timecode-sub">{{ Boolean(snap.vars[skey] ?? entry.default ?? false) ? 'true' : 'false' }}</span>
+                </label>
+                <div v-else-if="entry.type === 'color'" class="num-combo">
+                  <input
+                    type="color"
+                    :value="formatHexColor(Number(snap.vars[skey] ?? entry.default ?? 0xff5500))"
+                    @input="updateVar(String(skey), '0x' + ($event.target as HTMLInputElement).value.slice(1))"
+                  />
+                  <span class="timecode-sub">{{ formatHexColor(Number(snap.vars[skey] ?? entry.default ?? 0xff5500)) }}</span>
+                </div>
+                <select
+                  v-else-if="entry.type === 'string' && entry.choices?.length"
+                  class="input"
+                  :value="String(snap.vars[skey] ?? entry.default ?? entry.choices[0])"
+                  @change="updateVar(String(skey), ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="c in entry.choices" :key="c" :value="c">{{ c }}</option>
+                </select>
+                <div v-else-if="entry.type === 'number'" class="num-combo" style="gap:6px">
+                  <input
+                    v-if="entry.min !== undefined && entry.max !== undefined"
+                    type="range"
+                    :min="entry.min"
+                    :max="entry.max"
+                    :step="(entry.max - entry.min) / 100"
+                    :value="Number(snap.vars[skey] ?? entry.default ?? entry.min)"
+                    style="width:80px;accent-color:var(--accent)"
+                    @input="updateVar(String(skey), Number(($event.target as HTMLInputElement).value))"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    class="input"
+                    style="width:68px"
+                    :min="entry.min"
+                    :max="entry.max"
+                    :value="Number(snap.vars[skey] ?? entry.default ?? 0)"
+                    @change="updateVar(String(skey), Number(($event.target as HTMLInputElement).value))"
+                  />
+                </div>
+                <input
+                  v-else
+                  class="input"
+                  type="text"
+                  :value="String(snap.vars[skey] ?? entry.default ?? '')"
+                  @change="updateVar(String(skey), ($event.target as HTMLInputElement).value)"
+                />
+                <button v-if="skey in snap.vars" class="btn sm" title="Reset to default" @click="removeVar(String(skey))">↺</button>
+              </div>
+            </div>
+            <div v-if="snap && Object.keys(snap.vars).length === 0 && !(snap.vars_schema && Object.keys(snap.vars_schema).length)" class="empty-hint">
               No active variable overrides. Pass <code>--set key=val</code> or add one below.
             </div>
             <div v-for="(val, key) in snap?.vars ?? {}" :key="key" class="var-row">
@@ -508,6 +568,7 @@ onBeforeUnmount(() => {
       :shots="snap.shots"
       :beat-grid="snap.beat_grid"
       :waveform-peaks="snap.waveform_peaks"
+      :qa-markers="snap.qa_markers"
       @scrub="onScrub"
       @scrub-start="onScrubStart"
     />

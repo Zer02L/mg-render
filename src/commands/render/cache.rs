@@ -63,6 +63,56 @@ pub(super) fn shot_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join(format!("shot-{}.mp4", &key[..24.min(key.len())]))
 }
 
+/// Prune least-recently-used `shot-*.mp4` cache entries so total size stays within `max_bytes`.
+pub(super) fn prune_cache_lru(cache_dir: &Path, max_bytes: u64) -> usize {
+    if max_bytes == 0 {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("shot-") || !name.ends_with(".mp4") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        total = total.saturating_add(size);
+        let ts = meta
+            .accessed()
+            .or_else(|_| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((ts, size, p));
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    // Oldest first.
+    entries.sort_by_key(|(ts, _, _)| *ts);
+    let mut removed = 0usize;
+    for (_, size, path) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub(crate) struct ConcatSpec<'a> {
     pub(crate) ffmpeg: &'a Path,
     pub(crate) ffprobe: &'a Path,

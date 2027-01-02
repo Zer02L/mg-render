@@ -2,7 +2,10 @@
 
 mod audio_keys;
 mod basic;
+mod beats;
+mod catalog;
 mod concat;
+mod history;
 mod inspect_glb;
 mod ledger;
 mod mcp;
@@ -14,6 +17,8 @@ mod sample;
 mod skills;
 mod templates;
 mod track;
+
+pub use history::record_scene_revision;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -29,6 +34,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::New(args) => basic::cmd_new(&args.name, &args.dir, &args.template),
         Command::Validate(args) => basic::cmd_validate(args),
         Command::Info(args) => basic::cmd_info(&args.scene, &args.vars, args.json),
+        Command::Timeline(args) => basic::cmd_timeline(&args.scene, &args.vars, args.json),
         Command::InspectGlb(args) => inspect_glb::cmd_inspect_glb(args),
         Command::Diff(args) => basic::cmd_diff(args),
         Command::Render(args) => render::cmd_render(args),
@@ -38,9 +44,14 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Ledger(args) => ledger::cmd_ledger(args),
         Command::Postprod(args) => postprod::cmd_postprod(args),
         Command::Presets(args) => presets::cmd_presets(args),
+        Command::Catalog(args) => catalog::cmd_catalog(args),
+        Command::Add(args) => catalog::cmd_add(args),
+        Command::Beats(args) => beats::cmd_beats(args),
         Command::Sample(args) => sample::cmd_sample(args),
         Command::AudioKeys(args) => audio_keys::cmd_audio_keys(args),
         Command::Track(args) => track::cmd_track(args),
+        Command::History(args) => history::cmd_history(args),
+        Command::CatchUp(args) => history::cmd_catch_up(args),
     }
 }
 

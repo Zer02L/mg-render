@@ -12,7 +12,7 @@ pub use crate::watcher::FileWatcher;
 use mg_render::assets::AssetRegistry;
 use mg_render::inspect::write_png_rgba;
 use mg_render::lua_rt::{
-    BeatGrid, SceneError, SceneRuntime, SceneVar, SceneVars, ShotInfo, ValidateConfig,
+    BeatGrid, SceneError, SceneRuntime, SceneVar, SceneVars, ShotInfo, ValidateConfig, VarsSchema,
     extract_luau_line, parse_scene_vars,
 };
 use mg_render::overlay::{OverlayAssets, composite_pixmap_over_rgba, layout::render_overlay_doc};
@@ -150,7 +150,9 @@ pub struct StudioSnapshot {
     pub guides: bool,
     pub playing: bool,
     pub vars: SceneVars,
+    pub vars_schema: VarsSchema,
     pub waveform_peaks: Vec<f32>,
+    pub qa_markers: Vec<crate::audio::QaMarker>,
     pub audio_lufs: Option<f64>,
     pub has_audio: bool,
     pub audio_rev: u64,
@@ -233,6 +235,7 @@ pub struct StudioSession {
     pub playing: bool,
     pub vars: SceneVars,
     pub waveform_peaks: Vec<f32>,
+    pub qa_markers: Vec<crate::audio::QaMarker>,
     pub audio_lufs: Option<f64>,
     pub audio_wav: Option<Vec<u8>>,
     pub audio_rev: u64,
@@ -263,7 +266,7 @@ impl StudioSession {
             &vars,
         )?;
         let registry = rt.asset_registry();
-        let (waveform_peaks, audio_lufs, audio_wav) =
+        let (waveform_peaks, audio_lufs, audio_wav, qa_markers) =
             compute_studio_audio_preview(&rt, &registry, args.width, build_wav);
         let warnings = collect_warnings(&mut rt, args.width, args.height);
         let watcher = FileWatcher::new(args.scene.clone(), registry.dependency_paths());
@@ -282,6 +285,7 @@ impl StudioSession {
             playing: true,
             vars,
             waveform_peaks,
+            qa_markers,
             audio_lufs,
             audio_wav,
             audio_rev: if has_audio { 1 } else { 0 },
@@ -349,13 +353,14 @@ impl StudioSession {
                 self.registry = new_rt.asset_registry();
                 self.watcher
                     .set_extra_deps(self.registry.dependency_paths());
-                let (wf, lufs, wav) = compute_studio_audio_preview(
+                let (wf, lufs, wav, qa_markers) = compute_studio_audio_preview(
                     &new_rt,
                     &self.registry,
                     self.args.width,
                     self.build_wav,
                 );
                 self.waveform_peaks = wf;
+                self.qa_markers = qa_markers;
                 self.audio_lufs = lufs;
                 self.audio_wav = wav;
                 self.audio_rev = self.audio_rev.wrapping_add(1);
@@ -473,6 +478,13 @@ impl StudioSession {
             }
             StudioCommand::SaveFile { path, content } => {
                 let saved = self.write_sandboxed_file(&path, &content)?;
+                if saved == self.main_file_rel() {
+                    let _ = mg_render::commands::record_scene_revision(
+                        &self.scene_canon,
+                        "human",
+                        Some("studio save"),
+                    );
+                }
                 eprintln!("[mg-studio] saved {saved}");
                 self.try_reload();
                 dirty = true;
@@ -779,7 +791,9 @@ impl StudioSession {
             guides: self.guides,
             playing: self.playing,
             vars: self.vars.clone(),
+            vars_schema: self.rt.info.vars_schema.clone(),
             waveform_peaks: self.waveform_peaks.clone(),
+            qa_markers: self.qa_markers.clone(),
             audio_lufs: self.audio_lufs,
             has_audio: self.audio_wav.is_some() || !self.waveform_peaks.is_empty(),
             audio_rev: self.audio_rev,

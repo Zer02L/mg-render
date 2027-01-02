@@ -95,8 +95,12 @@ impl FrameSink {
                         scope.spawn(move || -> Result<PassOutputReport> {
                             let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
                                 let meta = w.finish()?;
-                                let hash = sha256_file(path)?;
-                                (Some(path.display().to_string()), Some(hash), Some(meta))
+                                let hash = if path.is_file() {
+                                    Some(sha256_file(path)?)
+                                } else {
+                                    None
+                                };
+                                (Some(path.display().to_string()), hash, Some(meta))
                             } else {
                                 (None, None, None)
                             };
@@ -138,10 +142,14 @@ impl FrameSink {
             for (idx, w_opt) in self.writers.into_iter().enumerate() {
                 let (v_path, v_sha, v_meta) = if let Some(w) = w_opt {
                     let meta = w.finish()?;
-                    let hash = sha256_file(&pass_video_paths[idx])?;
+                    let hash = if pass_video_paths[idx].is_file() {
+                        Some(sha256_file(&pass_video_paths[idx])?)
+                    } else {
+                        None
+                    };
                     (
                         Some(pass_video_paths[idx].display().to_string()),
-                        Some(hash),
+                        hash,
                         Some(meta),
                     )
                 } else {

@@ -186,7 +186,9 @@ fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vi
     var metallic = 0.08;
     var ao = 1.0;
     var emissive = 0.0;
+    var clearcoat = 0.0;
     if ((flags & 4u) != 0u) {
+        clearcoat = f32((flags >> 4u) & 0xFu) / 15.0;
         rough = 0.04 + (f32((flags >> 16u) & 0xFu) / 15.0) * 0.96;
         metallic = f32((flags >> 20u) & 0xFu) / 15.0;
         ao = f32((flags >> 24u) & 0xFu) / 15.0;
@@ -206,6 +208,16 @@ fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vi
     let sun_col = vec3<f32>(1.18, 1.12, 1.02) * sun_vis;
     let direct = (kd * albedo / 3.14159265 + spec) * sun_col * ndl;
 
+    // Optional clearcoat lobe (dielectric IOR 1.5, crisp gloss roughness 0.08).
+    var cc_spec = 0.0;
+    if (clearcoat > 0.0) {
+        let cc_a2 = 0.08 * 0.08 * 0.08 * 0.08;
+        let cc_den = ndh * ndh * (cc_a2 - 1.0) + 1.0;
+        let cc_d = cc_a2 / max(3.14159265 * cc_den * cc_den, 1e-5);
+        let cc_f = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
+        cc_spec = cc_d * cc_f * clearcoat * 0.25 * ndl * sun_vis;
+    }
+
     // Analytical procedural sky IBL (horizon/zenith gradient + Fresnel grazing reflection).
     let sky_low = pow(clamp(u.horizon.rgb / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     let sky_high = pow(clamp(u.zenith.rgb / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
@@ -215,7 +227,8 @@ fn apply_pbr_lighting(col: vec3<f32>, n: vec3<f32>, world_pos: vec3<f32>, sun_vi
     let amb_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     let ambient = mix(sky_low * 0.38, sky_high * 0.58 + sky_low * 0.28, amb_t) * albedo * ao;
     let fres_env = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let lin = direct + ambient + env_col * fres_env * 0.42 * ao + albedo * emissive * 1.5;
+    let cc_env = clearcoat * (0.04 + 0.96 * pow(1.0 - ndv, 5.0)) * 0.35 * ao;
+    let lin = direct + ambient + env_col * (fres_env * 0.42 * ao + vec3<f32>(cc_env)) + vec3<f32>(cc_spec) + albedo * emissive * 1.5;
     return clamp(pow(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2)) * 255.0, vec3<f32>(0.0), vec3<f32>(255.0));
 }
 
@@ -349,7 +362,8 @@ fn fs_sky(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let pix = pos.xy - 0.5 - 0.5 * size;
     let a = u.forward.y + (u.horizontal.y * pix.x - u.vertical.y * pix.y) / u.horizontal.w;
     let sky_rgb = floor(mix(u.horizon.rgb, u.zenith.rgb, clamp(a * 1.8, 0.0, 1.0))) / 255.0;
-    return vec4<f32>(apply_guides(sky_rgb, pos.xy), 1.0);
+    let sky_alpha = select(1.0, 0.0, (u.settings.w & 8u) != 0u);
+    return vec4<f32>(apply_guides(sky_rgb, pos.xy), sky_alpha);
 }
 
 @vertex

@@ -268,6 +268,9 @@ pub(crate) fn parse_model_opts_with_extra(
                 if let Some(e) = mt.get::<Option<f32>>("emissive")? {
                     mat.emissive = e;
                 }
+                if let Some(cc) = mt.get::<Option<f32>>("clearcoat")? {
+                    mat.clearcoat = cc;
+                }
                 opts.material = Some(mat);
             }
             "anim" => {

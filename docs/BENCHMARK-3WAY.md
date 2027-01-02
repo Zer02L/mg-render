@@ -188,3 +188,24 @@
 | **СЕЙЧАС:** `--hw nvenc --codec hevc` (`vbr+aq cq=24`) | `hevc_nvenc` | **`11.53s`** | **`3.8 MB`** |
 | **СЕЙЧАС:** `--hw off --codec hevc` (`crf=24`) | `libx265` | `16.18s` | **`1.6 MB`** *(в `2.9×` меньше старого `4.6 MB`)* |
 
+---
+
+## 7. Новый срез: 2D motion-card (`mg-render` vs `bloodmotion 0.6.0`, `1920×1080 @ 30 fps`, 150f)
+
+Замерено локально (`2027-01-02`, `os.wait4`): `bloodmotion 0.6.0` (CPU HTML/CSS движок) vs `mg-render` (`12.75 MB` release, `overlay-2d` `tiny-skia` + `wgpu`/`--cpu-raster`). `hyperframes` локально не установлен (`npx` есть, бинарь отсутствует), `bloodshot 0.1.2` замерен ранее в разделе 1.
+
+| Команда | Wall | CPU (`user+sys`) | Peak RSS | Скорость | Размер выхода |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bloodmotion 0.6.0 check` | `0.25s` | `1.42s` | `80.2 MB` | — | — |
+| `mg-render validate` | **`0.02s`** | **`0.02s`** | **`15.6 MB`** | — | — |
+| `mg-render timeline` | **`0.01s`** | **`0.01s`** | **`15.6 MB`** | — | — |
+| `bloodmotion 0.6.0 render` | **`1.18s`** | `6.10s` | **`269.5 MB`** | **`127.3 fps`** | `73.2 KB` |
+| `mg-render` (`libx264`) | `1.64s` | `4.84s` | `718.6 MB` | `91.2 fps` | **`28.9 KB`** |
+| `mg-render` (`h264_nvenc`) | `2.26s` | **`2.55s`** | `480.9 MB` | `66.5 fps` | `36.7 KB` |
+| `mg-render` (`--cpu-raster`, `libx264`) | `2.29s` | `7.50s` | `751.4 MB` | `65.4 fps` | `29.5 KB` |
+| `mg-render --still 0 --out card.exr` | `0.40s` | — | — | — | `15.84 MB` (Half-EXR) |
+
+**Вывод:**
+- На чистом 2D HTML/CSS `bloodmotion 0.6.0` быстрее по wall-clock (`1.18s` vs `1.64s`) и легче по Peak RSS (`270 MB` vs `481–719 MB`), потому что `mg-render` перерисовывает `tiny-skia` overlay-буфер каждый кадр на 1080p.
+- `mg-render` в **12.5×** быстрее на preflight (`validate` `0.02s` vs `0.25s`, RSS `15.6 MB` vs `80.2 MB`), тратит в **2.4×** меньше CPU с `NVENC` (`2.55s` vs `6.10s`) и даёт в **2.5×** компактнее MP4 (`28.9 KB` vs `73.2 KB`).
+

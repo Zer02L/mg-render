@@ -54,6 +54,8 @@ pub struct VideoWriter {
     frame_bytes: usize,
     encoder: &'static str,
     expected_codec: &'static str,
+    png_seq_dir: Option<PathBuf>,
+    png_seq_written: usize,
     finished: bool,
 }
 
@@ -71,7 +73,9 @@ impl Drop for VideoWriter {
             if let Some(sw) = self.stderr_worker.take() {
                 let _ = sw.join();
             }
-            let _ = std::fs::remove_file(&self.tmp_path);
+            if self.png_seq_dir.is_none() {
+                let _ = std::fs::remove_file(&self.tmp_path);
+            }
         }
     }
 }
@@ -98,6 +102,56 @@ pub(crate) fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> Joi
 
 impl VideoWriter {
     pub fn spawn(final_path: &Path, cfg: &VideoConfig, resolved: &ResolvedEncoder) -> Result<Self> {
+        let fps_rate = cfg
+            .fps_rate
+            .clone()
+            .unwrap_or_else(|| format!("{}/1", cfg.fps));
+        let (rate_num, rate_den) = fps_rate
+            .split_once('/')
+            .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+            .unwrap_or((cfg.fps.max(1), 1));
+        let fps_f64 = rate_num as f64 / rate_den.max(1) as f64;
+        let frame_bytes = cfg.pixel_format.frame_bytes(cfg.width, cfg.height);
+
+        // Zero-ffmpeg streaming PNG sequence writer (0 video codec CPU, atomic per-frame writes).
+        if cfg.codec.is_png_seq() {
+            if cfg.pixel_format != VideoPixelFormat::Rgba {
+                bail!("--codec png-seq requires RGBA pixel format");
+            }
+            std::fs::create_dir_all(final_path).with_context(|| {
+                format!(
+                    "failed to create PNG sequence directory {}",
+                    final_path.display()
+                )
+            })?;
+            let (_tx, rx_dummy) = bounded::<Vec<u8>>(1);
+            let _ = rx_dummy;
+            let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(2);
+            let _ = recycle_tx.send(Vec::with_capacity(frame_bytes));
+            return Ok(Self {
+                tx: None,
+                recycle_rx,
+                worker: None,
+                stderr_worker: None,
+                child: None,
+                tmp_path: final_path.to_path_buf(),
+                final_path: final_path.to_path_buf(),
+                ffprobe_path: resolved.ffprobe.clone(),
+                width: cfg.width,
+                height: cfg.height,
+                fps_rate,
+                fps_f64,
+                allow_audio: false,
+                frame_count: cfg.frame_count,
+                frame_bytes,
+                encoder: "png-seq",
+                expected_codec: "png",
+                png_seq_dir: Some(final_path.to_path_buf()),
+                png_seq_written: 0,
+                finished: false,
+            });
+        }
+
         let ffmpeg = &resolved.ffmpeg;
         let ffprobe = resolved.ffprobe.clone();
         let selected = resolved.selected;
@@ -110,8 +164,9 @@ impl VideoWriter {
             })?;
         }
 
+        let tmp_ext = cfg.codec.default_extension();
         let tmp_name = format!(
-            ".{}.tmp-{}.mp4",
+            ".{}.tmp-{}.{tmp_ext}",
             final_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -119,19 +174,15 @@ impl VideoWriter {
             std::process::id()
         );
         let tmp_path = final_path.with_file_name(tmp_name);
-
-        let fps_rate = cfg
-            .fps_rate
-            .clone()
-            .unwrap_or_else(|| format!("{}/1", cfg.fps));
-        let (rate_num, rate_den) = fps_rate
-            .split_once('/')
-            .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
-            .unwrap_or((cfg.fps.max(1), 1));
-        let fps_f64 = rate_num as f64 / rate_den.max(1) as f64;
-        let allow_audio = cfg.audio_source.is_some();
+        let allow_audio = cfg.codec.supports_audio() && cfg.audio_source.is_some();
 
         let input_nv12 = cfg.pixel_format == VideoPixelFormat::Nv12;
+        if cfg.codec.requires_rgba() && input_nv12 {
+            bail!(
+                "codec {} requires RGBA pixel input (disable NV12)",
+                cfg.codec.as_str()
+            );
+        }
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-v", "error", "-nostdin", "-y"]);
         configure_hw_device_args(&mut cmd, selected);
@@ -219,18 +270,22 @@ impl VideoWriter {
         if input_nv12 {
             cmd.args(["-color_range", "tv"]);
         }
-        cmd.args([
-            "-color_primaries",
-            "bt709",
-            "-colorspace",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-movflags",
-            "+faststart",
-        ]);
-        if rate_den == 1 && !(cfg.frame_count * 1000).is_multiple_of(cfg.fps.max(1) as usize) {
-            cmd.args(["-movie_timescale", &(cfg.fps * 1000).to_string()]);
+        if cfg.codec.is_mp4_bt709() {
+            cmd.args([
+                "-color_primaries",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-movflags",
+                "+faststart",
+            ]);
+            if rate_den == 1 && !(cfg.frame_count * 1000).is_multiple_of(cfg.fps.max(1) as usize) {
+                cmd.args(["-movie_timescale", &(cfg.fps * 1000).to_string()]);
+            }
+        } else if cfg.codec == VideoCodec::Prores4444 {
+            cmd.args(["-movflags", "+faststart"]);
         }
         cmd.arg(&tmp_path);
         cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
@@ -244,7 +299,6 @@ impl VideoWriter {
             .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?;
         let stderr_worker = child.stderr.take().map(spawn_stderr_reader);
 
-        let frame_bytes = cfg.pixel_format.frame_bytes(cfg.width, cfg.height);
         let (tx, rx) = bounded::<Vec<u8>>(4);
         let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(4);
         for _ in 0..4 {
@@ -286,8 +340,10 @@ impl VideoWriter {
             expected_codec: if cfg.lossless_data {
                 "h264"
             } else {
-                cfg.codec.as_str()
+                cfg.codec.ffprobe_codec_name()
             },
+            png_seq_dir: None,
+            png_seq_written: 0,
             finished: false,
         })
     }
@@ -307,6 +363,13 @@ impl VideoWriter {
     }
 
     pub fn send_frame(&mut self, buf: Vec<u8>) -> Result<()> {
+        if let Some(ref dir) = self.png_seq_dir {
+            let idx = self.png_seq_written + 1;
+            let frame_path = dir.join(format!("frame_{idx:06}.png"));
+            crate::inspect::write_png_rgba(&frame_path, self.width, self.height, &buf)?;
+            self.png_seq_written = idx;
+            return Ok(());
+        }
         let send_err = match self.tx.as_ref() {
             Some(tx) => tx.send(buf).err(),
             None => bail!("video writer already closed"),
@@ -352,6 +415,17 @@ impl VideoWriter {
 
     pub fn finish(mut self) -> Result<VideoProbeMeta> {
         self.finished = true;
+        if self.png_seq_dir.is_some() {
+            return Ok(VideoProbeMeta {
+                codec_name: "png".to_string(),
+                width: self.width,
+                height: self.height,
+                r_frame_rate: self.fps_rate.clone(),
+                nb_read_frames: self.png_seq_written as u64,
+                duration: self.png_seq_written as f64 / self.fps_f64.max(1e-6),
+                color_space: "srgb".to_string(),
+            });
+        }
         self.close_stdin();
         let worker_res = self
             .worker

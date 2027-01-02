@@ -156,6 +156,8 @@ pub(super) fn run_cached_render(
         },
     );
 
+    let mut total_segments = 0usize;
+    let chunk_size = args.cache_chunk_frames;
     for s in &shots {
         let transition_hash = match s.transition {
             Some(ref tr) => {
@@ -169,100 +171,114 @@ pub(super) fn run_cached_render(
             }
             None => "none".to_string(),
         };
-        let key = cache::shot_cache_key(&cache::ShotCacheKey {
-            scene_sha256,
-            deps_sha256: &deps_hash,
-            vars_sha256: &vars_hash,
-            post_sha256: &post_hash,
-            transition_sha256: &transition_hash,
-            pass,
-            width,
-            height,
-            fps,
-            msaa,
-            guides: args.guides,
-            shadows: args.shadows,
-            data_lossless: args.data_lossless && !pass.is_visual(),
-            depth_range,
-            shot_num: s.shot,
-            first: s.first,
-            frames: s.frames,
-            encoder: &enc_name,
-            shutter,
-            shutter_angle: args.shutter_angle,
-        });
-        let seg_path = cache::shot_cache_path(cache_dir, &key);
-        if seg_path.is_file() {
-            cache_hits += 1;
-            segments.push(seg_path);
-            continue;
-        }
-        let writer = VideoWriter::spawn(
-            &seg_path,
-            &VideoConfig {
-                width,
-                height,
-                fps,
-                fps_rate: None,
-                frame_count: s.frames,
-                draft: args.draft,
-                concurrent_writers: 1,
-                pixel_format,
-                lossless_data: args.data_lossless && !pass.is_visual(),
-                codec: args.codec,
-                crf: args.crf,
-                audio_source: None,
-            },
-            &resolved_enc,
-        )?;
-        let mut sink = FrameSink::new(
-            vec![Some(writer)],
-            None,
-            None,
-            None,
-            FrameSinkConfig {
-                pixel_format,
-                width,
-                height,
-                fps,
-            },
-        );
-        let empty_mid = HashMap::new();
-        let seq_cfg = SequenceConfig {
-            scene_name,
-            scene_source,
-            vars: &cached_vars,
-            registry,
-            midpoint_shots: &empty_mid,
-            passes: &[pass],
-            eval_pass,
-            width,
-            height,
-            fps,
-            total_frames: rt.info.total_frames,
-            start_frame: s.first,
-            count: s.frames,
-            effective_jobs: if (has_overlay && !has_transitions && renderer.is_gpu()) || shutter > 1
-            {
-                1
-            } else {
-                resolve_jobs(args.jobs, s.frames)?
-            },
-            guides: args.guides,
-            shadow_mode: args.shadows,
-            depth_range,
-            post_params: inline_post.map(|ip| &ip.params),
-            shutter,
-            shutter_angle: args.shutter_angle,
+        let step = if chunk_size > 0 && chunk_size < s.frames {
+            chunk_size
+        } else {
+            s.frames
         };
-        run_sequence(&mut renderer, rt, &mut sink, &seq_cfg, &mut framing_records)?;
-        let _ = sink.finish(
-            &[pass],
-            std::slice::from_ref(&seg_path),
-            &paths.sheet_out_path,
-            &paths.cuts_out_path,
-        )?;
-        segments.push(seg_path);
+        let mut offset = 0usize;
+        while offset < s.frames {
+            let seg_first = s.first + offset;
+            let seg_frames = step.min(s.frames - offset);
+            offset += seg_frames;
+            total_segments += 1;
+            let key = cache::shot_cache_key(&cache::ShotCacheKey {
+                scene_sha256,
+                deps_sha256: &deps_hash,
+                vars_sha256: &vars_hash,
+                post_sha256: &post_hash,
+                transition_sha256: &transition_hash,
+                pass,
+                width,
+                height,
+                fps,
+                msaa,
+                guides: args.guides,
+                shadows: args.shadows,
+                data_lossless: args.data_lossless && !pass.is_visual(),
+                depth_range,
+                shot_num: s.shot,
+                first: seg_first,
+                frames: seg_frames,
+                encoder: &enc_name,
+                shutter,
+                shutter_angle: args.shutter_angle,
+            });
+            let seg_path = cache::shot_cache_path(cache_dir, &key);
+            if seg_path.is_file() {
+                cache_hits += 1;
+                segments.push(seg_path);
+                continue;
+            }
+            let writer = VideoWriter::spawn(
+                &seg_path,
+                &VideoConfig {
+                    width,
+                    height,
+                    fps,
+                    fps_rate: None,
+                    frame_count: seg_frames,
+                    draft: args.draft,
+                    concurrent_writers: 1,
+                    pixel_format,
+                    lossless_data: args.data_lossless && !pass.is_visual(),
+                    codec: args.codec,
+                    crf: args.crf,
+                    audio_source: None,
+                },
+                &resolved_enc,
+            )?;
+            let mut sink = FrameSink::new(
+                vec![Some(writer)],
+                None,
+                None,
+                None,
+                FrameSinkConfig {
+                    pixel_format,
+                    width,
+                    height,
+                    fps,
+                },
+            );
+            let empty_mid = HashMap::new();
+            let seq_cfg = SequenceConfig {
+                scene_name,
+                scene_source,
+                vars: &cached_vars,
+                registry,
+                midpoint_shots: &empty_mid,
+                passes: &[pass],
+                eval_pass,
+                width,
+                height,
+                fps,
+                total_frames: rt.info.total_frames,
+                start_frame: seg_first,
+                count: seg_frames,
+                effective_jobs: if (has_overlay && !has_transitions && renderer.is_gpu())
+                    || shutter > 1
+                {
+                    1
+                } else {
+                    resolve_jobs(args.jobs, seg_frames)?
+                },
+                guides: args.guides,
+                shadow_mode: args.shadows,
+                depth_range,
+                post_params: inline_post.map(|ip| &ip.params),
+                shutter,
+                shutter_angle: args.shutter_angle,
+                transparent: false,
+            };
+            run_sequence(&mut renderer, rt, &mut sink, &seq_cfg, &mut framing_records)?;
+            let _ = sink.finish(
+                &[pass],
+                std::slice::from_ref(&seg_path),
+                &paths.sheet_out_path,
+                &paths.cuts_out_path,
+            )?;
+            segments.push(seg_path);
+        }
     }
 
     let out_mp4 = &paths.pass_video_paths[0];
@@ -294,9 +310,23 @@ pub(super) fn run_cached_render(
         let _ = std::fs::remove_file(wav);
     }
     let video_sha = crate::sha256::sha256_file(out_mp4)?;
+    if args.cache_max_gb > 0.0 && args.cache_max_gb.is_finite() {
+        let max_bytes = (args.cache_max_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        let pruned = cache::prune_cache_lru(cache_dir, max_bytes);
+        if pruned > 0 {
+            eprintln!(
+                "cache: pruned {pruned} old segment(s) (limit {:.2} GiB)",
+                args.cache_max_gb
+            );
+        }
+    }
+    let seg_label = if chunk_size > 0 {
+        "segment(s)"
+    } else {
+        "shot(s)"
+    };
     eprintln!(
-        "cache: {cache_hits}/{} shot(s) reused from {}",
-        shots.len(),
+        "cache: {cache_hits}/{total_segments} {seg_label} reused from {}",
         cache_dir.display()
     );
     let (retained_meshes, models_loaded) = registry.retained_summary();
@@ -347,7 +377,7 @@ pub(super) fn run_cached_render(
             Some(rt.vars.clone())
         },
         cache_hit_shots: Some(cache_hits),
-        cache_miss_shots: Some(shots.len().saturating_sub(cache_hits)),
+        cache_miss_shots: Some(total_segments.saturating_sub(cache_hits)),
         retained_meshes,
         models_loaded,
         elapsed_seconds: started.elapsed().as_secs_f64(),

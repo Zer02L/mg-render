@@ -264,11 +264,38 @@ fn format_validation_full(r: &ValidationReport) -> String {
     for w in &r.warnings {
         s.push_str(&format!("\n  warn: {w}"));
     }
-    for g in &r.geometry_lint {
+    for c in &r.compat_issues {
         s.push_str(&format!(
-            "\n  lint[{}|{}] shot {:02} F{:04}: {}",
+            "\n  compat[{}|{}] {} | fix: {}",
+            c.severity, c.code, c.message, c.fix
+        ));
+    }
+    for g in &r.geometry_lint {
+        let fix = g.fix.map(|f| format!(" | fix: {f}")).unwrap_or_default();
+        s.push_str(&format!(
+            "\n  lint[{}|{}] shot {:02} F{:04}: {}{fix}",
             g.severity, g.code, g.shot, g.frame, g.message
         ));
+    }
+    #[cfg(feature = "overlay-2d")]
+    for q in &r.overlay_qa {
+        let fix = q
+            .fix
+            .as_deref()
+            .map(|f| format!(" | fix: {f}"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "\n  overlay[{}|{}] shot {:02} F{:04}: {}{fix}",
+            q.severity, q.code, q.shot, q.frame, q.message
+        ));
+    }
+    if !r.vars_schema.is_empty() {
+        let keys: Vec<String> = r
+            .vars_schema
+            .iter()
+            .map(|(k, v)| format!("{k}:{}", v.kind))
+            .collect();
+        s.push_str(&format!("\n  vars_schema: {}", keys.join(", ")));
     }
     s
 }
@@ -508,9 +535,33 @@ fn call_inspect(state: &McpState, args: &Value) -> ToolResult {
             rt.info.total_frames,
             rt.info.duration_seconds
         );
-        for sh in &rt.info.shots {
+        if let Some(bg) = rt.info.beat_grid {
             s.push_str(&format!(
-                "\n  shot {:02} {:<16} F{:04}..F{:04} ({}f, {:.2}s+{:.2}s)",
+                "\n  beat_grid: {} bpm, {}/bar",
+                bg.bpm, bg.beats_per_bar
+            ));
+        }
+        if !rt.info.vars_schema.is_empty() {
+            let vs: Vec<String> = rt
+                .info
+                .vars_schema
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", v.kind))
+                .collect();
+            s.push_str(&format!("\n  vars_schema: {}", vs.join(", ")));
+        }
+        #[cfg(feature = "overlay-2d")]
+        if rt.has_overlay() {
+            s.push_str("\n  overlay: true");
+        }
+        for sh in &rt.info.shots {
+            let beat = rt
+                .info
+                .beat_grid
+                .map(|bg| format!(" beat={:.2}", bg.beat_at_frame(sh.first, rt.info.fps)))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "\n  shot {:02} {:<16} F{:04}..F{:04} ({}f, {:.2}s+{:.2}s{beat})",
                 sh.shot,
                 sh.name,
                 sh.first,
@@ -518,6 +569,13 @@ fn call_inspect(state: &McpState, args: &Value) -> ToolResult {
                 sh.frames,
                 sh.start_seconds,
                 sh.duration_seconds
+            ));
+        }
+        #[cfg(feature = "audio-mix")]
+        for a in &rt.audio_clips {
+            s.push_str(&format!(
+                "\n  audio @ {:.2}s {:+.1}dB {}",
+                a.at_sec, a.gain_db, a.src
             ));
         }
         return ToolResult::ok(s);

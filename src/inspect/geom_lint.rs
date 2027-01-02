@@ -23,6 +23,8 @@ pub struct GeometryLintFinding {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metric: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +163,9 @@ pub fn lint_frame_geometry(
                         group_label(g)
                     ),
                     metric: None,
+                    fix: Some(
+                        "Guard transform/scale values against NaN, Inf, or division by zero.",
+                    ),
                 });
                 continue;
             }
@@ -179,6 +184,7 @@ pub fn lint_frame_geometry(
                         group_label(g)
                     ),
                     metric: Some(round4(longest)),
+                    fix: Some("Ensure positive non-zero scale/size (or hide the object instead of scaling to 0)."),
                 });
                 continue;
             }
@@ -197,6 +203,7 @@ pub fn lint_frame_geometry(
                             group_label(g)
                         ),
                         metric: Some(round4(ratio)),
+                        fix: Some("Thicken thin struts/cards or verify scale axes to avoid aliasing and shadow acne."),
                     });
                 }
             }
@@ -243,6 +250,7 @@ pub fn lint_frame_geometry(
                     b.idx
                 ),
                 metric: Some(round4(gap_ground)),
+                fix: Some("Lower Y by the reported gap or place a solid support directly underneath."),
             });
         }
     }
@@ -283,6 +291,7 @@ pub fn lint_frame_geometry(
                             (inter_vol / smaller_vol) * 100.0
                         ),
                         metric: Some(round4(min_pen)),
+                        fix: Some("Separate the objects by at least the penetration depth or mark architectural props as SET."),
                     });
                 }
             } else {
@@ -303,6 +312,7 @@ pub fn lint_frame_geometry(
                             gap
                         ),
                         metric: Some(round4(gap)),
+                        fix: Some("Increase the gap to >= 0.01 m or seat surfaces flush to prevent depth-buffer Z-fighting."),
                     });
                 }
             }
@@ -394,6 +404,10 @@ mod tests {
         assert!(codes.contains("FLOATING_OBJECT"), "got {findings:?}");
         assert!(codes.contains("GRAZING_GAP"), "got {findings:?}");
         assert!(codes.contains("EXTREME_ASPECT"), "got {findings:?}");
+        assert!(
+            findings.iter().all(|f| f.fix.is_some()),
+            "every finding should include a fix hint: {findings:?}"
+        );
     }
 
     #[test]

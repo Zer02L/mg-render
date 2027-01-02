@@ -7,11 +7,15 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum VideoCodec {
     #[default]
     H264,
     Hevc,
+    Vp9Alpha,
+    Prores4444,
+    Gif,
+    PngSeq,
 }
 
 impl VideoCodec {
@@ -19,7 +23,58 @@ impl VideoCodec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::Vp9Alpha => "vp9-alpha",
+            Self::Prores4444 => "prores4444",
+            Self::Gif => "gif",
+            Self::PngSeq => "png-seq",
         }
+    }
+
+    pub const fn ffprobe_codec_name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Vp9Alpha => "vp9",
+            Self::Prores4444 => "prores",
+            Self::Gif => "gif",
+            Self::PngSeq => "png",
+        }
+    }
+
+    pub const fn default_extension(self) -> &'static str {
+        match self {
+            Self::H264 | Self::Hevc => "mp4",
+            Self::Vp9Alpha => "webm",
+            Self::Prores4444 => "mov",
+            Self::Gif => "gif",
+            Self::PngSeq => "png-seq",
+        }
+    }
+
+    pub const fn is_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Vp9Alpha | Self::Prores4444 | Self::Gif | Self::PngSeq
+        )
+    }
+
+    pub const fn requires_rgba(self) -> bool {
+        self.is_alpha()
+    }
+
+    pub const fn is_png_seq(self) -> bool {
+        matches!(self, Self::PngSeq)
+    }
+
+    pub const fn supports_audio(self) -> bool {
+        matches!(
+            self,
+            Self::H264 | Self::Hevc | Self::Vp9Alpha | Self::Prores4444
+        )
+    }
+
+    pub const fn is_mp4_bt709(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc)
     }
 }
 
@@ -61,6 +116,13 @@ pub(crate) enum SelectedEncoder {
 
 impl SelectedEncoder {
     pub(crate) const fn ffmpeg_encoder_name(self, codec: VideoCodec) -> &'static str {
+        match codec {
+            VideoCodec::Vp9Alpha => return "libvpx-vp9",
+            VideoCodec::Prores4444 => return "prores_ks",
+            VideoCodec::Gif => return "gif",
+            VideoCodec::PngSeq => return "png-seq",
+            VideoCodec::H264 | VideoCodec::Hevc => {}
+        }
         match (self, codec) {
             (Self::Libx264, VideoCodec::H264) => "libx264",
             (Self::Nvenc, VideoCodec::H264) => "h264_nvenc",
@@ -74,6 +136,7 @@ impl SelectedEncoder {
             (Self::Videotoolbox, VideoCodec::Hevc) => "hevc_videotoolbox",
             (Self::Qsv, VideoCodec::Hevc) => "hevc_qsv",
             (Self::Amf, VideoCodec::Hevc) => "hevc_amf",
+            _ => "libx264",
         }
     }
 }
@@ -285,9 +348,67 @@ pub(crate) fn configure_encoder_args_full(
         (VideoCodec::H264, false) => 18,
         (VideoCodec::Hevc, true) => 26,
         (VideoCodec::Hevc, false) => 24,
+        (VideoCodec::Vp9Alpha, true) => 34,
+        (VideoCodec::Vp9Alpha, false) => 28,
+        (VideoCodec::Prores4444, _) | (VideoCodec::Gif, _) | (VideoCodec::PngSeq, _) => 0,
     });
     let q_str = q_val.to_string();
     let enc_name = enc.ffmpeg_encoder_name(codec);
+
+    match codec {
+        VideoCodec::Vp9Alpha => {
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-auto-alt-ref",
+                "0",
+                "-b:v",
+                "0",
+                "-crf",
+                &q_str,
+                "-row-mt",
+                "1",
+                "-deadline",
+                if draft { "realtime" } else { "good" },
+                "-cpu-used",
+                if draft { "6" } else { "3" },
+            ]);
+            return;
+        }
+        VideoCodec::Prores4444 => {
+            if include_an {
+                cmd.arg("-an");
+            }
+            cmd.args([
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "4",
+                "-vendor",
+                "apl0",
+                "-pix_fmt",
+                "yuva444p10le",
+            ]);
+            return;
+        }
+        VideoCodec::Gif => {
+            cmd.args([
+                "-vf",
+                "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
+                "-loop",
+                "0",
+                "-an",
+            ]);
+            return;
+        }
+        VideoCodec::PngSeq => return,
+        VideoCodec::H264 | VideoCodec::Hevc => {}
+    }
 
     match enc {
         SelectedEncoder::Libx264 => {
@@ -534,7 +655,7 @@ fn resolve_encoder_for_codec(
     codec: VideoCodec,
     draft: bool,
 ) -> SelectedEncoder {
-    if hw == HwAccel::Off {
+    if !codec.is_mp4_bt709() || hw == HwAccel::Off {
         return SelectedEncoder::Libx264;
     }
 

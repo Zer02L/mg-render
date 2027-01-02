@@ -34,6 +34,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Print exact integer frame ranges, durations, and cut points for a scene.
     Info(SceneArgs),
+    /// Print a unified JSON timeline summary (shots, transitions, audio, vars_schema, dependencies).
+    Timeline(SceneArgs),
     /// Inspect a binary `.glb` asset (AABB, mesh/triangle counts) and optionally render a preview PNG.
     InspectGlb(InspectGlbArgs),
     /// Compare two PNG frames and optionally write a visual diff heatmap.
@@ -52,12 +54,22 @@ pub enum Command {
     Postprod(PostprodArgs),
     /// Browse, inspect, or extract built-in WGSL post-production presets.
     Presets(PresetsArgs),
+    /// Search the offline catalog of reusable editable Luau blocks (`include("blocks/...")`).
+    Catalog(CatalogArgs),
+    /// Install a reusable Luau block from the offline catalog into your project.
+    Add(AddArgs),
+    /// Detect BPM and beat timestamps/frames from an audio or video file.
+    Beats(BeatsArgs),
     /// Sample an image or video frame region in OKLab/OKLCH and emit `selective-recolor` params.json.
     Sample(SampleArgs),
     /// Analyze audio into 3-band RDP-simplified keyframed `params.json` for `postprod`.
     AudioKeys(AudioKeysArgs),
     /// Track a 2D point across video frames (pyramidal Lucas–Kanade) into `PostParams` keyframes.
     Track(TrackArgs),
+    /// Inspect or record lightweight `.mg-history/` scene revisions (`human` vs `agent`).
+    History(HistoryArgs),
+    /// Show human edits made to a scene since the last agent revision.
+    CatchUp(CatchUpArgs),
 }
 
 impl Command {
@@ -69,6 +81,7 @@ impl Command {
             Self::New(_) => false,
             Self::Validate(a) => a.json,
             Self::Info(a) => a.json,
+            Self::Timeline(a) => a.json,
             Self::InspectGlb(a) => a.json,
             Self::Diff(a) => a.json,
             Self::Render(a) => a.json,
@@ -78,9 +91,14 @@ impl Command {
             Self::Ledger(a) => a.json,
             Self::Postprod(a) => a.json,
             Self::Presets(a) => a.json,
+            Self::Catalog(a) => a.json,
+            Self::Add(a) => a.json,
+            Self::Beats(a) => a.json,
             Self::Sample(a) => a.json,
             Self::AudioKeys(a) => a.json,
             Self::Track(a) => a.json,
+            Self::History(a) => a.json,
+            Self::CatchUp(a) => a.json,
         }
     }
 }
@@ -185,6 +203,34 @@ pub struct InspectGlbArgs {
     /// Allow overwriting an existing preview PNG.
     #[arg(long)]
     pub force: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct HistoryArgs {
+    /// Path to a `.luau` scene file.
+    pub scene: PathBuf,
+    /// Record a new snapshot if the file content changed.
+    #[arg(long)]
+    pub record: bool,
+    /// Author label for `--record` and `--since-mine` (`human` or `agent`).
+    #[arg(long, default_value = "agent")]
+    pub author: String,
+    /// Optional short summary attached to a recorded revision.
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Show only revisions created after the latest revision by `--author`.
+    #[arg(long)]
+    pub since_mine: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CatchUpArgs {
+    /// Path to a `.luau` scene file.
+    pub scene: PathBuf,
     #[arg(long)]
     pub json: bool,
 }
@@ -336,9 +382,13 @@ pub struct RenderArgs {
     #[arg(long, value_enum, default_value_t = HwAccel::Off)]
     pub hw: HwAccel,
 
-    /// Output video codec (`h264` or `hevc`). `hevc` cuts file sizes ~2–3x with `hvc1` tag.
+    /// Output video codec (`h264`, `hevc`, `vp9-alpha`, `prores4444`, `gif`, or `png-seq`).
     #[arg(long, value_enum, default_value_t = VideoCodec::H264)]
     pub codec: VideoCodec,
+
+    /// Render transparent background (`alpha = 0`) on `guide`/`clean` (requires `--still` or an alpha codec).
+    #[arg(long)]
+    pub transparent: bool,
 
     /// Quality CRF/CQ override (`0..=51`; lower = higher quality). Defaults: 18 (H.264), 24 (HEVC).
     #[arg(long)]
@@ -368,9 +418,25 @@ pub struct RenderArgs {
     #[arg(long)]
     pub cache: Option<PathBuf>,
 
+    /// Maximum `--cache` directory size in GiB before LRU eviction (default 2.0; 0 disables pruning).
+    #[arg(long, default_value_t = 2.0)]
+    pub cache_max_gb: f64,
+
+    /// Split long shots into cached chunks of N frames (0 = one cache segment per shot).
+    #[arg(long, default_value_t = 0)]
+    pub cache_chunk_frames: usize,
+
     /// Repeatable typed scene variable overrides (`--set key=value`), exposed to Luau as `vars`.
     #[arg(long = "set")]
     pub vars: Vec<String>,
+
+    /// Batch render one video per JSON row (`[{ "name": "en", ... }]`), reusing GPU context and assets.
+    #[arg(long, conflicts_with_all = ["still", "shard", "cache"])]
+    pub batch: Option<PathBuf>,
+
+    /// Continue rendering remaining `--batch` rows if one row fails (errors are recorded in the report).
+    #[arg(long, requires = "batch")]
+    pub batch_continue: bool,
 
     /// Allow overwriting existing output files (.mp4, .json, .png).
     #[arg(long)]
@@ -550,6 +616,73 @@ pub struct PresetsArgs {
     pub out: Option<PathBuf>,
 
     /// Allow overwriting existing files during `--extract`.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CatalogArgs {
+    /// Filter blocks by keyword (matches name, category, tags, or summary).
+    #[arg(long)]
+    pub query: Option<String>,
+
+    /// Filter blocks by tag or category (e.g. overlay, title, chart, camera).
+    #[arg(long)]
+    pub tag: Option<String>,
+
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AddArgs {
+    /// Block name from `mg-render catalog` (e.g. `lower-third`, `camera-rigs`).
+    pub name: String,
+
+    /// Destination directory when `--out` is omitted (default `blocks`).
+    #[arg(long, default_value = "blocks")]
+    pub dir: PathBuf,
+
+    /// Explicit destination file path (overrides `--dir`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Allow overwriting an existing block file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BeatsArgs {
+    /// Input audio or video file containing an audio stream.
+    pub input: PathBuf,
+
+    /// Optional output path for JSON report (prints to stdout when omitted or with --json).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Target frame rate used to compute integer `beat_frames` (defaults to video fps or 24).
+    #[arg(long)]
+    pub fps: Option<f64>,
+
+    /// Minimum BPM candidate for tempo estimation.
+    #[arg(long, default_value_t = 60.0)]
+    pub min_bpm: f64,
+
+    /// Maximum BPM candidate for tempo estimation.
+    #[arg(long, default_value_t = 180.0)]
+    pub max_bpm: f64,
+
+    /// Allow overwriting an existing `--out` file.
     #[arg(long)]
     pub force: bool,
 

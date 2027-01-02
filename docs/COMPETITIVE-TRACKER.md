@@ -10,11 +10,11 @@
 
 | Поле | Значение |
 | --- | --- |
-| **Дата последней проверки** | `2026-12-29` |
-| **Базовый коммит `mg-render`** | `bb1d5c9+wip` (`main`, поверх `v1.0.0` + v2 + v3 + P0..P3 + sculta + SAH/shutter/HEVC) |
-| **Размер release-бинарей** | `mg-render`: `12.39 МБ` (`12,386,448 B`) · `mg-studio`: `13.30 МБ` (`13,303,856 B`) — актуальные сборки |
-| **Тесты в репозитории** | `180` тестов в `--workspace` (`6` `mg-core` + `100` `mg-render` unit + `65` pixel/integration + `9` `mg-studio`) + `rich-2d` unit-тест (все зелёные) |
-| **Встроенные WGSL-пресеты** | `23` в коде и в `target/release/mg-render` (`15` standalone + `6` `[render-only]` G-buffer + `2` `[temporal]`) |
+| **Дата последней проверки** | `2027-01-02` |
+| **Базовый коммит `mg-render`** | `20968d9+wip` (`main` + P1 competitive + Wave 2–4: SFX, EXR, clearcoat, `dof`, LRU sub-shot cache, `history`/`catch-up`, `vars_schema` Studio form, optional `cpal`) |
+| **Размер release-бинарей** | `mg-render`: `12.75 МБ` (`12,745,648 B`) · `mg-studio`: `13.43 МБ` (`13,427,216 B`) — актуальные сборки |
+| **Тесты в репозитории** | `195` тестов в `--workspace` (`6` `mg-core` + `110` `mg-render` unit + `70` pixel/integration + `9` `mg-studio`) + `mg-studio --features native-audio` check |
+| **Встроенные WGSL-пресеты** | `24` в коде и в `target/release/mg-render` (`15` standalone + `7` `[render-only]` G-buffer incl. `dof` + `2` `[temporal]`) |
 | **Референс `fframes`** | `dmtrKovalenko/fframes` (Rust 2024, `svgr!`, Skia/`tiny-skia`, `fframes-editor` WASM/React, MIT core + GPL для `h264`) |
 | **Референс `bloodshot`** | `anomalyco/bloodshot` (Blood lang, `~5 МБ`, MetalRT path tracing, Sparse SDF `1024³`, BS.1770-4, BeatGrid, shard render, MIT, `v0.1.x`) |
 | **Общий счёт (из 50)** | `mg-render`: **`44/50`** · `fframes`: **`33/50`** · `bloodshot`: **`34/50`** · Цель после P3: **`48/50`** |
@@ -221,6 +221,7 @@
 | `2026-12-29` | `26a907b+wip3` | `12.09 МБ` | `154+1` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | Закрыт `P1-1` (опц. `--features rich-2d` на `cosmic-text` 0.12.1: shaping, ligatures, RTL/BiDi, fallback, shaped karaoke; default бинарь не вырос) |
 | `2026-12-29` | `d16f406+wip` | `12.14 МБ` | `154+1` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | По итогам [3-way бенчмарка](BENCHMARK-3WAY.md) добавлены: À-Trous WGSL-денойзер + `AgX` для `--still --pathtrace` (`SSIM 0.465 → 0.646`, `spp=24` за `1.62s`), `--codec h264\|hevc` + `--crf` (`h264_nvenc constqp 18` `3.1 MB`, `libx265 crf 24` `1.6 MB`), `ui:scale()` — по-прежнему `0` новых Cargo-крейтов |
 | `2026-12-29` | `bb1d5c9+wip` | `12.39 МБ` | `180` | `23` / `23` | **`44/50`** | `33/50` | `34/50` | Фикс экспорта `mg-studio` (sibling `mg-render` + UI-статус), 12-bin SAH BVH в `--pathtrace` (`1.63s → 0.78s`), единый `H.264`/`HEVC` discovery без AV1, opt-in GPU `Rgba16Float` `--shutter` (`zero-copy NV12`, `shutter=4/8` за `1.28s` на `courier_run` 120f 1080p NVENC) — `0` новых Cargo-крейтов |
+| `2027-01-02` | `20968d9+wip` | `12.75 МБ` | `195` | `24` / `24` | **`47/50`** | `33/50` | `34/50` | `--batch`, `catalog`/`add`, `2D QA/WCAG`, `beats`, `vp9-alpha`/`prores4444`/`gif`/`png-seq`/`--transparent`, `fix`/`compat_issues`, `vars_schema` + автоформа `mg-studio --serve`, `timeline`/`history`/`catch-up`, `sfx:*` (5 синтезаторов), Half `EXR`, `clearcoat`, `dof`, sub-shot cache + LRU, opt-in `cpal` (`native-audio`), замер vs `bloodmotion 0.6.0` |
 
 ---
 

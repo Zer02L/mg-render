@@ -103,3 +103,13 @@ Load the focused companion skill in `../skills/` when working on a specific craf
 - [mg-geometry-safety](../skills/mg-geometry-safety/SKILL.md) — preventing Z-fighting, floating props, shadow acne, and inverted winding.
 - [mg-lookdev-postprod](../skills/mg-lookdev-postprod/SKILL.md) — built-in WGSL presets, `sample`, `--mask`, `.cube` LUTs, `--wipe`, `audio-keys`, and `track`.
 - [mg-scene-qa](../skills/mg-scene-qa/SKILL.md) — pre-render and post-render QA triage using `--all-frames`, `audit.review_flags`, and draft sheets.
+
+## Recent Agent & Production Features
+
+- **Unified timeline & revisions:** `mg-render timeline <scene> --json` (shots, `beat_start`, `audio`, `vars_schema`, `dependencies`); `mg-render catch-up <scene> --json` checks human edits saved in `mg-studio` before you overwrite a scene.
+- **Typed scene variables:** declare `vars_schema = { speed = { type = "number", default = 1, min = 0.25, max = 4 } }` to validate `--set`/`--batch` and auto-generate controls in `mg-studio --serve`.
+- **Actionable diagnostics:** `validate --json` emits `compat_issues`, `geometry_lint`, and `overlay_qa` entries with structured `fix` hints.
+- **Procedural SFX & alpha/EXR:** use `sfx = "click"|"thump"|"whoosh"|"riser"|"chime"` inside `audio = { ... }`; `--transparent --codec vp9-alpha|prores4444|gif|png-seq`; linear 16-bit Half EXR via `--still out.exr`.
+- **Material & lens polish:** `material = { clearcoat = 0..1, ... }` (zero struct overhead) and G-buffer `--post-preset dof`.
+- **Sub-shot cache & LRU:** `--cache <dir> --cache-chunk-frames 24 --cache-max-gb 2.0`.
+- **Offline blocks & beats:** `mg-render catalog` / `mg-render add <block>` and `mg-render beats <audio> --json`.

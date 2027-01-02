@@ -678,6 +678,12 @@ fn fill_sky(ctx: &FrameContext, out: &mut [u8]) {
         }
         return;
     }
+    if ctx.transparent_bg {
+        for dst in out.as_chunks_mut::<4>().0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        }
+        return;
+    }
 
     let dr = ctx.zenith[0] - ctx.horizon[0];
     let dg = ctx.zenith[1] - ctx.horizon[1];

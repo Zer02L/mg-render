@@ -246,7 +246,8 @@ fn p0_presets_and_capabilities_flag_gbuffer_presets() {
             "sdf-raymarch",
             "volumetric-fog",
             "soft-smoke",
-            "ssgi"
+            "ssgi",
+            "dof"
         ]
     );
 
@@ -558,12 +559,14 @@ fn p2_per_material_pbr_pack_roundtrip_and_diff() {
         metallic: 0.93,
         ao: 0.6,
         emissive: 0.4,
+        clearcoat: 0.8,
     };
     let packed = m.pack_instance_flags();
     let un = PbrMaterial::unpack_instance_flags(packed);
     assert!((un.roughness - m.roughness).abs() < 0.08);
     assert!((un.metallic - m.metallic).abs() < 0.08);
     assert!((un.ao - m.ao).abs() < 0.08);
+    assert!((un.clearcoat - m.clearcoat).abs() < 0.08);
     assert!((un.emissive - m.emissive).abs() < 0.08);
 
     let dir = TempDir::new("p2-mat-pbr");
@@ -1280,6 +1283,7 @@ return {
                 metallic: 0.4,
                 ao: 1.0,
                 emissive: 0.0,
+                clearcoat: 0.0,
             }),
         )
         .unwrap()

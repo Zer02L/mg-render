@@ -5,6 +5,7 @@
 pub mod layout;
 mod layout_paint;
 pub mod luau;
+pub mod qa;
 pub mod subtitles;
 pub mod svg;
 pub mod text;
@@ -19,6 +20,7 @@ use tiny_skia::Pixmap;
 use crate::assets::AssetRegistry;
 use crate::sha256::sha256_bytes;
 
+pub use qa::OverlayQaFinding;
 pub use subtitles::SubtitleTrack;
 
 /// Maximum memory budget for cached rasterized SVG pixmaps (64 MiB).
